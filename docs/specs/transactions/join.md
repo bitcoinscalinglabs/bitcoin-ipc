@@ -53,17 +53,17 @@ The validator's subnet address needs an account on the subnet to broadcast its c
    6. `h + 1 < T`, with `h` the height of the Bitcoin block that includes the join transaction, and the epoch `E_T = ⌈(T − H_0) / K⌉` that contains `T` satisfies `e + min_timeout + 3 ≤ E_T ≤ e + max_timeout + 3`, where `e` is the current epoch ([epochs](../lifecycle.md#epochs)). Before activation, `e = 0` and `h` takes the place of `H_0`.
    7. No earlier accepted join transaction carries `pk_eots`, and no earlier accepted join transaction of the subnet carries `pubkey`: a validator key joins a subnet at most once, and adds collateral with a [stake transaction](stake.md).
 3. Then:
-   - The subnet exists. Before bootstrap, the key is in the whitelist. After activation, the subnet's status is active or to be killed. Between bootstrap and activation (epoch 0), the monitor accepts no join transaction.
+   - The subnet exists. Before activation, the key is in the whitelist. After activation, the subnet's status is active or to be killed.
    - The value of the collateral UTXO is `≥ min_validator_stake`.
-   - The monitor checks the join transaction against the [next configuration as filled so far](../lifecycle.md#epochs): the validators that hold a *collateral UTXO that counts*, one that is unspent, has a timeout `> H_{e+3}` and is locked under `C_e`, `C_{e−1}` or `C_{e−2}` (`C_wlist` for epoch 0). Before activation, the collateral UTXO must be locked under `C_wlist`, and `H_{e+3}` is computed with `h` in place of `H_0`.
+   - The monitor checks the join transaction against the [next configuration as filled so far](../lifecycle.md#epochs): the validators that hold a *collateral UTXO that counts*, a collateral UTXO of the subnet that is unspent and has a timeout `> H_{e+3}`, whatever configuration it names. Before activation, `H_{e+3}` is computed with `h` in place of `H_0`.
      - The validator limit (**unimplemented**): if `pk` holds no collateral UTXO that counts, fewer than `active_validators_limit` validators hold one.
      - The total power: with the new collateral UTXO, the validators that hold a collateral UTXO that counts have a total power `≤ MAX_TOTAL_POWER` ([power and thresholds](../lifecycle.md#power-and-thresholds)).
 4. The monitor rejects a join transaction that fails any rule: it changes no subnet state and stores nothing for it. The collateral output stays locked under its script, and its owner spends it through the unilateral-exit leaf after `T`, with a transaction it builds by hand.
 5. State changes of an accepted join transaction:
    - The monitor records the collateral UTXO (outpoint = output 1 of the commit transaction, value, `T`, key, backup address, join txid = txid of the reveal transaction).
    - Before bootstrap, it adds the join transaction to the accepted join transactions of the genesis info. The `boot_validators`-th one bootstraps the subnet ([C_gen](../lifecycle.md#computing-configuration-c_gen)).
-   - After activation, the collateral UTXO seats the validator in the configurations computed at later cutoffs that it qualifies for.
-6. The validators of the named configuration pre-sign the slash transaction of the new collateral UTXO, and a later checkpoint carries the slash pre-signatures ([slashing](../slashing.md#after-activation)).
+   - The collateral UTXO seats the validator in the configurations computed at later cutoffs that it qualifies for.
+6. The validators of the named configuration pre-sign the slash transaction of the new collateral UTXO, and a later checkpoint carries the slash pre-signatures ([slashing](../slashing.md#slash-pre-signatures)).
 
 The message does not bind the transaction that funds the collateral UTXO: anyone can copy a join transaction's data into another commit-reveal pair whose output 1 has the same collateral script. The monitor accepts whichever it processes first and rejects the other by rule 2.7. Only `pk` can spend the accepted collateral UTXO, so the copier gains nothing.
 

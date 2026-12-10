@@ -128,9 +128,9 @@ The slash transaction of a collateral UTXO or unbonding output is built determin
 
 ### Before bootstrap and in epoch 0
 
-1. Every join transaction before bootstrap names `C_wlist` in its slash leaf.
-2. In epoch 0, the members of `C_wlist` must sign the slash transaction of every accepted collateral UTXO: the join collateral UTXO of every member of `C_gen`, and the collateral UTXO of every stake transaction that the monitor accepts in epoch 0. This needs live members of `C_wlist` whose powers reach its threshold. They post these slash pre-signatures as after activation.
-3. The checkpoints of epoch 0 carry them like any checkpoint ([epoch 0](lifecycle.md#epoch-0)). `H_0` is the first Bitcoin L1 height at which every unspent join collateral UTXO of a member of `C_gen` is slashable. Collateral UTXOs of stake transactions do not count for `H_0`.
+1. Every join transaction before activation names `C_wlist` in its slash leaf.
+2. In epoch 0, the members of `C_wlist` must sign the slash transaction of every accepted collateral UTXO: the join collateral UTXO of every member of `C_gen`, and the collateral UTXO of every join and stake transaction that the monitor accepts in epoch 0. This needs live members of `C_wlist` whose powers reach its threshold. They post these slash pre-signatures as after activation.
+3. The checkpoints of epoch 0 carry them like any checkpoint ([epoch 0](lifecycle.md#epoch-0)). `H_0` is the first Bitcoin L1 height at which every unspent join collateral UTXO of a member of `C_gen` is slashable. Collateral UTXOs of join transactions accepted in epoch 0 and of stake transactions do not count for `H_0`.
 
 ### After activation
 
