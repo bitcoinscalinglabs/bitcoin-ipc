@@ -94,7 +94,7 @@ The subnet bootstraps at the `boot_validators`-th accepted join transaction, in 
 From `H_boot` on, the subnet produces subnet blocks with `C_gen` as its validator set. Epoch 0 prepares activation:
 
 1. The members of `C_wlist` sign the slash transaction of the join collateral UTXO of every member of `C_gen`. The subnet collects these slash pre-signatures ([slashing](slashing.md#before-bootstrap-and-in-epoch-0)).
-2. The monitor accepts no join transaction. Users submit deposit transactions and validators fee top-up transactions (fee top-up **unimplemented**) to `MS(C_wlist)`, and each is a fund UTXO of `C_wlist`. A validator needs a balance on its subnet account to submit its signatures ([join](transactions/join.md#creating-the-transaction)).
+2. Every validator with a whitelisted key may submit a [join transaction](transactions/join.md), whose collateral UTXO names `C_wlist`. The members of `C_wlist` pre-sign its slash transaction ([slashing](slashing.md#before-bootstrap-and-in-epoch-0)). Users submit deposit transactions and validators fee top-up transactions (fee top-up **unimplemented**) to `MS(C_wlist)`, and each is a fund UTXO of `C_wlist`. A validator needs a balance on its subnet account to submit its signatures ([join](transactions/join.md#creating-the-transaction)).
 3. Epoch 0 has as many regular checkpoints of `C_wlist` as needed, one per checkpoint height, until `H_0` ([checkpoints of epoch 0](transactions/checkpoint.md#checkpoints-of-epoch-0)). Their batch-transfer transactions carry the slash pre-signatures of the collateral UTXOs accepted before activation. Those of the join collateral UTXOs of `C_gen` may take several of these checkpoints ([slash pre-signatures](slashing.md#slash-pre-signatures)). The next checkpoint is the rotation checkpoint of epoch 1.
 4. The first *cutoff height* `H_0` is the first Bitcoin L1 height at which the join collateral UTXO of every member of `C_gen` is spent or [slashable](slashing.md#slashable-outputs). After the transactions of the Bitcoin block at `H_0`, the monitor sets `H_0`, computes `C_1` and activates the subnet. Epochs count from `H_0`.
 
@@ -108,7 +108,7 @@ Activation ends epoch 0, when the monitor sets `H_0`. The subnet becomes *active
 
 ### Computing configuration C_1
 
-The monitor computes `C_1` at `H_0`. `C_1` holds the members of `C_gen` whose join collateral UTXO is unspent and [slashable](slashing.md#slashable-outputs) at `H_0`, with a timeout `T > H_0 + 3K`. A member's power is that of the total value of its join collateral UTXO and of its stake collateral UTXOs of epoch 0 that meet the same conditions. `C_1` may be smaller than `C_gen` and than `boot_validators`, or empty. If `C_1` has fewer than `MIN_CONFIGURATION_SIZE` members, the subnet may not make progress.
+The monitor computes `C_1` at `H_0`. `C_1` holds every validator whose join collateral UTXO is unspent and [slashable](slashing.md#slashable-outputs) at `H_0`, with a timeout `T > H_0 + 3K`: members of `C_gen` and validators that joined in epoch 0. A validator's power is that of the total value of its join collateral UTXO and of its stake collateral UTXOs of epoch 0 that meet the same conditions. A validator that joined in epoch 0 and is not in `C_1` can get a seat at a later cutoff under the rules of [C_e](#computing-configuration-c_e-for-e--2): its collateral UTXO names `C_wlist`, the previous configuration of epoch 1. `C_1` may be smaller than `C_gen` and than `boot_validators`, or empty. If `C_1` has fewer than `MIN_CONFIGURATION_SIZE` members, the subnet may not make progress.
 
 ### After activation
 
@@ -204,7 +204,7 @@ If that checkpoint belongs to epoch `e`, the subnet stays fully operational up t
 | Status | From the Bitcoin L1 block | Meaning |
 |---|---|---|
 | created | that includes the create transaction | joins |
-| bootstrapped | that includes the join transaction that completes `C_gen` (height `H_boot`) | [epoch 0](#epoch-0), no join transaction |
+| bootstrapped | that includes the join transaction that completes `C_gen` (height `H_boot`) | [epoch 0](#epoch-0), joins |
 | active | at `H_0`, after its transactions (activation) | all operations, with `C_1`, `C_2`, … |
 | to be killed | that includes the checkpoint that records an accepted kill proposal | operations continue until the kill checkpoint |
 | killed | that includes the kill checkpoint | no further operation |
@@ -265,8 +265,11 @@ All bounds count Bitcoin L1 blocks.
 
 No monitor can check these conditions, because they relate the parameters to the bounds of the assumptions. The creator must choose `K` and `bottomup_check_period`, and the validators must keep the fee reserve (fee reserve **unimplemented**), so that these conditions hold:
 
-- Anchoring, withdrawals and transfers are safe and live if `K/2 ≥ 2d + Δ_cpt + Δ_sign + Δ_incl` and the fee reserve pays the fees of every checkpoint and leaves a change output of at least `min_deposit`.
+- Anchoring and withdrawals are safe and live if `K/2 ≥ 2d + Δ_cpt + Δ_sign + Δ_incl`, the fee reserve pays the fees of every checkpoint and leaves a change output of at least `min_deposit`, and every regular checkpoint holds the fund UTXOs, collateral refreshes, cooperative exits, withdrawals and outgoing transfers pending when the subnet creates it, within the size of a standard transaction for both the checkpoint and its batch-transfer transaction.
+- Transfers are safe and live if the source and the destination subnet both satisfy `K/2 ≥ 2d + Δ_cpt + Δ_sign + 2Δ_incl`, the condition on the fee reserve and the condition on regular checkpoints, with `Δ_sign` the maximum of the `Δ_sign` of the two subnets.
 - Deposits are safe and live if `K/2 ≥ d + Δ_incl`, which the first condition implies.
 - A validator that equivocates loses its collateral to the slash transaction if `K ≥ 2d + Δ_adopt + 2(Δ_obs + Δ_incl)`.
 
 A reasonable choice is `boot_validators = |whitelist|`. The threshold of `C_wlist` is then above 2/3 of its members. With a smaller value it may not be: a `whitelist` of 10 keys with `boot_validators = 4` has threshold 3, so 3 non-honest validators, which the [honest validators](#assumptions) assumption allows, can spend `MS(C_wlist)`. The cost is that the subnet bootstraps only if every whitelisted validator joins.
+
+A join transaction created in epoch 0 with `n = 1` ([join](transactions/join.md#creating-the-transaction)) seats its validator in no configuration after `C_1`. If the validator is not in `C_1`, the collateral UTXO seats no one and stays locked until `T`.
