@@ -116,6 +116,11 @@ cd "$IPC_DIR"
 # Build fendermint Docker image on-demand if it doesn't exist
 if ! docker images --format '{{.Repository}}' | grep -q '^fendermint$'; then
     echo "Building fendermint Docker image (first time only)..."
+    # The contracts build compiles contracts/src, which a fresh ipc checkout lacks
+    if [ ! -e contracts/src ]; then
+        ln -s contracts contracts/src
+        rm -f fendermint/.contracts-gen
+    fi
     cd fendermint && make docker-build
     cd "$IPC_DIR"
 fi

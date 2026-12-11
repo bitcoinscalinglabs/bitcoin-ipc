@@ -12,6 +12,9 @@ services:
         EMISSION_CHAIN_FEATURES: "${EMISSION_CHAIN_FEATURES:-false}"
     image: bitcoin-ipc:latest
     container_name: bitcoin-ipc
+    # Docker Desktop resolves host.docker.internal by itself, Docker Engine on Linux needs this
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       # Mount entire /root directory for persistence (Bitcoin data, IPC config, etc.)
       - root-data:/root
