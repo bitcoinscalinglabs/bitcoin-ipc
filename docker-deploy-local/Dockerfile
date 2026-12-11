@@ -77,7 +77,6 @@ RUN /root/.foundry/bin/foundryup && \
 
 WORKDIR /workspace/ipc
 COPY --from=ipc . /workspace/ipc
-RUN cd contracts && ln -sf contracts src
 RUN cd contracts && make gen
 RUN cargo build --release -p ipc-cli
 

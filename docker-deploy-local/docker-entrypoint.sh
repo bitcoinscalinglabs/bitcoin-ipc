@@ -28,7 +28,7 @@ bitcoind -daemon -datadir=/root/.bitcoin -pid=/root/.bitcoin/bitcoind.pid
 sleep 3
 
 # Wait for Bitcoin Core to be ready
-MAX_RETRIES=3
+MAX_RETRIES=60
 RETRY_COUNT=0
 while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
     if bitcoin-cli getblockchaininfo > /dev/null 2>&1; then
@@ -107,6 +107,23 @@ done
 for id in $ids; do
     echo "Starting provider for ${id}..."
     provider --env "/root/.ipc/${id}/.env" >> "/root/.ipc/logs/provider-${id}.log" 2>&1 &
+    provider_pids+=($!)
+    provider_ids+=("$id")
+done
+
+# Second provider per validator for subnet B, with its own EOTS key and seed (kept across restarts); `subnet-b.config.toml` reaches it.
+for n in 1 2 3 4 5 6; do
+    dir="/root/.ipc/validator${n}"
+    id="validator${n}-subnet-b"
+    [ -f "${dir}/eots-subnet-b.sk" ] || openssl rand -hex 32 > "${dir}/eots-subnet-b.sk"
+    [ -f "${dir}/eots-subnet-b.seed" ] || openssl rand -hex 32 > "${dir}/eots-subnet-b.seed"
+    sed -e "s|^PROVIDER_PORT=.*|PROVIDER_PORT=$((3129 + n))|" \
+        -e "s|^EOTS_SK_PATH=.*|EOTS_SK_PATH=${dir}/eots-subnet-b.sk|" \
+        -e "s|^EOTS_SEED_PATH=.*|EOTS_SEED_PATH=${dir}/eots-subnet-b.seed|" \
+        "${dir}/.env" > "${dir}/subnet-b.env"
+    subnet_b_config.sh "$n"
+    echo "Starting provider for ${id}..."
+    provider --env "${dir}/subnet-b.env" >> "/root/.ipc/logs/provider-${id}.log" 2>&1 &
     provider_pids+=($!)
     provider_ids+=("$id")
 done

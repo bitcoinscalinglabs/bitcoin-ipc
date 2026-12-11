@@ -6,32 +6,35 @@ use bitcoin::Amount;
 use bitcoin::Transaction;
 use bitcoin::Txid;
 use bitcoin::XOnlyPublicKey;
+use heed::{RoTxn, RwTxn};
 use log::error;
 use log::trace;
 use log::warn;
 use log::{debug, info};
-use num_traits::Zero;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use thiserror::Error;
 
 use crate::bitcoin_utils::get_fee_rate;
-use crate::bitcoin_utils::{self, submit_to_mempool};
+use crate::bitcoin_utils::{self, submit_to_mempool, tagged_sha256, verify_schnorr_bytes};
 use crate::db;
+use crate::eots::{signature_from_bytes, signature_to_bytes, EotsNonceCommitment, Signature64};
 use crate::eth_utils::eth_addr_from_x_only_pubkey;
 use crate::eth_utils::ETH_ADDR_LEN;
 use crate::multisig;
 use crate::multisig::create_subnet_multisig_address;
+use crate::slash::{PostedSlashSignatures, SlashSignatureEntry};
 use crate::wallet;
 use crate::NETWORK;
 
 // Temporary prelude module to re-export the necessary types
 pub mod prelude {
     pub use super::{
-        IpcCreateSubnetMsg, IpcJoinSubnetMsg, IpcMessage, IpcTag, SubnetId, IPC_CHECKPOINT_TAG,
-        IPC_CREATE_SUBNET_TAG, IPC_DELETE_SUBNET_TAG, IPC_FUND_SUBNET_TAG, IPC_JOIN_SUBNET_TAG,
-        IPC_PREFUND_SUBNET_TAG, IPC_TAG_DELIMITER,
+        IpcCreateSubnetMsg, IpcJoinSubnetMsg, IpcJoinUeMsg, IpcMessage, IpcTag, SubnetId,
+        IPC_CHECKPOINT_TAG, IPC_CREATE_SUBNET_TAG, IPC_DELETE_SUBNET_TAG, IPC_FUND_SUBNET_TAG,
+        IPC_JOIN_SUBNET_TAG, IPC_JOIN_UE_TAG, IPC_TAG_DELIMITER,
     };
 }
 
@@ -44,7 +47,6 @@ pub const IPC_TAG_LENGTH: usize = 6;
 // TODO make tags take less space
 pub const IPC_TAG_DELIMITER: &str = "#";
 pub const IPC_CREATE_SUBNET_TAG: &str = "IPCCRT";
-pub const IPC_PREFUND_SUBNET_TAG: &str = "IPCPFD";
 pub const IPC_JOIN_SUBNET_TAG: &str = "IPCJOI";
 pub const IPC_FUND_SUBNET_TAG: &str = "IPCFND";
 pub const IPC_CHECKPOINT_TAG: &str = "IPCCPT";
@@ -53,11 +55,12 @@ pub const IPC_DELETE_SUBNET_TAG: &str = "IPCDEL";
 pub const IPC_STAKE_TAG: &str = "IPCSTK";
 pub const IPC_UNSTAKE_TAG: &str = "IPCUST";
 pub const IPC_KILL_SUBNET_TAG: &str = "IPCKIL";
+pub const IPC_JOIN_UE_TAG: &str = "IPCJUE";
 
 // Static assertion to verify tag lengths at compile time
 const _: () = {
+    assert!(IPC_JOIN_UE_TAG.len() == IPC_TAG_LENGTH);
     assert!(IPC_CREATE_SUBNET_TAG.len() == IPC_TAG_LENGTH);
-    assert!(IPC_PREFUND_SUBNET_TAG.len() == IPC_TAG_LENGTH);
     assert!(IPC_JOIN_SUBNET_TAG.len() == IPC_TAG_LENGTH);
     assert!(IPC_FUND_SUBNET_TAG.len() == IPC_TAG_LENGTH);
     assert!(IPC_CHECKPOINT_TAG.len() == IPC_TAG_LENGTH);
@@ -198,13 +201,13 @@ mod compact_amount {
 pub enum IpcTag {
     CreateSubnet,
     JoinSubnet,
-    PrefundSubnet,
     FundSubnet,
     CheckpointSubnet,
     BatchTransfer,
     StakeCollateral,
     UnstakeCollateral,
     KillSubnet,
+    JoinUe,
 }
 
 impl IpcTag {
@@ -212,7 +215,7 @@ impl IpcTag {
         match self {
             Self::CreateSubnet => IPC_CREATE_SUBNET_TAG,
             Self::JoinSubnet => IPC_JOIN_SUBNET_TAG,
-            Self::PrefundSubnet => IPC_PREFUND_SUBNET_TAG,
+            Self::JoinUe => IPC_JOIN_UE_TAG,
             Self::FundSubnet => IPC_FUND_SUBNET_TAG,
             Self::CheckpointSubnet => IPC_CHECKPOINT_TAG,
             Self::BatchTransfer => IPC_TRANSFER_TAG,
@@ -220,6 +223,12 @@ impl IpcTag {
             Self::UnstakeCollateral => IPC_UNSTAKE_TAG,
             Self::KillSubnet => IPC_KILL_SUBNET_TAG,
         }
+    }
+
+    /// The IPC tag that `data` starts with, if any
+    pub fn from_payload(data: &[u8]) -> Option<Self> {
+        let tag = std::str::from_utf8(data.get(..IPC_TAG_LENGTH)?).ok()?;
+        Self::from_str(tag).ok()
     }
 }
 
@@ -230,13 +239,13 @@ impl std::str::FromStr for IpcTag {
         match s {
             IPC_CREATE_SUBNET_TAG => Ok(Self::CreateSubnet),
             IPC_JOIN_SUBNET_TAG => Ok(Self::JoinSubnet),
-            IPC_PREFUND_SUBNET_TAG => Ok(Self::PrefundSubnet),
             IPC_FUND_SUBNET_TAG => Ok(Self::FundSubnet),
             IPC_CHECKPOINT_TAG => Ok(Self::CheckpointSubnet),
             IPC_TRANSFER_TAG => Ok(Self::BatchTransfer),
             IPC_STAKE_TAG => Ok(Self::StakeCollateral),
             IPC_UNSTAKE_TAG => Ok(Self::UnstakeCollateral),
             IPC_KILL_SUBNET_TAG => Ok(Self::KillSubnet),
+            IPC_JOIN_UE_TAG => Ok(Self::JoinUe),
             _ => Err(IpcSerializeError::UnknownTag(s.to_string())),
         }
     }
@@ -282,64 +291,131 @@ pub trait IpcValidate {
 
 // IPC Messages
 
+pub const MAX_POWER_UNIT_EXPONENT: u8 = 15;
+/// The most whitelisted keys and the largest `active_validators_limit`.
+pub const MAX_WHITELIST_SIZE: usize = 350;
+pub const MAX_RELATIVE_TIMELOCK: u64 = 65_535;
+pub const P2TR_DUST_LIMIT: Amount = Amount::from_sat(330);
+
+/// The subnet parameters, in the postcard order of the create transaction.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct IpcCreateSubnetMsg {
-    /// The minimum number of collateral required for validators in Satoshis
+    /// The minimum collateral of a join, in satoshis
     #[serde(with = "bitcoin::amount::serde::as_sat")]
     pub min_validator_stake: Amount,
-    /// Minimum number of validators required to bootstrap the subnet
+    /// `p`: one unit of power is `10^p` satoshis
+    pub power_unit_exponent: u8,
+    /// Number of accepted joins that bootstraps the subnet (`boot_validators` in the spec)
     pub min_validators: u16,
-    /// The bottom up checkpoint period in number of blocks
+    /// The bottom up checkpoint period in number of subnet blocks
     pub bottomup_check_period: u64,
     /// The max number of active validators in subnet
     pub active_validators_limit: u16,
     /// Minimum fee for cross-net messages in subnet (in Satoshis)
     #[serde(with = "bitcoin::amount::serde::as_sat")]
     pub min_cross_msg_fee: Amount,
-    /// The addresses of whitelisted validators
+    /// The keys of `C_wlist`
     pub whitelist: Vec<XOnlyPublicKey>,
+    /// `K`: the length of an epoch in Bitcoin blocks
+    pub epoch_length: u64,
+    /// The fewest epochs for which a collateral seats its owner
+    pub min_timeout: u32,
+    /// The most epochs for which a collateral seats its owner
+    pub max_timeout: u32,
+    /// The smallest deposit that is credited, in satoshis
+    #[serde(with = "bitcoin::amount::serde::as_sat")]
+    pub min_deposit: Amount,
+    /// Subnet blocks for which a kill proposal stays open
+    pub kill_vote_period: u64,
+    /// Epochs a subnet marked to be killed stays operational
+    pub kill_delay_period: u64,
 }
 
 impl IpcValidate for IpcCreateSubnetMsg {
     fn validate(&self) -> Result<(), IpcValidateError> {
+        let field = |name, what: &str| IpcValidateError::InvalidField(name, what.to_string());
+
+        if self.power_unit_exponent > MAX_POWER_UNIT_EXPONENT {
+            return Err(field("power_unit_exponent", "Must be at most 15"));
+        }
+        if self.min_validator_stake < self.power_unit() {
+            return Err(field(
+                "min_validator_stake",
+                "Must be at least one power unit",
+            ));
+        }
         if self.min_validators == 0 {
-            return Err(IpcValidateError::InvalidField(
-                "min_validators",
-                "The minimum number of validators must be greater than 0".to_string(),
-            ));
+            return Err(field("min_validators", "Must be greater than 0"));
         }
-
+        let mut keys = self.whitelist.clone();
+        keys.sort();
+        keys.dedup();
+        if keys.len() != self.whitelist.len() {
+            return Err(field("whitelist", "Keys must be distinct"));
+        }
         if self.whitelist.len() < self.min_validators as usize {
-            return Err(IpcValidateError::InvalidField(
-                "whitelist",
-                "Number of whitelisted validators is less than the minimum required validators"
-                    .to_string(),
-            ));
+            return Err(field("whitelist", "Must hold at least min_validators keys"));
         }
-
+        if self.whitelist.len() > MAX_WHITELIST_SIZE {
+            return Err(field("whitelist", "Must hold at most 350 keys"));
+        }
         if self.bottomup_check_period == 0 {
-            return Err(IpcValidateError::InvalidField(
-                "bottomup_check_period",
-                "Must be greater than 0".to_string(),
-            ));
+            return Err(field("bottomup_check_period", "Must be greater than 0"));
         }
-
         if self.active_validators_limit < self.min_validators {
-            return Err(IpcValidateError::InvalidField(
+            return Err(field(
                 "active_validators_limit",
-                "Must be greater than or equal to min_validators".to_string(),
+                "Must be at least min_validators",
             ));
         }
-
+        if usize::from(self.active_validators_limit) > MAX_WHITELIST_SIZE {
+            return Err(field("active_validators_limit", "Must be at most 350"));
+        }
         if self.min_cross_msg_fee == Amount::ZERO {
-            return Err(IpcValidateError::InvalidField(
-                "min_cross_msg_fee",
-                "Must be greater than 0".to_string(),
+            return Err(field("min_cross_msg_fee", "Must be greater than 0"));
+        }
+        if self.epoch_length == 0 {
+            return Err(field("epoch_length", "Must be greater than 0"));
+        }
+        if self.epoch_length.saturating_mul(3) > MAX_RELATIVE_TIMELOCK {
+            return Err(field("epoch_length", "3K must be at most 65535"));
+        }
+        if self.min_timeout == 0 {
+            return Err(field("min_timeout", "Must be greater than 0"));
+        }
+        if self.max_timeout < self.min_timeout {
+            return Err(field("max_timeout", "Must be at least min_timeout"));
+        }
+        if self.min_deposit < P2TR_DUST_LIMIT {
+            return Err(field(
+                "min_deposit",
+                "Must be at least the 330 sat dust limit",
             ));
+        }
+        if self.kill_vote_period == 0 {
+            return Err(field("kill_vote_period", "Must be greater than 0"));
         }
 
         Ok(())
     }
+}
+
+/// Decodes `bytes` as the exact postcard encoding of a `T`: no byte is left over and the
+/// decoded value re-encodes to the same bytes, which rejects non-minimal varints.
+fn decode_exact<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T, IpcSerializeError> {
+    let err = IpcSerializeError::DeserializationError;
+    let (value, rest): (T, &[u8]) =
+        postcard::take_from_bytes(bytes).map_err(|e| err(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(err(format!("{} bytes left after the message", rest.len())));
+    }
+    let encoded = postcard::to_stdvec(&value).map_err(|e| err(e.to_string()))?;
+    if encoded != bytes {
+        return Err(err(
+            "Message is not the exact encoding of its fields".to_string()
+        ));
+    }
+    Ok(value)
 }
 
 impl IpcCreateSubnetMsg {
@@ -350,14 +426,15 @@ impl IpcCreateSubnetMsg {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, IpcSerializeError> {
-        if &data[..IPC_TAG_LENGTH] != IPC_CREATE_SUBNET_TAG.as_bytes() {
+        if data.len() < IPC_TAG_LENGTH
+            || &data[..IPC_TAG_LENGTH] != IPC_CREATE_SUBNET_TAG.as_bytes()
+        {
             return Err(IpcSerializeError::DeserializationError(
                 "Invalid message tag".to_string(),
             ));
         }
 
-        postcard::from_bytes(&data[IPC_TAG_LENGTH..])
-            .map_err(|e| IpcSerializeError::DeserializationError(e.to_string()))
+        decode_exact(&data[IPC_TAG_LENGTH..])
     }
 
     /// Submits the create subnet message to the Bitcoin network
@@ -383,6 +460,7 @@ impl IpcCreateSubnetMsg {
             &secp,
             &return_address,
             &subnet_data,
+            None,
             None,
         )?;
 
@@ -410,10 +488,17 @@ impl IpcCreateSubnetMsg {
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
+        txn: &mut RwTxn,
         block_height: u64,
         txid: bitcoin::Txid,
     ) -> Result<db::SubnetGenesisInfo, IpcLibError> {
         let subnet_id = SubnetId::from_txid(&txid);
+        if db.get_subnet_genesis_info_txn(txn, subnet_id)?.is_some() {
+            return Err(IpcValidateError::InvalidMsg(format!(
+                "Subnet {subnet_id} exists, the create is ignored"
+            ))
+            .into());
+        }
 
         let genesis_info = db::SubnetGenesisInfo {
             subnet_id,
@@ -422,11 +507,10 @@ impl IpcCreateSubnetMsg {
             create_msg_block_height: block_height,
             genesis_block_height: None,
             genesis_validators: Vec::with_capacity(0),
-            genesis_balance_entries: Vec::with_capacity(0),
         };
 
         trace!("Saving {self:?} to DB, genesis_info={genesis_info:?}");
-        let mut wtxn = db.write_txn()?;
+        let mut wtxn = db.nested_write_txn(txn)?;
         db.save_subnet_genesis_info(&mut wtxn, subnet_id, &genesis_info)?;
         wtxn.commit()?;
 
@@ -441,24 +525,38 @@ impl IpcCreateSubnetMsg {
         subnet_id: &SubnetId,
     ) -> Result<bitcoin::Address, IpcLibError> {
         let secp = bitcoin::secp256k1::Secp256k1::new();
-
-        let whitelist_weighted_keys = self
-            .whitelist
-            .clone()
-            .into_iter()
-            // Each key has the same weight
-            .map(|xpk| (xpk, 1))
-            .collect::<Vec<_>>();
-
-        let multisig_address = create_subnet_multisig_address(
+        let configuration = self.whitelist_configuration();
+        Ok(create_subnet_multisig_address(
             &secp,
             subnet_id,
-            &whitelist_weighted_keys,
-            self.min_validators.into(),
+            &configuration.keys,
+            configuration.threshold,
             NETWORK,
-        )?;
+        )?)
+    }
 
-        Ok(multisig_address)
+    pub fn power_unit(&self) -> Amount {
+        Amount::from_sat(10u64.pow(u32::from(self.power_unit_exponent)))
+    }
+
+    pub fn power_of(
+        &self,
+        collateral: &Amount,
+    ) -> Result<multisig::Power, multisig::MultisigError> {
+        multisig::collateral_to_power(collateral, &self.min_validator_stake, &self.power_unit())
+    }
+
+    pub fn cutoff_height(&self, h_0: u64, epoch: u64) -> u64 {
+        h_0 + epoch * self.epoch_length
+    }
+
+    /// The whitelist configuration `C_wlist`: every whitelisted key with power 1, threshold
+    /// `⌊2 · min_validators / 3⌋ + 1`.
+    pub fn whitelist_configuration(&self) -> multisig::Configuration {
+        multisig::Configuration {
+            keys: self.whitelist.iter().map(|xpk| (*xpk, 1)).collect(),
+            threshold: multisig::multisig_threshold(self.min_validators.into()),
+        }
     }
 }
 
@@ -489,14 +587,14 @@ impl IpcJoinSubnetMsg {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, IpcSerializeError> {
-        if &data[..IPC_TAG_LENGTH] != IPC_JOIN_SUBNET_TAG.as_bytes() {
+        if data.len() < IPC_TAG_LENGTH || &data[..IPC_TAG_LENGTH] != IPC_JOIN_SUBNET_TAG.as_bytes()
+        {
             return Err(IpcSerializeError::DeserializationError(
                 "Invalid message tag".to_string(),
             ));
         }
 
-        postcard::from_bytes(&data[IPC_TAG_LENGTH..])
-            .map_err(|e| IpcSerializeError::DeserializationError(e.to_string()))
+        decode_exact(&data[IPC_TAG_LENGTH..])
     }
 
     /// Validates the join subnet message, for the given genesis info
@@ -558,6 +656,12 @@ impl IpcJoinSubnetMsg {
                 self.subnet_id
             )));
         }
+        if !subnet.is_activated() {
+            return Err(IpcValidateError::InvalidMsg(format!(
+                "Subnet {} is in epoch 0: it accepts no join until its activation.",
+                self.subnet_id
+            )));
+        }
 
         // Check if the collateral is at least the minimum validator stake
         if self.collateral < genesis_info.create_subnet_msg.min_validator_stake {
@@ -570,36 +674,39 @@ impl IpcJoinSubnetMsg {
             ));
         }
 
-        // Check if the validator with this public key is already registered
-        if subnet.committee.is_validator(&self.pubkey) {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Validator with public key '{}' already registered in subnet",
-                self.pubkey
-            )));
-        }
-
-        // Check if the validator with this public key is already registered
-        // and waiting in the next committee
-        if subnet
-            .waiting_committee
-            .as_ref()
-            .is_some_and(|c| c.is_validator(&self.pubkey))
-        {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Validator with public key '{}' already registered in subnet, waiting for next committee",
-                self.pubkey
-            )));
-        }
-
         Ok(())
     }
 
-    /// Validates the join subnet message, for the given genesis info
+    /// Refuses the join of a member of the current configuration or of `members`, the multisig
+    /// members of the next configuration as filled so far.
+    pub fn validate_for_members(
+        &self,
+        subnet: &db::SubnetState,
+        members: &BTreeMap<XOnlyPublicKey, db::SubnetValidator>,
+    ) -> Result<(), IpcValidateError> {
+        if subnet.latest_committee().is_validator(&self.pubkey)
+            || members.contains_key(&self.pubkey)
+        {
+            return Err(IpcValidateError::InvalidMsg(format!(
+                "Validator with public key '{}' already registered in subnet {}",
+                self.pubkey, self.subnet_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates the join, including the collateral, which is output 1's value and so not checked in `validate`.
     pub fn validate_for_subnet(
         &self,
         genesis_info: &db::SubnetGenesisInfo,
         subnet: &Option<db::SubnetState>,
     ) -> Result<(), IpcValidateError> {
+        if self.collateral == Amount::ZERO {
+            return Err(IpcValidateError::InvalidField(
+                "collateral",
+                "Collateral amount must be greater than zero".to_string(),
+            ));
+        }
         if let Some(subnet) = subnet {
             if subnet.id != self.subnet_id {
                 return Err(IpcValidateError::InvalidField(
@@ -644,6 +751,7 @@ impl IpcJoinSubnetMsg {
             multisig_address,
             &subnet_data,
             Some(self.collateral),
+            None,
         )?;
 
         let commit_txid = commit_tx.compute_txid();
@@ -673,18 +781,16 @@ impl IpcJoinSubnetMsg {
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
+        txn: &mut RwTxn,
         block_height: u64,
-        block_hash: bitcoin::BlockHash,
+        _block_hash: bitcoin::BlockHash,
         txid: Txid,
     ) -> Result<Option<db::SubnetState>, IpcLibError> {
-        let mut genesis_info =
-            db.get_subnet_genesis_info(self.subnet_id)?
-                .ok_or(IpcValidateError::InvalidMsg(format!(
-                    "subnet id={} does not exist",
-                    self.subnet_id
-                )))?;
+        let mut genesis_info = db.get_subnet_genesis_info_txn(txn, self.subnet_id)?.ok_or(
+            IpcValidateError::InvalidMsg(format!("subnet id={} does not exist", self.subnet_id)),
+        )?;
 
-        let subnet_state = db.get_subnet_state(self.subnet_id).map_err(|e| {
+        let subnet_state = db.get_subnet_state_txn(txn, self.subnet_id).map_err(|e| {
             error!("Error getting subnet info from Db: {}", e);
             IpcValidateError::InvalidMsg(e.to_string())
         })?;
@@ -693,10 +799,19 @@ impl IpcJoinSubnetMsg {
 
         let subnet_address = eth_addr_from_x_only_pubkey(self.pubkey);
 
-        let power = multisig::collateral_to_power(
-            &self.collateral,
-            &genesis_info.create_subnet_msg.min_validator_stake,
-        )?;
+        let power = genesis_info.create_subnet_msg.power_of(&self.collateral)?;
+        // A join with unilateral exit passed this check before its collateral was recorded
+        if !crate::epochs::is_ue_validator(db, txn, self.subnet_id, txid, &self.pubkey)? {
+            crate::collateral::refuse_excess_power(
+                db,
+                txn,
+                &genesis_info,
+                subnet_state.as_ref(),
+                block_height,
+                None,
+                self.collateral,
+            )?;
+        }
 
         let new_validator = db::SubnetValidator {
             pubkey: self.pubkey,
@@ -713,78 +828,14 @@ impl IpcJoinSubnetMsg {
         // Handle post-bootstrap case
         //
         if let Some(mut subnet) = subnet_state {
-            if subnet.is_validator(&self.pubkey) {
-                return Err(IpcValidateError::InvalidField(
-                    "pubkey",
-                    format!(
-                        "Validator with public key '{}' already registered in subnet",
-                        self.pubkey
-                    ),
-                )
-                .into());
-            }
+            let members = crate::epochs::next_multisig_members(db, txn, &genesis_info, &subnet)?;
+            self.validate_for_members(&subnet, &members)?;
 
-            let mut next_committee = subnet
-                .waiting_committee
-                .unwrap_or_else(|| subnet.committee.clone());
-
-            if next_committee.is_validator(&self.pubkey) {
-                return Err(IpcValidateError::InvalidField(
-                    "pubkey",
-                    format!(
-						"Validator with public key '{}' already registered in subnet, waiting in next committee.",
-						self.pubkey
-					),
-                )
-                .into());
-            }
-
-            next_committee.join_new_validator(&subnet.id, &new_validator)?;
-            subnet.waiting_committee = Some(next_committee.clone());
-
-            let stake_change_configuration_number =
-                db.get_next_stake_change_configuration_number(self.subnet_id)?;
-
-            let validator_subnet_address = eth_addr_from_x_only_pubkey(self.pubkey);
-
-            // Join
-            let stake_change_join = db::StakeChangeRequest {
-                change: db::StakingChange::Join {
-                    pubkey: self.pubkey.public_key(bitcoin::secp256k1::Parity::Even),
-                },
-                validator_xpk: self.pubkey,
-                validator_subnet_address,
-                configuration_number: stake_change_configuration_number,
-                committee_after_change: next_committee.clone(),
-
-                block_height,
-                block_hash,
-                checkpoint_block_height: None,
-                checkpoint_block_hash: None,
-                txid,
-            };
-            // Deposit
-            let stake_change = db::StakeChangeRequest {
-                change: db::StakingChange::Deposit {
-                    amount: self.collateral,
-                },
-                validator_xpk: self.pubkey,
-                validator_subnet_address,
-                configuration_number: stake_change_configuration_number + 1,
-                committee_after_change: next_committee.clone(),
-
-                block_height,
-                block_hash,
-                checkpoint_block_height: None,
-                checkpoint_block_hash: None,
-                txid,
-            };
-
-            // Write to DB
-            let mut wtxn = db.write_txn()?;
+            subnet
+                .pending_multisig_changes
+                .push(db::PendingMultisigChange::Join(new_validator));
+            let mut wtxn = db.nested_write_txn(txn)?;
             db.save_subnet_state(&mut wtxn, self.subnet_id, &subnet)?;
-            db.add_stake_change(&mut wtxn, self.subnet_id, stake_change_join)?;
-            db.add_stake_change(&mut wtxn, self.subnet_id, stake_change)?;
             wtxn.commit()?;
 
             Ok(None)
@@ -796,7 +847,7 @@ impl IpcJoinSubnetMsg {
             genesis_info.genesis_validators.push(new_validator);
 
             // Write to DB
-            let mut wtxn = db.write_txn()?;
+            let mut wtxn = db.nested_write_txn(txn)?;
 
             //
             // Check if the subnet is bootstrapped
@@ -837,14 +888,6 @@ impl IpcValidate for IpcJoinSubnetMsg {
             ));
         }
 
-        // Check collateral is not zero
-        if self.collateral == Amount::ZERO {
-            return Err(IpcValidateError::InvalidField(
-                "collateral",
-                "Collateral amount must be greater than zero".to_string(),
-            ));
-        }
-
         // Check backup address
         if !self.backup_address.is_valid_for_network(NETWORK) {
             return Err(IpcValidateError::InvalidField(
@@ -857,258 +900,253 @@ impl IpcValidate for IpcJoinSubnetMsg {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct IpcPrefundSubnetMsg {
-    /// The subnet id of the subnet to prefund
-    /// This is derived from 2nd output
-    /// that is sent to the subnet multisig address
-    pub subnet_id: SubnetId,
-    /// The amount to deposit in the subnet
-    #[serde(with = "bitcoin::amount::serde::as_sat")]
-    pub amount: bitcoin::Amount,
-    /// The address to prefund in the subnet
-    pub address: alloy_primitives::Address,
+/// A join whose collateral is locked under the collateral script instead of the subnet multisig.
+#[derive(Debug, Clone)]
+pub struct IpcJoinUeMsg {
+    /// The join fields, `collateral` from the commit transaction
+    pub join: IpcJoinSubnetMsg,
+    pub timeout: u32,
+    pub pk_eots: bitcoin::XOnlyPublicKey,
+    pub nonce_commitment: EotsNonceCommitment,
+    /// Signature of `pk_eots` on `committed_bytes`
+    pub nonce_commitment_signature: Signature64,
+    /// Signature of the validator key on `unsigned_bytes_of`
+    pub signature: bitcoin::secp256k1::schnorr::Signature,
 }
 
-impl IpcValidate for IpcPrefundSubnetMsg {
+pub const JOIN_UE_SIGNATURE_TAG: &[u8] = b"IPCJUE/signature";
+
+pub const JOIN_UE_NONCE_COMMITMENT_TAG: &[u8] = b"IPCJUE/nonce_commitment";
+
+impl IpcJoinUeMsg {
+    const TAG: &str = IPC_JOIN_UE_TAG;
+
+    pub fn new_signed(
+        secp: &bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::All>,
+        join: IpcJoinSubnetMsg,
+        timeout: u32,
+        secret_key: &bitcoin::secp256k1::SecretKey,
+        eots_secret_key: &bitcoin::secp256k1::SecretKey,
+        nonce_commitment: EotsNonceCommitment,
+    ) -> Self {
+        let pk_eots = eots_secret_key.x_only_public_key(secp).0;
+        let committed = Self::committed_bytes(&join, timeout, &pk_eots, &nonce_commitment);
+        let nonce_commitment_signature = signature_from_bytes(
+            &secp
+                .sign_schnorr(
+                    &Self::digest_of(JOIN_UE_NONCE_COMMITMENT_TAG, &committed),
+                    &eots_secret_key.keypair(secp),
+                )
+                .serialize(),
+        );
+        let unsigned = Self::unsigned_bytes_of(&committed, &nonce_commitment_signature);
+        let signature = secp.sign_schnorr(
+            &Self::digest_of(JOIN_UE_SIGNATURE_TAG, &unsigned),
+            &secret_key.keypair(secp),
+        );
+        Self {
+            join,
+            timeout,
+            pk_eots,
+            nonce_commitment,
+            nonce_commitment_signature,
+            signature,
+        }
+    }
+
+    fn committed_bytes(
+        join: &IpcJoinSubnetMsg,
+        timeout: u32,
+        pk_eots: &bitcoin::XOnlyPublicKey,
+        nonce_commitment: &EotsNonceCommitment,
+    ) -> Vec<u8> {
+        let body = postcard::to_stdvec(&(join, timeout, pk_eots.serialize(), nonce_commitment))
+            .expect("join message fields serialize without error");
+        [Self::TAG.as_bytes(), &body].concat()
+    }
+
+    fn unsigned_bytes_of(committed: &[u8], nonce_commitment_signature: &Signature64) -> Vec<u8> {
+        [committed, &signature_to_bytes(nonce_commitment_signature)].concat()
+    }
+
+    fn unsigned_bytes(&self) -> Vec<u8> {
+        Self::unsigned_bytes_of(
+            &Self::committed_bytes(
+                &self.join,
+                self.timeout,
+                &self.pk_eots,
+                &self.nonce_commitment,
+            ),
+            &self.nonce_commitment_signature,
+        )
+    }
+
+    fn digest_of(tag: &[u8], data: &[u8]) -> bitcoin::secp256k1::Message {
+        bitcoin::secp256k1::Message::from_digest(tagged_sha256(tag, data))
+    }
+
+    pub fn collateral_script(
+        &self,
+        configuration: crate::multisig::Configuration,
+    ) -> crate::collateral::CollateralScript {
+        crate::collateral::CollateralScript::new(
+            self.join.pubkey,
+            self.pk_eots,
+            self.timeout,
+            configuration,
+        )
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, IpcSerializeError> {
+        let mut bytes = self.unsigned_bytes();
+        bytes.extend_from_slice(&self.signature.serialize());
+        Ok(bytes)
+    }
+
+    /// Parses the message and verifies both signatures.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, IpcSerializeError> {
+        let err = IpcSerializeError::DeserializationError;
+        if data.len() < IPC_TAG_LENGTH || &data[..IPC_TAG_LENGTH] != Self::TAG.as_bytes() {
+            return Err(err("Invalid message tag".to_string()));
+        }
+        let ((join, timeout, pk_eots, nonce_commitment), rest): (
+            (IpcJoinSubnetMsg, u32, [u8; 32], EotsNonceCommitment),
+            &[u8],
+        ) = postcard::take_from_bytes(&data[IPC_TAG_LENGTH..]).map_err(|e| err(e.to_string()))?;
+        if rest.len() != 2 * SCHNORR_SIGNATURE_SIZE {
+            return Err(err(format!(
+                "Expected two {SCHNORR_SIGNATURE_SIZE}-byte signatures after the message, found {} bytes",
+                rest.len()
+            )));
+        }
+        let pk_eots = bitcoin::XOnlyPublicKey::from_slice(&pk_eots)
+            .map_err(|e| err(format!("Invalid EOTS key: {e}")))?;
+        let committed = &data[..data.len() - 2 * SCHNORR_SIGNATURE_SIZE];
+        if Self::committed_bytes(&join, timeout, &pk_eots, &nonce_commitment) != committed {
+            return Err(err(
+                "Message is not the exact encoding of its fields".to_string()
+            ));
+        }
+        let unsigned = &data[..data.len() - SCHNORR_SIGNATURE_SIZE];
+        let nonce_commitment_signature: [u8; 64] = rest[..SCHNORR_SIGNATURE_SIZE]
+            .try_into()
+            .expect("checked length");
+        verify_schnorr_bytes(
+            &nonce_commitment_signature,
+            tagged_sha256(JOIN_UE_NONCE_COMMITMENT_TAG, committed),
+            &pk_eots,
+        )
+        .map_err(|e| err(format!("Invalid nonce commitment signature: {e}")))?;
+        let signature: [u8; 64] = rest[SCHNORR_SIGNATURE_SIZE..]
+            .try_into()
+            .expect("checked length");
+        verify_schnorr_bytes(
+            &signature,
+            tagged_sha256(JOIN_UE_SIGNATURE_TAG, unsigned),
+            &join.pubkey,
+        )
+        .map_err(|e| err(format!("Invalid signature: {e}")))?;
+        Ok(Self {
+            join,
+            timeout,
+            pk_eots,
+            nonce_commitment,
+            nonce_commitment_signature: signature_from_bytes(&nonce_commitment_signature),
+            signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&signature)
+                .expect("a verified signature parses"),
+        })
+    }
+
+    /// Builds the commit and reveal transactions with the wallet, the collateral naming the
+    /// first configuration of `context`, and checks them against the monitor's rules at the
+    /// next Bitcoin block height. Nothing is sent.
+    pub fn build_transactions(
+        &self,
+        rpc: &bitcoincore_rpc::Client,
+        context: &crate::collateral::JoinContext,
+    ) -> Result<(Transaction, Transaction), IpcLibError> {
+        use bitcoincore_rpc::RpcApi;
+
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let data = self.to_bytes().map_err(|e| {
+            error!("Could not serialize join-ue msg: {}", e);
+            IpcValidateError::InvalidMsg("Could not serialize message".to_string())
+        })?;
+        let (_, configuration) = context
+            .named
+            .first()
+            .ok_or_else(|| IpcValidateError::InvalidMsg("No configuration to name".to_string()))?;
+        let collateral = bitcoin::TxOut {
+            value: self.join.collateral,
+            script_pubkey: self
+                .collateral_script(configuration.clone())
+                .script_pubkey(&secp)?,
+        };
+        let return_address = wallet::get_new_address(rpc)?;
+
+        info!("Building the join-ue transactions. Data={:?}", self);
+
+        let (commit_tx, reveal_tx) = bitcoin_utils::create_commit_reveal_txs(
+            rpc,
+            &secp,
+            &return_address,
+            &data,
+            None,
+            Some(collateral),
+        )?;
+
+        let next_height = rpc
+            .get_block_count()
+            .map_err(bitcoin_utils::BitcoinUtilsError::from)?
+            + 1;
+        crate::collateral::check_join_ue(&secp, &reveal_tx, 0, &commit_tx, next_height, context)?;
+        debug!(
+            "Join-ue commit_txid={} reveal_txid={}",
+            commit_tx.compute_txid(),
+            reveal_tx.compute_txid()
+        );
+        Ok((commit_tx, reveal_tx))
+    }
+}
+
+impl IpcValidate for IpcJoinUeMsg {
     fn validate(&self) -> Result<(), IpcValidateError> {
-        if self.amount == bitcoin::Amount::MIN {
+        self.join.validate()?;
+        if self.timeout >= crate::collateral::LOCKTIME_THRESHOLD {
             return Err(IpcValidateError::InvalidField(
-                "value",
-                "Value must be greater than 0".to_string(),
+                "timeout",
+                format!(
+                    "Timeout must be a block height below {}",
+                    crate::collateral::LOCKTIME_THRESHOLD
+                ),
+            ));
+        }
+        if self.pk_eots == self.join.pubkey {
+            return Err(IpcValidateError::InvalidField(
+                "pk_eots",
+                "The EOTS key must differ from the validator key".to_string(),
+            ));
+        }
+        if self.nonce_commitment.start < 1 || self.nonce_commitment.count < 1 {
+            return Err(IpcValidateError::InvalidField(
+                "nonce_commitment",
+                "The EOTS nonce commitment needs start >= 1 and count >= 1".to_string(),
             ));
         }
         Ok(())
     }
 }
 
-impl IpcPrefundSubnetMsg {
-    // Locktime for the pre-release script
-    const RELEASE_LOCKTIME: u32 = 6;
-    // The total length of the op_return data - helper
-    const DATA_LEN: usize = IPC_TAG_LENGTH + SubnetId::INNER_LEN + ETH_ADDR_LEN;
-
-    /// Validates the join subnet message, for the given genesis info
-    pub fn validate_for_genesis_info(
-        &self,
-        genesis_info: &db::SubnetGenesisInfo,
-    ) -> Result<(), IpcValidateError> {
-        // Check if the subnet is already bootstrapped
-        if genesis_info.bootstrapped {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Subnet {} is already bootstrapped.",
-                self.subnet_id
-            )));
-        }
-
-        Ok(())
-    }
-
-    /// Reconstructs an IpcPrefundSubnetMsg from a bitcoin::Transaction.
-    ///
-    /// Given that:
-    ///   • The first output is an OP_RETURN containing our custom pushdata,
-    ///     whose layout is:
-    ///         [prefund tag | 32-byte txid | 20-byte alloy address]
-    ///   • The second output is the funding output with nonzero value.
-    ///
-    /// Returns an error if any expected data is missing or malformed.
-    pub fn from_tx(tx: &Transaction) -> Result<Self, IpcLibError> {
-        use bitcoin::blockdata::script::Instruction;
-
-        // Helper closure for error creation
-        let err = |msg: String| IpcLibError::MsgParseError(IPC_PREFUND_SUBNET_TAG, msg);
-
-        // Verify we have both required outputs
-        if tx.output.len() < 2 {
-            return Err(err("Transaction must have at least 2 outputs".into()));
-        }
-        // Get OP_RETURN data from first output
-        let op_return_data = tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(Instruction::PushBytes(data)) => Some(data.as_bytes()),
-                _ => None,
-            })
-            .ok_or_else(|| err("First output must be OP_RETURN with pushdata".into()))?;
-
-        // Check total length matches our expected format
-        if op_return_data.len() != Self::DATA_LEN {
-            return Err(err(format!(
-                "OP_RETURN data length mismatch: got {}, expected {}",
-                op_return_data.len(),
-                Self::DATA_LEN
-            )));
-        }
-
-        // Split data into its components
-        let (tag, rest) = op_return_data.split_at(IPC_TAG_LENGTH);
-        let (txid_bytes, addr_bytes) = rest.split_at(SubnetId::INNER_LEN);
-
-        // Verify tag
-        if tag != IPC_PREFUND_SUBNET_TAG.as_bytes() {
-            return Err(err(format!(
-                "Invalid tag: got '{}', expected '{}'",
-                String::from_utf8_lossy(tag),
-                IPC_PREFUND_SUBNET_TAG
-            )));
-        }
-
-        // Convert txid bytes to Txid
-        let txid20 = Txid20::from_slice(txid_bytes)
-            .map_err(|e| err(format!("Invalid txid bytes: {}", e)))?;
-        let subnet_id = SubnetId::from_txid20(&txid20);
-
-        // Convert address bytes to alloy Address
-        let address = alloy_primitives::Address::from_slice(addr_bytes);
-
-        // Get value from second output
-        let amount = tx.output[1].value;
-
-        Ok(Self {
-            subnet_id,
-            amount,
-            address,
-        })
-    }
-
-    pub fn to_tx(
-        &self,
-        fee_rate: bitcoin::FeeRate,
-        multisig_address: &bitcoin::Address,
-        release_address: &bitcoin::Address,
-    ) -> Result<Transaction, IpcLibError> {
-        let secp = bitcoin::secp256k1::Secp256k1::new();
-
-        //
-        // Create the first output: op_return with
-        // ipc tag, subnet_id (txid) and user's subnet address to fund
-        //
-
-        let prefund_tag: [u8; IPC_TAG_LENGTH] = IPC_PREFUND_SUBNET_TAG
-            .as_bytes()
-            .try_into()
-            .expect("IPC_PREFUND_SUBNET_TAG has incorrect length");
-        let subnet_id_txid: [u8; SubnetId::INNER_LEN] = self.subnet_id.txid20();
-        let subnet_addr: [u8; ETH_ADDR_LEN] = self.address.into_array();
-
-        // Construct op_return data
-        let mut op_return_data = [0u8; Self::DATA_LEN];
-
-        op_return_data[0..IPC_TAG_LENGTH].copy_from_slice(&prefund_tag);
-        op_return_data[IPC_TAG_LENGTH..(IPC_TAG_LENGTH + SubnetId::INNER_LEN)]
-            .copy_from_slice(&subnet_id_txid);
-        op_return_data[(IPC_TAG_LENGTH + SubnetId::INNER_LEN)..].copy_from_slice(&subnet_addr);
-
-        // Make op_return script and txout
-        let op_return_script = bitcoin_utils::make_op_return_script(op_return_data);
-        let data_value = op_return_script.minimal_non_dust_custom(fee_rate);
-
-        let data_tx_out = bitcoin::TxOut {
-            value: data_value,
-            script_pubkey: op_return_script,
-        };
-
-        //
-        // Create second output: pre-fund + pre-release script
-        //
-
-        let prefund_script = bitcoin_utils::create_send_with_timelock_release_tx_script(
-            &secp,
-            multisig_address,
-            release_address,
-            Self::RELEASE_LOCKTIME,
-        )?;
-        let prefund_tx_out = bitcoin::TxOut {
-            value: self.amount,
-            script_pubkey: prefund_script,
-        };
-
-        // Construct transaction
-
-        let tx_outs = vec![data_tx_out, prefund_tx_out];
-        let prefund_tx = bitcoin_utils::create_tx_from_txouts(tx_outs);
-        debug!("Prefund TX: {prefund_tx:?}");
-
-        Ok(prefund_tx)
-    }
-
-    pub fn submit_to_bitcoin(
-        &self,
-        rpc: &bitcoincore_rpc::Client,
-        multisig_address: &bitcoin::Address,
-    ) -> Result<Txid, IpcLibError> {
-        info!(
-            "Submitting pre-fund subnet msg to bitcoin. Multisig address = {}. Amount={}",
-            multisig_address, self.amount
-        );
-
-        let release_address = wallet::get_new_address(rpc)?;
-
-        // Construct, fund and sign the prefund transaction
-
-        let fee_rate = get_fee_rate(rpc, None, None);
-        let prefund_tx = self.to_tx(fee_rate, multisig_address, &release_address)?;
-
-        let prefund_tx = crate::wallet::fund_tx(rpc, prefund_tx, None)?;
-        trace!("Prefund funded TX: {prefund_tx:?}");
-        let prefund_tx = crate::wallet::sign_tx(rpc, prefund_tx)?;
-        trace!("Prefund signed TX: {prefund_tx:?}");
-
-        // Submit the prefund transaction to the mempool
-
-        let prefund_txid = prefund_tx.compute_txid();
-        match submit_to_mempool(rpc, vec![prefund_tx]) {
-            Ok(_) => {
-                info!(
-                    "Submitted prefund subnet msg for subnet_id={} prefund_txid={}",
-                    self.subnet_id, prefund_txid,
-                );
-                Ok(prefund_txid)
-            }
-            Err(e) => Err(IpcLibError::BitcoinUtilsError(e)),
-        }
-    }
-
-    /// Modifies the database to account for the join subnet message
-    pub fn save_to_db<D: db::DatabaseCore>(
-        &self,
-        db: &D,
-        block_height: u64,
-        txid: Txid,
-    ) -> Result<(), IpcLibError> {
-        let mut genesis_info =
-            db.get_subnet_genesis_info(self.subnet_id)?
-                .ok_or(IpcValidateError::InvalidMsg(format!(
-                    "subnet id={} does not exist",
-                    self.subnet_id
-                )))?;
-
-        self.validate_for_genesis_info(&genesis_info)?;
-
-        trace!("Processing {self:?}, adding new genesis_balance entry");
-
-        genesis_info.add_genesis_balance_entry(self.address, self.amount, txid, block_height);
-
-        let mut wtxn = db.write_txn()?;
-        db.save_subnet_genesis_info(&mut wtxn, self.subnet_id, &genesis_info)?;
-        wtxn.commit()?;
-
-        Ok(())
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct IpcFundSubnetMsg {
-    /// The subnet id of the subnet to prefund
+    /// The subnet id of the subnet to fund
     /// This is derived from 2nd output
     /// that is sent to the subnet multisig address
     pub subnet_id: SubnetId,
     /// The amount to deposit in the subnet
     #[serde(with = "bitcoin::amount::serde::as_sat")]
     pub amount: bitcoin::Amount,
-    /// The address to prefund in the subnet
+    /// The address to fund in the subnet
     pub address: alloy_primitives::Address,
 }
 
@@ -1130,13 +1168,26 @@ impl IpcFundSubnetMsg {
     // The total length of the op_return data - helper
     const DATA_LEN: usize = Self::FUND_TAG_LEN + SubnetId::INNER_LEN + ETH_ADDR_LEN;
 
-    /// Validates the fund msg for the given subnet
-    pub fn validate_for_subnet(&self, subnet: &db::SubnetState) -> Result<(), IpcValidateError> {
+    pub fn validate_for_subnet(
+        &self,
+        genesis_info: &db::SubnetGenesisInfo,
+        subnet: &db::SubnetState,
+    ) -> Result<(), IpcValidateError> {
         if subnet.is_killed_or_pending() {
             return Err(IpcValidateError::InvalidMsg(format!(
                 "Subnet {} is killed or marked for killing, cannot fund.",
                 self.subnet_id
             )));
+        }
+        let min_deposit = genesis_info.create_subnet_msg.min_deposit;
+        if self.amount < min_deposit {
+            return Err(IpcValidateError::InvalidField(
+                "amount",
+                format!(
+                    "Deposit must be at least {min_deposit}, supplied {}",
+                    self.amount
+                ),
+            ));
         }
 
         Ok(())
@@ -1159,29 +1210,32 @@ impl IpcFundSubnetMsg {
         }
     }
 
-    /// Modifies the database to account for the join subnet message
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
+        txn: &mut RwTxn,
         block_height: u64,
         block_hash: bitcoin::BlockHash,
         txid: Txid,
     ) -> Result<(), IpcLibError> {
+        let genesis_info = db.get_subnet_genesis_info_txn(txn, self.subnet_id)?.ok_or(
+            IpcValidateError::InvalidMsg(format!("subnet id={} does not exist", self.subnet_id)),
+        )?;
         let subnet_state =
-            db.get_subnet_state(self.subnet_id)?
+            db.get_subnet_state_txn(txn, self.subnet_id)?
                 .ok_or(IpcValidateError::InvalidMsg(format!(
-                    "subnet id={} does not exist",
+                    "subnet id={} is not bootstrapped",
                     self.subnet_id
                 )))?;
 
-        self.validate_for_subnet(&subnet_state)?;
+        self.validate_for_subnet(&genesis_info, &subnet_state)?;
 
         trace!("Processing {self:?}, adding new rootnet message");
 
         // Get next nonce
 
-        let nonce = db.get_next_rootnet_msg_nonce(self.subnet_id)?;
-        let mut wtxn = db.write_txn()?;
+        let nonce = db.get_next_rootnet_msg_nonce_txn(txn, self.subnet_id)?;
+        let mut wtxn = db.nested_write_txn(txn)?;
         // Construct rootnet message
         let rootnet_msg = self.to_rootnet_message(nonce, block_height, block_hash, txid);
         debug!("New rootnet message: {rootnet_msg:?}");
@@ -1294,7 +1348,7 @@ impl IpcFundSubnetMsg {
         };
 
         //
-        // Create second output: pre-fund + pre-release script
+        // Create second output: amount sent to the multisig address
         //
 
         let fund_tx_out = bitcoin::TxOut {
@@ -1324,13 +1378,13 @@ impl IpcFundSubnetMsg {
         let fee_rate = get_fee_rate(rpc, None, None);
         let fund_tx = self.to_tx(fee_rate, multisig_address)?;
 
-        // Construct, fund and sign the prefund transaction
+        // Construct, fund and sign the transaction
         let fund_tx = crate::wallet::fund_tx(rpc, fund_tx, None)?;
         trace!("Fund msg funded TX: {fund_tx:?}");
         let fund_tx = crate::wallet::sign_tx(rpc, fund_tx)?;
         trace!("Fund msg signed TX: {fund_tx:?}");
 
-        // Submit the prefund transaction to the mempool
+        // Submit the transaction to the mempool
 
         let fund_txid = fund_tx.compute_txid();
         match submit_to_mempool(rpc, vec![fund_tx]) {
@@ -1421,7 +1475,7 @@ pub struct IpcErcSupplyAdjustment {
 }
 
 /// ERC20 cross-subnet transfer (IPC:ETX).
-/// In the wire format (BatchTransferWireData), destination_subnet_id is the HashMap key
+/// In the wire format (BatchTransferWireData), destination_subnet_id is the map key
 /// and is NOT repeated in each record — reconstructed on deserialization.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct IpcCrossSubnetErcTransfer {
@@ -1438,7 +1492,7 @@ pub struct IpcCrossSubnetErcTransfer {
 }
 
 /// Wire-only inner type for ERC transfers, grouped by destination_subnet_id.
-/// destination_subnet_id is the HashMap key — not repeated in each record.
+/// destination_subnet_id is the map key — not repeated in each record.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct IpcCrossSubnetErcTransferWire {
     home_subnet_id: SubnetId,
@@ -1453,19 +1507,68 @@ struct IpcCrossSubnetErcTransferWire {
 /// (ETR before ETS before ETX — guarantees metadata and supply are available before transfers.)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub(crate) struct BatchTransferWireData {
-    /// Native BTC transfers grouped by destination subnet
-    transfers: HashMap<Txid20, Vec<(alloy_primitives::Address, Amount)>>,
+    transfers: BTreeMap<Txid20, Vec<(alloy_primitives::Address, Amount)>>,
     /// ERC20 token registrations (IPC:ETR)
     token_registrations: Vec<IpcErcTokenRegistration>,
     /// ERC20 supply adjustments (IPC:ETS) — mint/burn on S_home
     #[serde(default)]
     token_supply_adjustments: Vec<IpcErcSupplyAdjustment>,
     /// ERC20 cross-subnet transfers grouped by destination subnet (IPC:ETX)
-    token_transfers: HashMap<Txid20, Vec<IpcCrossSubnetErcTransferWire>>,
+    token_transfers: BTreeMap<Txid20, Vec<IpcCrossSubnetErcTransferWire>>,
+    slash_signatures: Vec<SlashSignatureEntry>,
+}
+
+/// The transfer batches of `transfers`: one per destination subnet, in ascending `txid20`
+/// order, with the sum of its transfers.
+pub(crate) fn transfer_batches(transfers: &[IpcCrossSubnetTransfer]) -> BTreeMap<Txid20, Amount> {
+    let mut batches = BTreeMap::new();
+    for transfer in transfers {
+        *batches
+            .entry(transfer.destination_subnet_id.txid20())
+            .or_insert(Amount::ZERO) += transfer.amount;
+    }
+    batches
+}
+
+/// The configuration that signs a checkpoint's fund inputs: its keys, threshold and address.
+#[derive(Debug, Clone)]
+pub struct CheckpointSigner {
+    pub keys: Vec<multisig::WeightedKey>,
+    pub threshold: multisig::Power,
+    pub address: bitcoin::Address,
+}
+
+impl CheckpointSigner {
+    pub fn of_committee(committee: &db::SubnetCommittee) -> Self {
+        Self {
+            keys: committee.validator_weighted_keys(),
+            threshold: committee.threshold,
+            address: committee.address_checked(),
+        }
+    }
+
+    pub fn of_configuration(
+        subnet_id: &SubnetId,
+        configuration: &multisig::Configuration,
+    ) -> Result<Self, IpcLibError> {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let address = create_subnet_multisig_address(
+            &secp,
+            subnet_id,
+            &configuration.keys,
+            configuration.threshold,
+            NETWORK,
+        )?;
+        Ok(Self {
+            keys: configuration.keys.clone(),
+            threshold: configuration.threshold,
+            address,
+        })
+    }
 }
 
 /// Checkpoint message for a subnet
-/// Note: currently the maximum number of withdrawals and transfers is 255 each
+/// Note: currently the maximum number of withdrawals and transfer batches is 255 each
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct IpcCheckpointSubnetMsg {
     /// The subnet id
@@ -1491,6 +1594,8 @@ pub struct IpcCheckpointSubnetMsg {
     /// ERC20 cross-subnet transfers (IPC:ETX)
     #[serde(default)]
     pub token_transfers: Vec<IpcCrossSubnetErcTransfer>,
+    #[serde(default)]
+    pub slash_signatures: Vec<SlashSignatureEntry>,
     /// Unstakes for validators leaving the subnet
     #[serde(default, skip_deserializing)]
     pub unstakes: Vec<IpcUnstake>,
@@ -1500,6 +1605,9 @@ pub struct IpcCheckpointSubnetMsg {
     /// The flag marking the subnet killed, ie. the last checkpoint
     #[serde(default, skip_deserializing)]
     pub is_kill_checkpoint: bool,
+    /// The flag marking the rotation checkpoint of an epoch
+    #[serde(default, skip_deserializing)]
+    pub is_rotation_checkpoint: bool,
 }
 
 impl IpcValidate for IpcCheckpointSubnetMsg {
@@ -1580,17 +1688,11 @@ impl IpcValidate for IpcCheckpointSubnetMsg {
             }
         }
 
-        let distinct_destination_subnets: std::collections::BTreeSet<_> = self
-            .transfers
-            .iter()
-            .map(|t| t.destination_subnet_id)
-            .collect();
-
-        // Each destination subnet requires a separate batch transfer output
-        if distinct_destination_subnets.len() > u8::MAX as usize {
+        let batches = transfer_batches(&self.transfers).len();
+        if batches > u8::MAX as usize {
             return Err(IpcValidateError::InvalidMsg(format!(
                 "Number of batch transfer destination subnets ({}) exceeds maximum allowed ({})",
-                distinct_destination_subnets.len(),
+                batches,
                 u8::MAX
             )));
         }
@@ -1623,6 +1725,68 @@ impl IpcValidate for IpcCheckpointSubnetMsg {
     }
 }
 
+/// Output indices of a checkpoint transaction: the OP_RETURN output, the withdrawals, the
+/// commitment output if the checkpoint has batch data, the transfer batches, the unstakes, then
+/// the change. The builder, the parser and the batch transfer reveal check all use it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CheckpointOutputs {
+    pub withdrawals: usize,
+    pub has_commitment: bool,
+    pub batches: usize,
+    pub unstakes: usize,
+}
+
+impl CheckpointOutputs {
+    /// The indices in a checkpoint transaction of `output_count` outputs with these counts from
+    /// its OP_RETURN data. Without transfer batches, the output count tells whether there is a
+    /// commitment output. Only a kill checkpoint with unstakes has no change: they take its
+    /// remainder.
+    fn parsed(
+        output_count: usize,
+        withdrawals: usize,
+        batches: usize,
+        unstakes: usize,
+        kill: bool,
+    ) -> Self {
+        let without_commitment = CheckpointOutputs {
+            withdrawals,
+            has_commitment: false,
+            batches,
+            unstakes,
+        };
+        let has_change = !(kill && unstakes > 0);
+        CheckpointOutputs {
+            has_commitment: batches > 0
+                || output_count > without_commitment.change() + usize::from(has_change),
+            ..without_commitment
+        }
+    }
+
+    pub(crate) fn withdrawal(&self, i: usize) -> usize {
+        1 + i
+    }
+
+    /// Index of the batch transfer commitment output, if the checkpoint has one
+    pub(crate) fn commitment(&self) -> usize {
+        self.withdrawal(self.withdrawals)
+    }
+
+    /// Index of the output that pays transfer batch `i` (the batches in ascending `txid20`
+    /// order of their destinations)
+    pub(crate) fn transfer(&self, i: usize) -> usize {
+        self.commitment() + usize::from(self.has_commitment) + i
+    }
+
+    pub(crate) fn unstake(&self, i: usize) -> usize {
+        self.transfer(self.batches) + i
+    }
+
+    /// Index of the change output, if the checkpoint has one: the number of outputs before it
+    pub(crate) fn change(&self) -> usize {
+        self.unstake(self.unstakes)
+    }
+}
+
 impl IpcCheckpointSubnetMsg {
     // Length of the withdrawal + transfer + unstake markers, 1 byte each
     const MARKERS_LEN: usize = 3;
@@ -1630,8 +1794,9 @@ impl IpcCheckpointSubnetMsg {
     const HEIGHT_LEN: usize = std::mem::size_of::<u64>();
     // u64 length
     const COMMITTEE_CONF_LEN: usize = std::mem::size_of::<u64>();
-    // bool length
-    const KILLED_LEN: usize = std::mem::size_of::<u8>();
+    const FLAGS_LEN: usize = std::mem::size_of::<u8>();
+    pub const FLAG_KILL: u8 = 0x01;
+    pub const FLAG_ROTATION: u8 = 0x04;
     // The total length of the op_return data - helper
     const DATA_LEN: usize = IPC_TAG_LENGTH
         + SubnetId::INNER_LEN
@@ -1639,7 +1804,7 @@ impl IpcCheckpointSubnetMsg {
         + Self::MARKERS_LEN
         + Self::HEIGHT_LEN
         + Self::COMMITTEE_CONF_LEN
-        + Self::KILLED_LEN;
+        + Self::FLAGS_LEN;
 
     const TAG_OFFSET: usize = 0;
     const TXID_OFFSET: usize = Self::TAG_OFFSET + IPC_TAG_LENGTH;
@@ -1647,9 +1812,21 @@ impl IpcCheckpointSubnetMsg {
     const HEIGHT_OFFSET: usize = Self::HASH_OFFSET + bitcoin::hashes::sha256::Hash::LEN;
     const MARKERS_OFFSET: usize = Self::HEIGHT_OFFSET + Self::HEIGHT_LEN;
     const COMMITTEE_CONF_OFFSET: usize = Self::MARKERS_OFFSET + Self::MARKERS_LEN;
-    const KILLED_OFFSET: usize = Self::COMMITTEE_CONF_OFFSET + Self::COMMITTEE_CONF_LEN;
+    const FLAGS_OFFSET: usize = Self::COMMITTEE_CONF_OFFSET + Self::COMMITTEE_CONF_LEN;
 
-    fn make_metadata_tx_out(&self, fee_rate: bitcoin::FeeRate) -> bitcoin::TxOut {
+    fn flags(&self) -> u8 {
+        (if self.is_kill_checkpoint {
+            Self::FLAG_KILL
+        } else {
+            0
+        }) | (if self.is_rotation_checkpoint {
+            Self::FLAG_ROTATION
+        } else {
+            0
+        })
+    }
+
+    pub(crate) fn make_metadata_tx_out(&self, fee_rate: bitcoin::FeeRate) -> bitcoin::TxOut {
         let mut op_return_data = [0u8; Self::DATA_LEN];
 
         // Copy tag
@@ -1670,14 +1847,15 @@ impl IpcCheckpointSubnetMsg {
 
         // Set marker values
         op_return_data[Self::MARKERS_OFFSET] = self.withdrawals.len().min(255) as u8; // Withdrawal count
-        op_return_data[Self::MARKERS_OFFSET + 1] = self.transfers.len().min(255) as u8; // Transfer count
+        op_return_data[Self::MARKERS_OFFSET + 1] =
+            u8::try_from(transfer_batches(&self.transfers).len())
+                .expect("validate: at most 255 destination subnets"); // Transfer batch count
         op_return_data[Self::MARKERS_OFFSET + 2] = self.unstakes.len().min(255) as u8; // Unstake count
                                                                                        // Add committee configuration number
-        op_return_data[Self::COMMITTEE_CONF_OFFSET..Self::KILLED_OFFSET]
+        op_return_data[Self::COMMITTEE_CONF_OFFSET..Self::FLAGS_OFFSET]
             .copy_from_slice(&self.next_committee_configuration_number.to_le_bytes());
 
-        // Add killed flag
-        op_return_data[Self::KILLED_OFFSET] = if self.is_kill_checkpoint { 1 } else { 0 };
+        op_return_data[Self::FLAGS_OFFSET] = self.flags();
 
         // Required to do since [u8; 78] for some reason doesn't implement pusbytes
         let push_bytes: &bitcoin::script::PushBytes =
@@ -1728,16 +1906,50 @@ impl IpcCheckpointSubnetMsg {
         let transfer_count = op_return_data[Self::MARKERS_OFFSET + 1];
         let unstake_count = op_return_data[Self::MARKERS_OFFSET + 2];
 
-        // Extract the killed flag
-        let killed = op_return_data[Self::KILLED_OFFSET] != 0;
+        let killed = op_return_data[Self::FLAGS_OFFSET] & Self::FLAG_KILL != 0;
 
         Ok((withdrawal_count, transfer_count, unstake_count, killed))
     }
 
-    fn make_batched_transfer_data(&self) -> Result<Vec<u8>, IpcLibError> {
+    /// Whether the checkpoint transaction `tx` has a commitment output.
+    pub fn has_commitment_output(tx: &bitcoin::Transaction) -> Result<bool, IpcLibError> {
+        let metadata_tx_out = tx.output.first().ok_or_else(|| {
+            IpcLibError::MsgParseError(IPC_CHECKPOINT_TAG, "No outputs".to_string())
+        })?;
+        let (withdrawals, batches, unstakes, kill) =
+            Self::extract_markers_from_metadata_tx_out(metadata_tx_out)?;
+        let outputs = CheckpointOutputs::parsed(
+            tx.output.len(),
+            withdrawals.into(),
+            batches.into(),
+            unstakes.into(),
+            kill,
+        );
+        Ok(outputs.has_commitment)
+    }
+
+    pub(crate) fn checkpoint_outputs(&self) -> CheckpointOutputs {
+        CheckpointOutputs {
+            withdrawals: self.withdrawals.len(),
+            has_commitment: self.has_batch_data(),
+            batches: transfer_batches(&self.transfers).len(),
+            unstakes: self.unstakes.len(),
+        }
+    }
+
+    /// Whether the checkpoint carries batch transfer data, and so a commitment output
+    pub(crate) fn has_batch_data(&self) -> bool {
+        !self.transfers.is_empty()
+            || !self.token_registrations.is_empty()
+            || !self.token_supply_adjustments.is_empty()
+            || !self.token_transfers.is_empty()
+            || !self.slash_signatures.is_empty()
+    }
+
+    pub(crate) fn make_batched_transfer_data(&self) -> Result<Vec<u8>, IpcLibError> {
         // Group native transfers by destination subnet_id
-        let mut transfers_by_subnet: HashMap<Txid20, Vec<(alloy_primitives::Address, Amount)>> =
-            HashMap::new();
+        let mut transfers_by_subnet: BTreeMap<Txid20, Vec<(alloy_primitives::Address, Amount)>> =
+            BTreeMap::new();
         for transfer in &self.transfers {
             let key = transfer.destination_subnet_id.txid20();
             transfers_by_subnet
@@ -1747,7 +1959,8 @@ impl IpcCheckpointSubnetMsg {
         }
 
         // Group ERC transfers by destination subnet_id
-        let mut erc_by_subnet: HashMap<Txid20, Vec<IpcCrossSubnetErcTransferWire>> = HashMap::new();
+        let mut erc_by_subnet: BTreeMap<Txid20, Vec<IpcCrossSubnetErcTransferWire>> =
+            BTreeMap::new();
         for etx in &self.token_transfers {
             let wire = IpcCrossSubnetErcTransferWire {
                 home_subnet_id: etx.home_subnet_id,
@@ -1761,11 +1974,14 @@ impl IpcCheckpointSubnetMsg {
                 .push(wire);
         }
 
+        let mut slash_signatures = self.slash_signatures.clone();
+        slash_signatures.sort_by_key(|e| (e.txid, e.vout));
         let wire_data = BatchTransferWireData {
             transfers: transfers_by_subnet,
             token_registrations: self.token_registrations.clone(),
             token_supply_adjustments: self.token_supply_adjustments.clone(),
             token_transfers: erc_by_subnet,
+            slash_signatures,
         };
 
         let binary: Vec<u8> = postcard::to_stdvec(&wire_data).map_err(|e| {
@@ -1783,16 +1999,12 @@ impl IpcCheckpointSubnetMsg {
         Ok(complete_data)
     }
 
-    fn make_batched_transfer(
-        &self,
-        fee_rate: bitcoin::FeeRate,
-        return_address: &bitcoin::Address,
-    ) -> Result<(bitcoin::TxOut, bitcoin::Witness, bitcoin::TxOut), IpcLibError> {
-        let batched_transfer_data = self.make_batched_transfer_data()?;
+    /// The commitment scriptPubKey of batch transfer `data` and its revealing witness
+    fn batch_transfer_commitment(
+        data: &[u8],
+    ) -> Result<(bitcoin::ScriptBuf, bitcoin::Witness), IpcLibError> {
         let secp = bitcoin::secp256k1::Secp256k1::new();
-
-        // Construct the script that will contain the data
-        let commit_script = bitcoin_utils::make_push_data_script(batched_transfer_data.as_slice());
+        let commit_script = bitcoin_utils::make_push_data_script(data);
 
         let unspendable_pubkey = bitcoin_utils::unspenable_internal_key();
         let builder = bitcoin::taproot::TaprootBuilder::new()
@@ -1808,8 +2020,6 @@ impl IpcCheckpointSubnetMsg {
             commit_spend_info.merkle_root(),
         );
 
-        // Make the reveal transaction to calculate weight
-
         let control_block = commit_spend_info
             .control_block(&(
                 commit_script.clone(),
@@ -1819,29 +2029,54 @@ impl IpcCheckpointSubnetMsg {
 
         let reveal_witness =
             bitcoin::Witness::from_slice(&[commit_script.to_bytes(), control_block.serialize()]);
+        Ok((commit_script_pubkey, reveal_witness))
+    }
 
-        let reveal_tx_out = bitcoin::TxOut {
-            value: return_address
-                .script_pubkey()
-                .minimal_non_dust_custom(fee_rate),
-            script_pubkey: return_address.script_pubkey(),
-        };
-
-        let reveal_tx = Transaction {
+    /// The batch transfer reveal with `witness`, its commitment outpoint set later
+    fn batch_transfer_reveal(witness: bitcoin::Witness, output: bitcoin::TxOut) -> Transaction {
+        Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: bitcoin::absolute::LockTime::ZERO,
             input: vec![bitcoin::TxIn {
                 previous_output: bitcoin::OutPoint {
-                    // This will be replaced by the commit txid after
-                    // constructing the checkpoint transaction
                     txid: bitcoin::Txid::all_zeros(),
                     vout: 0,
                 },
-                witness: reveal_witness.clone(),
+                witness,
                 ..Default::default()
             }],
-            output: vec![reveal_tx_out.clone()],
+            output: vec![output],
+        }
+    }
+
+    /// The weight of the batch transfer reveal of this checkpoint's data
+    pub fn batch_transfer_reveal_weight(&self) -> Result<bitcoin::Weight, IpcLibError> {
+        let (_, witness) = Self::batch_transfer_commitment(&self.make_batched_transfer_data()?)?;
+        let output = bitcoin::TxOut {
+            value: Amount::ZERO,
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0; 34]),
         };
+        Ok(Self::batch_transfer_reveal(witness, output).weight())
+    }
+
+    fn make_batched_transfer(
+        &self,
+        fee_rate: bitcoin::FeeRate,
+        return_address: &bitcoin::Address,
+    ) -> Result<(bitcoin::TxOut, bitcoin::Witness, bitcoin::TxOut), IpcLibError> {
+        let (commit_script_pubkey, reveal_witness) =
+            Self::batch_transfer_commitment(&self.make_batched_transfer_data()?)?;
+
+        // The reveal output must clear the node's dust limit at its default relay fee too
+        let reveal_tx_out = bitcoin::TxOut {
+            value: return_address
+                .script_pubkey()
+                .minimal_non_dust_custom(fee_rate)
+                .max(return_address.script_pubkey().minimal_non_dust()),
+            script_pubkey: return_address.script_pubkey(),
+        };
+
+        let reveal_tx = Self::batch_transfer_reveal(reveal_witness.clone(), reveal_tx_out.clone());
 
         // Get the weight of the reveal transaction
         let reveal_tx_weight = reveal_tx.weight();
@@ -1897,23 +2132,13 @@ impl IpcCheckpointSubnetMsg {
         Ok(())
     }
 
-    /// Returns the vout of the batched transfer commit output, if present
-    /// Useful for constructing the reveal transaction
+    /// The commitment output of the checkpoint `txid`, which the batch transfer reveal spends,
+    /// if the checkpoint has batch data
     fn batch_transfer_commit_outpoint(&self, txid: bitcoin::Txid) -> Option<bitcoin::OutPoint> {
-        if self.transfers.is_empty()
-            && self.token_registrations.is_empty()
-            && self.token_supply_adjustments.is_empty()
-            && self.token_transfers.is_empty()
-        {
-            return None;
-        }
-
-        // Calculate batch_transfer vout based on the number of withdrawals and unstakes
-        // position after the metadata output, all withdrawal outputs and all unstake outputs
-        // i.e., 1 (metadata) + withdrawals.len() + unstakes.len() if present
-        let vout = 1 + self.withdrawals.len() as u32 + self.unstakes.len() as u32;
-
-        Some(bitcoin::OutPoint { txid, vout })
+        self.has_batch_data().then(|| bitcoin::OutPoint {
+            txid,
+            vout: self.checkpoint_outputs().commitment() as u32,
+        })
     }
 
     /// Makes a batched transfer reveal transaction
@@ -1923,11 +2148,7 @@ impl IpcCheckpointSubnetMsg {
         fee_rate: bitcoin::FeeRate,
         return_address: &bitcoin::Address,
     ) -> Result<Option<Transaction>, IpcLibError> {
-        if self.transfers.is_empty()
-            && self.token_registrations.is_empty()
-            && self.token_supply_adjustments.is_empty()
-            && self.token_transfers.is_empty()
-        {
+        if !self.has_batch_data() {
             return Ok(None);
         }
 
@@ -1970,14 +2191,32 @@ impl IpcCheckpointSubnetMsg {
         fee_rate: bitcoin::FeeRate,
         unspent: &[bitcoincore_rpc::json::ListUnspentResultEntry],
     ) -> Result<bitcoin::Psbt, IpcLibError> {
+        self.build_checkpoint_psbt(
+            &CheckpointSigner::of_committee(committee),
+            &next_committee.address_checked(),
+            committee != next_committee || self.is_kill_checkpoint,
+            fee_rate,
+            unspent,
+        )
+    }
+
+    /// The checkpoint PSBT: fund inputs from `unspent`, locked under `signer`, change to
+    /// `change_address`, and with `exhaust_unspent` every input of `unspent` (a rotation or
+    /// the kill checkpoint).
+    pub fn build_checkpoint_psbt(
+        &self,
+        signer: &CheckpointSigner,
+        change_address: &bitcoin::Address,
+        exhaust_unspent: bool,
+        fee_rate: bitcoin::FeeRate,
+        unspent: &[bitcoincore_rpc::json::ListUnspentResultEntry],
+    ) -> Result<bitcoin::Psbt, IpcLibError> {
         debug!(
             "Creating checkpoint transactions for subnet_id={}",
             self.subnet_id
         );
 
-        // Check if committee rotation is happening
-        let exhaust_unspent = committee != next_committee || self.is_kill_checkpoint;
-        let committee_change_address = next_committee.address_checked();
+        let committee_change_address = change_address.clone();
 
         let mut tx_outs = vec![];
 
@@ -2006,46 +2245,23 @@ impl IpcCheckpointSubnetMsg {
         }
 
         //
-        // Add batched transfer output commit tx, if present
         //
-        let has_transfers = !self.transfers.is_empty()
-            || !self.token_registrations.is_empty()
-            || !self.token_supply_adjustments.is_empty()
-            || !self.token_transfers.is_empty();
-        if has_transfers {
-            let (commit_tx_out, _, _) =
-                self.make_batched_transfer(fee_rate, &committee.address_checked())?;
-
-            // Push commit tx output
+        let outputs = self.checkpoint_outputs();
+        if self.has_batch_data() {
+            debug_assert_eq!(tx_outs.len(), outputs.commitment());
+            let (commit_tx_out, _, _) = self.make_batched_transfer(fee_rate, &signer.address)?;
             tx_outs.push(commit_tx_out);
 
-            // Group transfers by subnet id (txid20)
-            let mut transfers_by_subnet: HashMap<
-                Txid20,
-                (Amount, bitcoin::Address<NetworkUnchecked>),
-            > = HashMap::new();
-
-            for transfer in &self.transfers {
-                let subnet_txid20 = transfer.destination_subnet_id.txid20();
-
-                if let Some(multisig_addr) = &transfer.subnet_multisig_address {
-                    let entry = transfers_by_subnet
-                        .entry(subnet_txid20)
-                        .or_insert((Amount::ZERO, multisig_addr.clone()));
-
-                    // Add to the total amount for this subnet
-                    entry.0 += transfer.amount;
-                } else {
-                    return Err(IpcValidateError::InvalidField(
+            for (txid20, total_amount) in transfer_batches(&self.transfers) {
+                let multisig_addr = self
+                    .transfers
+                    .iter()
+                    .find(|t| t.destination_subnet_id.txid20() == txid20)
+                    .and_then(|t| t.subnet_multisig_address.clone())
+                    .ok_or(IpcValidateError::InvalidField(
                         "transfer.subnet_multisig_address",
                         "subnet_multisig_address must be defined".to_string(),
-                    )
-                    .into());
-                }
-            }
-
-            // Add transfer outputs - one per unique subnet
-            for (_, (total_amount, multisig_addr)) in transfers_by_subnet {
+                    ))?;
                 tx_outs.push(bitcoin::TxOut {
                     value: total_amount,
                     script_pubkey: multisig_addr
@@ -2072,16 +2288,17 @@ impl IpcCheckpointSubnetMsg {
                     .script_pubkey(),
             });
         }
+        debug_assert_eq!(tx_outs.len(), outputs.change());
 
         //
         // Create the checkpoint unsigned transaction
         //
 
-        let committee_keys = committee.validator_weighted_keys();
+        let committee_keys = signer.keys.clone();
 
         let mut checkpoint_tx = multisig::construct_spend_unsigned_transaction(
             &committee_keys,
-            committee.threshold,
+            signer.threshold,
             &committee_change_address,
             unspent,
             exhaust_unspent,
@@ -2115,14 +2332,10 @@ impl IpcCheckpointSubnetMsg {
             let total_unstake_amount: Amount = self.unstakes.iter().map(|u| u.amount).sum();
 
             if total_unstake_amount > Amount::ZERO {
-                // Modify the last N tx_outs which are the unstake outputs
-                let num_unstakes = self.unstakes.len();
-                let unstake_start_index = tx_outs.len() - num_unstakes;
-
                 // Distribute the change proportionally among unstake outputs
                 let mut distributed_amount = Amount::ZERO;
                 for (i, unstake) in self.unstakes.iter().enumerate() {
-                    let output_index = unstake_start_index + i;
+                    let output_index = outputs.unstake(i);
                     if output_index < tx_outs.len() {
                         let proportion =
                             unstake.amount.to_sat() as f64 / total_unstake_amount.to_sat() as f64;
@@ -2145,13 +2358,13 @@ impl IpcCheckpointSubnetMsg {
 
                 debug!(
                     "Redistributed {} change among {} unstake outputs",
-                    change_amount, num_unstakes
+                    change_amount, outputs.unstakes
                 );
 
                 // Reconstruct the transaction with updated tx_outs
                 checkpoint_tx = multisig::construct_spend_unsigned_transaction(
                     &committee_keys,
-                    committee.threshold,
+                    signer.threshold,
                     &committee_change_address,
                     unspent,
                     exhaust_unspent,
@@ -2167,7 +2380,7 @@ impl IpcCheckpointSubnetMsg {
             &secp,
             &self.subnet_id,
             &committee_keys,
-            committee.threshold,
+            signer.threshold,
             &committee_change_address,
             unspent,
             exhaust_unspent,
@@ -2192,14 +2405,16 @@ impl IpcCheckpointSubnetMsg {
     ///
     /// The checkpoint transaction has:
     /// 1. An OP_RETURN output with metadata in the format:
-    ///    [checkpoint tag | 32-byte subnet ID txid | 32-byte checkpoint hash | 8-byte checkpoint height | 1-byte withdrawal count | 1-byte transfer count | 1-byte unstake count | 8-byte committee configuration number | 1-byte killed flag]
+    ///    [checkpoint tag | 20-byte subnet ID txid | 32-byte checkpoint hash | 8-byte checkpoint height | 1-byte withdrawal count | 1-byte transfer batch count | 1-byte unstake count | 8-byte configuration number | 1-byte killed flag]
     /// 2. Withdrawal outputs for each withdrawal
-    /// 3. Optional batch transfer commit output if transfers exist
-    /// 4. Transfer outputs for each transfer
+    /// 3. The batch transfer commitment output, if the checkpoint has batch data
+    /// 4. One transfer output per destination subnet
+    /// 5. Unstake outputs, then the change ([`CheckpointOutputs`])
     ///
     /// Returns an error if the transaction doesn't match the expected format.
     pub fn from_checkpoint_tx<D: db::DatabaseCore>(
         db: &D,
+        txn: &RoTxn,
         tx: &Transaction,
     ) -> Result<Self, IpcLibError> {
         use bitcoin::blockdata::script::Instruction;
@@ -2264,22 +2479,27 @@ impl IpcCheckpointSubnetMsg {
         let unstakes_count = op_return_data[Self::MARKERS_OFFSET + 2] as usize;
 
         // Extract committee configuration number
-        let committee_conf_bytes =
-            &op_return_data[Self::COMMITTEE_CONF_OFFSET..Self::KILLED_OFFSET];
+        let committee_conf_bytes = &op_return_data[Self::COMMITTEE_CONF_OFFSET..Self::FLAGS_OFFSET];
         let next_committee_configuration_number =
             u64::from_le_bytes(committee_conf_bytes.try_into().map_err(|_| {
                 err("Failed to convert committee configuration number bytes to u64".to_string())
             })?);
 
-        // Extract killed flag
-        let kill_checkpoint = op_return_data[Self::KILLED_OFFSET] != 0;
+        let flags = op_return_data[Self::FLAGS_OFFSET];
+        if flags & !(Self::FLAG_KILL | Self::FLAG_ROTATION) != 0 {
+            return Err(err(format!("Unknown flag bits set: {flags:#04x}")));
+        }
+        let kill_checkpoint = flags & Self::FLAG_KILL != 0;
+        let rotation_checkpoint = flags & Self::FLAG_ROTATION != 0;
 
-        // Check if we have enough outputs for all the withdrawals, unstakes and transfers
-        let expected_outputs = 1 + // metadata
-               withdrawals_count + // withdrawals
-               unstakes_count + // unstakes
-               (if batch_transfers_count > 0 { 1 } else { 0 }) + // batch transfer commit (if needed)
-               batch_transfers_count; // transfers
+        let outputs = CheckpointOutputs::parsed(
+            tx.output.len(),
+            withdrawals_count,
+            batch_transfers_count,
+            unstakes_count,
+            kill_checkpoint,
+        );
+        let expected_outputs = outputs.change();
 
         if tx.output.len() < expected_outputs {
             return Err(err(format!(
@@ -2290,19 +2510,19 @@ impl IpcCheckpointSubnetMsg {
         }
 
         let subnet = db
-            .get_subnet_state(subnet_id)?
+            .get_subnet_state_txn(txn, subnet_id)?
             .ok_or(err(format!("Subnet {} not found", subnet_id)))?;
 
         // Parse withdrawals
         let mut withdrawals = Vec::with_capacity(withdrawals_count);
         for i in 0..withdrawals_count {
-            let txout = &tx.output[1 + i]; // 1-based index (after metadata)
+            let txout = &tx.output[outputs.withdrawal(i)];
             let amount = txout.value;
             let address =
                 bitcoin::Address::from_script(&txout.script_pubkey, NETWORK).map_err(|_| {
                     err(format!(
                         "Could not parse address from withdrawal output {}",
-                        1 + i
+                        outputs.withdrawal(i)
                     ))
                 })?;
             let address = address.into_unchecked();
@@ -2313,13 +2533,13 @@ impl IpcCheckpointSubnetMsg {
         // Parse unstakes
         let mut unstakes = Vec::with_capacity(unstakes_count);
         for i in 0..unstakes_count {
-            let txout = &tx.output[1 + withdrawals_count + i]; // After metadata and withdrawals
+            let txout = &tx.output[outputs.unstake(i)];
             let amount = txout.value;
             let address =
                 bitcoin::Address::from_script(&txout.script_pubkey, NETWORK).map_err(|_| {
                     err(format!(
                         "Could not parse address from unstake output {}",
-                        1 + withdrawals_count + i
+                        outputs.unstake(i)
                     ))
                 })?;
             let address = address.into_unchecked();
@@ -2345,13 +2565,10 @@ impl IpcCheckpointSubnetMsg {
             });
         }
 
-        // If there are batch transfers, there should be a batch transfer commit output
         if batch_transfers_count > 0 {
-            // Start after metadata + withdrawals + unstakes + batch commit
-            let transfer_start_index = 1 + withdrawals_count + unstakes_count + 1;
-
             for i in 0..batch_transfers_count {
-                let txout = &tx.output[transfer_start_index + i];
+                let transfer_output_index = outputs.transfer(i);
+                let txout = &tx.output[transfer_output_index];
 
                 // For transfers, we can only extract the multisig address from the output
                 // The subnet_id and user_address would need to be provided by the batch reveal transaction
@@ -2359,12 +2576,12 @@ impl IpcCheckpointSubnetMsg {
                     bitcoin::Address::from_script(&txout.script_pubkey, NETWORK).map_err(|_| {
                         err(format!(
                             "Could not parse address from transfer output {}",
-                            transfer_start_index + i
+                            transfer_output_index
                         ))
                     })?;
                 let subnet_multisig_address = subnet_multisig_address.into_unchecked();
 
-                match db.get_subnet_by_multisig_address(&subnet_multisig_address) {
+                match db.get_subnet_by_multisig_address_txn(txn, &subnet_multisig_address) {
                     Ok(Some(subnet)) => {
                         trace!(
                             "Found subnet {} for multisig address {:?}",
@@ -2387,7 +2604,7 @@ impl IpcCheckpointSubnetMsg {
 
         // Extract the change address if present (should be the last output)
         let change_address = if tx.output.len() > expected_outputs {
-            let change_output = &tx.output[tx.output.len() - 1];
+            let change_output = &tx.output[outputs.change()];
             let addr = bitcoin::Address::from_script(&change_output.script_pubkey, NETWORK)
                 .map_err(|_| err("Could not parse change address from last output".to_string()))?;
             let addr = addr.into_unchecked();
@@ -2407,8 +2624,10 @@ impl IpcCheckpointSubnetMsg {
             token_registrations: vec![],
             token_supply_adjustments: vec![],
             token_transfers: vec![],
+            slash_signatures: vec![],
             change_address,
             is_kill_checkpoint: kill_checkpoint,
+            is_rotation_checkpoint: rotation_checkpoint,
         })
     }
 
@@ -2421,77 +2640,104 @@ impl IpcCheckpointSubnetMsg {
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
+        txn: &mut RwTxn,
         block_height: u64,
         block_hash: bitcoin::BlockHash,
         txid: Txid,
     ) -> Result<db::SubnetCheckpoint, IpcLibError> {
         // Get the current subnet state
-        let mut subnet_state = db.get_subnet_state(self.subnet_id)?.ok_or_else(|| {
-            IpcValidateError::InvalidMsg(format!("Subnet ID {} does not exist", self.subnet_id))
-        })?;
+        let mut subnet_state = db
+            .get_subnet_state_txn(txn, self.subnet_id)?
+            .ok_or_else(|| {
+                IpcValidateError::InvalidMsg(format!("Subnet ID {} does not exist", self.subnet_id))
+            })?;
 
         let checkpoint_number = subnet_state.last_checkpoint_number.map_or(0, |n| n + 1);
-        let last_committee_configuration_number = subnet_state.committee.configuration_number;
+        let epoch = subnet_state.epoch;
 
-        let stake_change = if
-        // If next_committee_configuration_number is zero, it "could mean" no change
-        self.next_committee_configuration_number.is_zero()
-            || self.next_committee_configuration_number == last_committee_configuration_number
-        {
-            // No committee rotation, no stake change
-            None
-        } else {
-            if self.next_committee_configuration_number < last_committee_configuration_number {
-                return Err(IpcValidateError::InvalidField(
-                    "next_committee_configuration_number",
-                    format!(
-                        "Next committee configuration number {} is less than the last one {}",
-                        self.next_committee_configuration_number,
-                        last_committee_configuration_number
-                    ),
-                )
-                .into());
-            }
-
-            let stake_change =
-                db.get_stake_change(self.subnet_id, self.next_committee_configuration_number)?;
-
-            if stake_change.is_none() {
-                return Err(IpcValidateError::InvalidField(
-                    "next_committee_configuration_number",
-                    format!(
-                        "Stake change for committee configuration number {} does not exist",
-                        self.next_committee_configuration_number
-                    ),
-                )
-                .into());
-            }
-
-            debug!(
-                "Processing stake changes for checkpoint. Up to stake change {:?}",
-                stake_change
-            );
-
-            stake_change
-        };
-
-        let next_committee = stake_change.clone().map(|sc| sc.committee_after_change);
-
-        let (next_committee_number, next_configuration_number) =
-            if let Some(stake_change) = stake_change {
-                // Increment the committee number
-                // And use the new configuration number
+        // The adopted configuration is `Some` for a rotation checkpoint
+        let (last_change_number, committee_number, checkpoint_epoch, adopted) =
+            if self.is_rotation_checkpoint {
+                if subnet_state.last_rotation_epoch >= epoch {
+                    return Err(IpcValidateError::InvalidField(
+                        "flags",
+                        format!(
+                            "Epoch {epoch} of subnet {} awaits no rotation checkpoint",
+                            self.subnet_id
+                        ),
+                    )
+                    .into());
+                }
+                let number = crate::epochs::epoch_committee_number(db, txn, self.subnet_id, epoch)?
+                    .ok_or_else(|| {
+                        IpcValidateError::InvalidMsg(format!(
+                            "Subnet {} has no configuration of epoch {epoch}",
+                            self.subnet_id
+                        ))
+                    })?;
+                let configuration = subnet_state.latest_committee().clone();
                 (
-                    subnet_state.committee_number + 1,
-                    stake_change.configuration_number,
+                    configuration.configuration_number,
+                    number,
+                    epoch,
+                    Some(configuration),
                 )
+            } else if subnet_state.last_rotation_epoch == 0 {
+                (0, crate::epochs::WHITELIST_COMMITTEE_NUMBER, 0, None)
             } else {
-                // No committee rotation, use the current committee number
                 (
-                    subnet_state.committee_number,
                     subnet_state.committee.configuration_number,
+                    subnet_state.committee_number,
+                    subnet_state.last_rotation_epoch,
+                    None,
                 )
             };
+
+        if !self.is_kill_checkpoint {
+            let change_multisig = match &adopted {
+                Some(configuration) => configuration.multisig_address.clone(),
+                // `C_wlist` signs until the rotation checkpoint of epoch 1
+                None if subnet_state.last_rotation_epoch == 0 => db
+                    .get_subnet_genesis_info_txn(txn, self.subnet_id)?
+                    .ok_or_else(|| {
+                        IpcValidateError::InvalidMsg(format!(
+                            "Subnet ID {} does not exist",
+                            self.subnet_id
+                        ))
+                    })?
+                    .create_subnet_msg
+                    .multisig_address_from_whitelist(&self.subnet_id)?
+                    .into_unchecked(),
+                None => subnet_state.committee.multisig_address.clone(),
+            };
+            if self.change_address.as_ref() != Some(&change_multisig) {
+                return Err(IpcValidateError::InvalidField(
+                    "change_address",
+                    "The change does not pay the multisig of the checkpoint's configuration"
+                        .to_string(),
+                )
+                .into());
+            }
+        }
+
+        let applied = self.next_committee_configuration_number;
+        if applied != 0
+            && db
+                .get_stake_change_txn(txn, self.subnet_id, applied)?
+                .is_none()
+        {
+            return Err(IpcValidateError::InvalidField(
+                "next_committee_configuration_number",
+                format!("Stake change for committee configuration number {applied} does not exist"),
+            )
+            .into());
+        }
+        // `C_wlist` signs the fund inputs until the rotation checkpoint of epoch 1
+        let signed_committee_number = if subnet_state.last_rotation_epoch == 0 {
+            crate::epochs::WHITELIST_COMMITTEE_NUMBER
+        } else {
+            subnet_state.committee_number
+        };
 
         // Create a new checkpoint record
         let checkpoint = db::SubnetCheckpoint {
@@ -2503,18 +2749,19 @@ impl IpcCheckpointSubnetMsg {
             // Will be updated when batch transfer is confirmed
             batch_transfer_txid: None,
             batch_transfer_block_height: None,
-            signed_committee_number: subnet_state.committee_number,
-            next_committee_number,
-            next_configuration_number,
+            signed_committee_number,
+            next_committee_number: committee_number,
+            next_configuration_number: last_change_number,
             is_kill_checkpoint: self.is_kill_checkpoint,
+            epoch: checkpoint_epoch,
+            is_rotation_checkpoint: self.is_rotation_checkpoint,
         };
 
         // Update the checkpoint number in subnet state
         subnet_state.last_checkpoint_number = Some(checkpoint_number);
 
-        // Update subnet state with the new committee
-        if let Some(next_committee) = &next_committee {
-            subnet_state.rotate_to_committee(next_committee.clone());
+        if let Some(configuration) = &adopted {
+            subnet_state.adopt_committee(checkpoint_epoch, committee_number, configuration.clone());
         }
 
         // Update subnet state if killed
@@ -2530,28 +2777,13 @@ impl IpcCheckpointSubnetMsg {
         }
 
         // Begin a database transaction
-        let mut wtxn = db.write_txn()?;
+        let mut wtxn = db.nested_write_txn(txn)?;
         // Save the updated subnet state
         db.save_subnet_state(&mut wtxn, self.subnet_id, &subnet_state)?;
         // Save the checkpoint record
         db.save_checkpoint(&mut wtxn, self.subnet_id, &checkpoint, checkpoint_number)?;
-        // Save new committee if changed
-        if let Some(next_committee) = &next_committee {
-            db.save_committee(
-                &mut wtxn,
-                self.subnet_id,
-                next_committee_number,
-                next_committee,
-            )?;
-
-            // Update the stake changes
-            db.confirm_stake_changes(
-                &mut wtxn,
-                self.subnet_id,
-                self.next_committee_configuration_number,
-                block_height,
-                block_hash,
-            )?;
+        if applied != 0 {
+            db.confirm_stake_changes(&mut wtxn, self.subnet_id, applied, block_height, block_hash)?;
         }
 
         // Commit the transaction
@@ -2564,6 +2796,29 @@ impl IpcCheckpointSubnetMsg {
 
         Ok(checkpoint)
     }
+}
+
+/// The recorded checkpoint of `subnet_id` with transaction `txid`, searched from the last one.
+fn checkpoint_record<D: db::DatabaseCore>(
+    db: &D,
+    txn: &RoTxn,
+    subnet_id: SubnetId,
+    txid: Txid,
+) -> Result<Option<db::SubnetCheckpoint>, IpcLibError> {
+    let Some(last) = db
+        .get_subnet_state_txn(txn, subnet_id)?
+        .and_then(|s| s.last_checkpoint_number)
+    else {
+        return Ok(None);
+    };
+    for number in (0..=last).rev() {
+        if let Some(checkpoint) = db.get_checkpoint_txn(txn, subnet_id, number)? {
+            if checkpoint.txid == txid {
+                return Ok(Some(checkpoint));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Validate ERC batch data (registrations, supply adjustments, transfers) against the
@@ -2581,6 +2836,7 @@ pub fn validate_erc_batch_data<D: db::DatabaseCore>(
     token_supply_adjustments: &[IpcErcSupplyAdjustment],
     token_transfers: &[IpcCrossSubnetErcTransfer],
     db: &D,
+    txn: &RoTxn,
 ) -> Result<(), IpcValidateError> {
     // key: "{home_subnet_id}:{home_token_address}"
     let mut final_balances: std::collections::HashMap<String, U256> =
@@ -2596,7 +2852,12 @@ pub fn validate_erc_batch_data<D: db::DatabaseCore>(
             )));
         }
         let existing = db
-            .get_token_balance(source_subnet_id, etr.home_token_address, source_subnet_id)
+            .get_token_balance_txn(
+                txn,
+                source_subnet_id,
+                etr.home_token_address,
+                source_subnet_id,
+            )
             .map_err(|e| IpcValidateError::InvalidMsg(e.to_string()))?;
         if existing > U256::ZERO {
             return Err(IpcValidateError::InvalidMsg(format!(
@@ -2635,7 +2896,12 @@ pub fn validate_erc_batch_data<D: db::DatabaseCore>(
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let fetched = db
-                    .get_token_balance(source_subnet_id, ets.home_token_address, source_subnet_id)
+                    .get_token_balance_txn(
+                        txn,
+                        source_subnet_id,
+                        ets.home_token_address,
+                        source_subnet_id,
+                    )
                     .map_err(|e| IpcValidateError::InvalidMsg(e.to_string()))?;
                 e.insert(fetched)
             }
@@ -2654,7 +2920,12 @@ pub fn validate_erc_batch_data<D: db::DatabaseCore>(
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let fetched = db
-                    .get_token_balance(source_subnet_id, ets.home_token_address, source_subnet_id)
+                    .get_token_balance_txn(
+                        txn,
+                        source_subnet_id,
+                        ets.home_token_address,
+                        source_subnet_id,
+                    )
                     .map_err(|e| IpcValidateError::InvalidMsg(e.to_string()))?;
                 e.insert(fetched)
             }
@@ -2681,7 +2952,12 @@ pub fn validate_erc_batch_data<D: db::DatabaseCore>(
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let fetched = db
-                    .get_token_balance(etx.home_subnet_id, etx.home_token_address, source_subnet_id)
+                    .get_token_balance_txn(
+                        txn,
+                        etx.home_subnet_id,
+                        etx.home_token_address,
+                        source_subnet_id,
+                    )
                     .map_err(|e| IpcValidateError::InvalidMsg(e.to_string()))?;
                 e.insert(fetched)
             }
@@ -2717,6 +2993,7 @@ pub struct IpcBatchTransferMsg {
     pub token_supply_adjustments: Vec<IpcErcSupplyAdjustment>,
     /// ERC20 cross-subnet transfers (IPC:ETX)
     pub token_transfers: Vec<IpcCrossSubnetErcTransfer>,
+    pub slash_signatures: Vec<SlashSignatureEntry>,
 }
 
 impl IpcValidate for IpcBatchTransferMsg {
@@ -2733,11 +3010,14 @@ impl IpcValidate for IpcBatchTransferMsg {
             && self.token_registrations.is_empty()
             && self.token_supply_adjustments.is_empty()
             && self.token_transfers.is_empty()
+            && self.slash_signatures.is_empty()
         {
             return Err(IpcValidateError::InvalidMsg(
-                "Batch transfer message must have at least one transfer, token registration, or ERC transfer".to_string(),
+                "Batch transfer message must have at least one transfer, token registration, ERC transfer or slash pre-signature entry".to_string(),
             ));
         }
+        SlashSignatureEntry::check_order(&self.slash_signatures)
+            .map_err(|e| IpcValidateError::InvalidField("slash_signatures", e))?;
 
         // Check if the transfers are valid
         for transfer in &self.transfers {
@@ -2819,91 +3099,44 @@ impl IpcBatchTransferMsg {
             ));
         }
 
-        let wire_data: BatchTransferWireData =
-            postcard::from_bytes(&witness_data[IPC_TRANSFER_TAG.len()..]).map_err(|e| {
-                IpcLibError::MsgParseError(
-                    IPC_TRANSFER_TAG,
-                    format!("Failed to deserialize batch transfer data: {}", e),
-                )
-            })?;
-
-        Ok(wire_data)
+        decode_exact(&witness_data[IPC_TRANSFER_TAG.len()..]).map_err(|e| {
+            IpcLibError::MsgParseError(
+                IPC_TRANSFER_TAG,
+                format!("Failed to deserialize batch transfer data: {e}"),
+            )
+        })
     }
 
-    /// Reconstructs an IpcBatchTransferMsg from a Bitcoin transaction.
+    /// Reconstructs an IpcBatchTransferMsg from the reveal input whose executed leaf holds `data`.
     ///
-    /// Given that:
-    /// - The transaction is a batch transfer reveal transaction
-    /// - The input points to a checkpoint transaction's batch transfer commit output
-    /// - The witness contains our batch transfer data with IPC:TFR tag prefix
-    ///
-    /// Returns an error if the expected data is missing or malformed.
-    pub fn from_tx<D: db::DatabaseCore>(db: &D, tx: &Transaction) -> Result<Self, IpcLibError> {
-        // Helper closure for error creation
+    /// Returns an error if the data is malformed.
+    pub fn from_reveal_input(input: &bitcoin::TxIn, data: &[u8]) -> Result<Self, IpcLibError> {
         let err = |msg: String| IpcLibError::MsgParseError(IPC_TRANSFER_TAG, msg);
 
-        // Verify we have at least one input
-        if tx.input.len() != 1 {
-            return Err(err("Transaction must have at least one input".into()));
-        }
+        let checkpoint_txid = input.previous_output.txid;
+        let checkpoint_vout = input.previous_output.vout;
 
-        // Get the checkpoint transaction reference
-        let checkpoint_txid = tx.input[0].previous_output.txid;
-        let checkpoint_vout = tx.input[0].previous_output.vout;
-
-        // Extract witness data from the input
-        if tx.input[0].witness.is_empty() {
-            return Err(err("Transaction witness is empty".into()));
-        }
-
-        // Try to get the witness data
-        let witness_data = match bitcoin_utils::concatenate_op_push_data(&tx.input[0].witness[0]) {
-            Ok(data) => data,
-            Err(_) => return Err(err("Failed to extract witness data".into())),
-        };
-
-        // Deserialize wire data (validates tag internally)
-        let wire_data = Self::witness_to_wire_data(&witness_data)
+        let wire_data = Self::witness_to_wire_data(data)
             .map_err(|e| err(format!("Failed to deserialize batch transfer data: {}", e)))?;
 
-        // Collect all native cross-subnet transfers with proper subnet info
-        let transfers = wire_data.transfers
+        let transfers = wire_data
+            .transfers
             .into_iter()
-            .filter_map(|(txid20, transfer_list)| {
+            .flat_map(|(txid20, transfer_list)| {
                 let destination_subnet_id = SubnetId::from_txid20(&txid20);
-
-                // Try to get the subnet state
-                match db.get_subnet_state(destination_subnet_id) {
-                    Ok(Some(subnet)) => {
-                        // If we have a subnet, return its address and transfers
-                        let subnet_multisig_address = subnet.committee.multisig_address;
-                        Some((destination_subnet_id, subnet_multisig_address, transfer_list))
-                    }
-                    _ => {
-	                    // TODO how should we process this?
-	                    // we have to find all previous subnet multisigs
-                        warn!(
-                            "Could not find subnet id={} while processing batch transfer, skipping.",
-                            destination_subnet_id
-                        );
-                        None
-                    }
-                }
-            })
-            .flat_map(|(destination_subnet_id, subnet_multisig_address, transfer_list)| {
-                // Convert each transfer in the list to an IpcCrossSubnetTransfer
-                transfer_list.into_iter().map(move |(subnet_user_address, amount)| {
-                    IpcCrossSubnetTransfer {
-                        amount,
-                        destination_subnet_id,
-                        subnet_multisig_address: Some(subnet_multisig_address.clone()),
-                        subnet_user_address,
-                    }
-                })
+                transfer_list
+                    .into_iter()
+                    .map(
+                        move |(subnet_user_address, amount)| IpcCrossSubnetTransfer {
+                            amount,
+                            destination_subnet_id,
+                            subnet_multisig_address: None,
+                            subnet_user_address,
+                        },
+                    )
             })
             .collect::<Vec<_>>();
 
-        // Flatten ERC transfers — reconstruct destination_subnet_id from HashMap key
         let erc_transfers = wire_data
             .token_transfers
             .into_iter()
@@ -2923,12 +3156,13 @@ impl IpcBatchTransferMsg {
             && wire_data.token_registrations.is_empty()
             && wire_data.token_supply_adjustments.is_empty()
             && erc_transfers.is_empty()
+            && wire_data.slash_signatures.is_empty()
         {
             return Err(err("No valid data found in batch transfer".into()));
         }
 
         Ok(Self {
-            // Filled in later
+            // Filled in by `process`
             subnet_id: SubnetId::default(),
             checkpoint_txid,
             checkpoint_vout,
@@ -2936,60 +3170,183 @@ impl IpcBatchTransferMsg {
             token_registrations: wire_data.token_registrations,
             token_supply_adjustments: wire_data.token_supply_adjustments,
             token_transfers: erc_transfers,
+            slash_signatures: wire_data.slash_signatures,
         })
     }
 
-    pub fn validate_for_checkpoint(
+    /// Applies the batch to its checkpoint and returns the updated checkpoint record. Applying it
+    /// deletes the saved checkpoint transaction, so a later batch for the same checkpoint is not
+    /// found.
+    pub fn process<D: db::DatabaseCore>(
+        &mut self,
+        db: &D,
+        txn: &mut RwTxn,
+        block_height: u64,
+        block_hash: bitcoin::BlockHash,
+        txid: Txid,
+    ) -> Result<db::SubnetCheckpoint, IpcLibError> {
+        self.validate()?;
+        let checkpoint_tx = db
+            .get_transaction_txn(txn, &self.checkpoint_txid)?
+            .ok_or_else(|| {
+                IpcValidateError::InvalidMsg(format!(
+                    "Can't get Checkpoint Txid {} for BatchTransferMsg: not found in database",
+                    self.checkpoint_txid
+                ))
+            })?;
+        let checkpoint_msg = IpcCheckpointSubnetMsg::from_checkpoint_tx(db, txn, &checkpoint_tx)
+            .map_err(|e| {
+                IpcValidateError::InvalidMsg(format!(
+                    "BatchTransferMsg has invalid CheckpointMsg as previous tx: {e}"
+                ))
+            })?;
+        trace!("BatchTransfer: CheckpointMsg {:?}", checkpoint_msg);
+        checkpoint_msg.validate()?;
+        self.subnet_id = checkpoint_msg.subnet_id;
+
+        let checkpoint = checkpoint_record(db, txn, self.subnet_id, self.checkpoint_txid)?
+            .ok_or_else(|| {
+                IpcValidateError::InvalidMsg(format!(
+                    "Checkpoint {} of subnet {} is not recorded",
+                    self.checkpoint_txid, self.subnet_id
+                ))
+            })?;
+        match checkpoint.batch_transfer_txid {
+            Some(applied) if applied == txid => {
+                debug!("Batch transfer {txid} is already applied");
+                return Ok(checkpoint);
+            }
+            Some(other) => {
+                return Err(IpcValidateError::InvalidMsg(format!(
+                    "Checkpoint {} already has the batch transfer {other}",
+                    self.checkpoint_txid
+                ))
+                .into())
+            }
+            None => {}
+        }
+
+        self.validate_for_checkpoint(db, txn, &checkpoint_tx)?;
+        self.save_to_db(db, txn, checkpoint, block_height, block_hash, txid)
+    }
+
+    /// The collateral outputs the entries make slashable now, with their valid signatures.
+    pub(crate) fn newly_slashable<D: db::DatabaseCore>(
         &self,
+        db: &D,
+        txn: &RoTxn,
+    ) -> Result<Vec<(db::UeCollateral, Vec<(u16, Signature64)>)>, IpcLibError> {
+        let mut newly = Vec::new();
+        for entry in &self.slash_signatures {
+            let checked = check_slash_entry(db, txn, self.subnet_id, entry)?;
+            if let Some(index) = checked.invalid.first() {
+                return Err(IpcValidateError::InvalidMsg(format!(
+                    "Slash pre-signature entry {}: signature {index} is invalid",
+                    entry.outpoint()
+                ))
+                .into());
+            }
+            if checked.slashable {
+                continue;
+            }
+            if checked.reaches_threshold() {
+                newly.push((checked.record, checked.valid));
+            } else {
+                debug!(
+                    "Slash pre-signatures of {} reach power {} of threshold {}: not slashable yet",
+                    entry.outpoint(),
+                    checked.power,
+                    checked.script.configuration.threshold
+                );
+            }
+        }
+        Ok(newly)
+    }
+
+    pub fn validate_for_checkpoint<D: db::DatabaseCore>(
+        &self,
+        db: &D,
+        txn: &RoTxn,
         checkpoint_tx: &Transaction,
-    ) -> Result<(), IpcValidateError> {
-        // Verify we have the right checkpoint txid
+    ) -> Result<(), IpcLibError> {
+        let invalid = |msg: String| IpcLibError::from(IpcValidateError::InvalidMsg(msg));
+
         if checkpoint_tx.compute_txid() != self.checkpoint_txid {
-            return Err(IpcValidateError::InvalidMsg(format!(
+            return Err(invalid(format!(
                 "Checkpoint txid mismatch: expected {}, got {}",
                 self.checkpoint_txid,
                 checkpoint_tx.compute_txid()
             )));
         }
 
-        // Verify the batch transfer commit output exists at the expected vout
-        if checkpoint_tx.output.len() <= self.checkpoint_vout as usize {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Checkpoint transaction doesn't have output at index {}",
-                self.checkpoint_vout
-            )));
-        }
-
         let metadata_tx_out = checkpoint_tx
             .output
             .first()
-            .ok_or(IpcValidateError::InvalidMsg(format!(
-                "Checkpoint transaction doesn't have output at index {}",
-                self.checkpoint_vout
-            )))?;
+            .ok_or_else(|| invalid("Checkpoint transaction has no outputs".to_string()))?;
+        let (withdrawals, batch_count, unstakes, _) =
+            IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(metadata_tx_out)
+                .map_err(|e| invalid(format!("Failed to extract counts from checkpoint: {e}")))?;
+        let outputs = CheckpointOutputs {
+            withdrawals: withdrawals as usize,
+            has_commitment: true,
+            batches: batch_count as usize,
+            unstakes: unstakes as usize,
+        };
 
-        // Extract counts from checkpoint metadata
-        let (_, transfer_count, _, _) =
-            match IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(metadata_tx_out) {
-                Ok(counts) => counts,
-                Err(e) => {
-                    return Err(IpcValidateError::InvalidMsg(format!(
-                        "Failed to extract counts from checkpoint: {}",
-                        e
-                    )))
-                }
-            };
-
-        // Check if the number of transfers matches
-        if self.transfers.len() != transfer_count as usize {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Transfer count mismatch: batch has {}, checkpoint expected {}",
-                self.transfers.len(),
-                transfer_count
+        let commit_index = outputs.commitment();
+        if self.checkpoint_vout as usize != commit_index {
+            return Err(invalid(format!(
+                "Reveal spends checkpoint output {}, the commitment output is {}",
+                self.checkpoint_vout, commit_index
             )));
         }
 
-        // TODO check transfers have exact output
+        let batches = transfer_batches(&self.transfers);
+        if batches.len() != batch_count as usize {
+            return Err(invalid(format!(
+                "Destination count mismatch: batch has {}, checkpoint expected {}",
+                batches.len(),
+                batch_count
+            )));
+        }
+
+        for (i, (txid20, total)) in batches.iter().enumerate() {
+            let destination_subnet_id = SubnetId::from_txid20(txid20);
+            let output = checkpoint_tx
+                .output
+                .get(outputs.transfer(i))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "Checkpoint has no output for destination {destination_subnet_id}"
+                    ))
+                })?;
+            if output.value != *total {
+                return Err(invalid(format!(
+                    "Destination {destination_subnet_id} output pays {}, the batch transfers {total}",
+                    output.value
+                )));
+            }
+            let destination = db
+                .get_subnet_state_txn(txn, destination_subnet_id)?
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "Destination subnet {destination_subnet_id} not found"
+                    ))
+                })?;
+            // Accept the previous configuration without enforcing the delayed-arrival window.
+            let previous = match destination.committee_number.checked_sub(1) {
+                Some(number) => db.get_committee_txn(txn, destination_subnet_id, number)?,
+                None => None,
+            };
+            let pays = |committee: &db::SubnetCommittee| {
+                committee.address_checked().script_pubkey() == output.script_pubkey
+            };
+            if !pays(&destination.committee) && !previous.as_ref().is_some_and(pays) {
+                return Err(invalid(format!(
+                    "Destination {destination_subnet_id} output does not pay its multisig"
+                )));
+            }
+        }
 
         Ok(())
     }
@@ -2997,30 +3354,13 @@ impl IpcBatchTransferMsg {
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
+        txn: &mut RwTxn,
+        mut checkpoint: db::SubnetCheckpoint,
         block_height: u64,
         block_hash: bitcoin::BlockHash,
         txid: Txid,
     ) -> Result<db::SubnetCheckpoint, IpcLibError> {
         let source_subnet_id = self.subnet_id;
-
-        // Find the checkpoint's number in the source subnet
-        let source_subnet_state = db.get_subnet_state(source_subnet_id)?.ok_or_else(|| {
-            IpcValidateError::InvalidMsg(format!("Source subnet {} not found", source_subnet_id))
-        })?;
-
-        let checkpoint_number = source_subnet_state.last_checkpoint_number.ok_or_else(|| {
-            IpcValidateError::InvalidMsg(format!("Subnet {} has no checkpoints", source_subnet_id))
-        })?;
-
-        // Get the checkpoint
-        let mut checkpoint = db
-            .get_checkpoint(source_subnet_id, checkpoint_number)?
-            .ok_or_else(|| {
-                IpcValidateError::InvalidMsg(format!(
-                    "Checkpoint #{} for subnet {} not found",
-                    checkpoint_number, source_subnet_id
-                ))
-            })?;
 
         // Validate ERC batch data before touching the DB.
         // Any violation means the entire BatchTransferMsg is malformed — ignore it.
@@ -3030,30 +3370,33 @@ impl IpcBatchTransferMsg {
             &self.token_supply_adjustments,
             &self.token_transfers,
             db,
+            txn,
         )?;
+        let newly_slashable = self.newly_slashable(db, txn)?;
 
-        // Update the checkpoint with the batch transfer information
         checkpoint.batch_transfer_txid = Some(txid);
         checkpoint.batch_transfer_block_height = Some(block_height);
 
-        let next_checkpoint_number = source_subnet_state
-            .last_checkpoint_number
-            .map(|n| n + 1)
-            .unwrap_or(0);
+        let mut wtxn = db.nested_write_txn(txn)?;
 
-        // Start a database transaction
-        let mut wtxn = db.write_txn()?;
-
-        // Save the updated checkpoint
         db.save_checkpoint(
             &mut wtxn,
             source_subnet_id,
             &checkpoint,
-            next_checkpoint_number,
+            checkpoint.checkpoint_number,
         )?;
+        // The checkpoint transaction is kept only for its batch-transfer transaction.
+        db.delete_transaction(&mut wtxn, &self.checkpoint_txid)?;
 
         // Process each transfer and create rootnet messages for destination subnets
         for transfer in &self.transfers {
+            if !receives_transfers(db, &wtxn, transfer.destination_subnet_id)? {
+                debug!(
+                    "Destination subnet {} is not active: fund of {} skipped",
+                    transfer.destination_subnet_id, transfer.amount
+                );
+                continue;
+            }
             // Create a fund message for the transfer
             let fund_msg = IpcFundSubnetMsg {
                 subnet_id: transfer.destination_subnet_id,
@@ -3086,7 +3429,7 @@ impl IpcBatchTransferMsg {
         // except the source (home) subnet itself.
         // Also seed the balance ledger: balance(homeSubnet, token, S_home) = initialSupply.
         if !self.token_registrations.is_empty() {
-            let all_subnets = db.get_all_subnets()?;
+            let all_subnets = db.get_all_subnets_txn(&wtxn)?;
             for etr in &self.token_registrations {
                 // Seed balance for S_home with initial_supply (validation already
                 // confirmed this is a new token).
@@ -3203,6 +3546,14 @@ impl IpcBatchTransferMsg {
                 );
                 continue;
             }
+            if !receives_transfers(db, &wtxn, etx.destination_subnet_id)? {
+                debug!(
+                    "Destination subnet {} is not active: ERC transfer of {} skipped, the \
+                     amount stays with subnet {}",
+                    etx.destination_subnet_id, etx.amount, source_subnet_id
+                );
+                continue;
+            }
             let src_balance = db.get_token_balance_txn(
                 &wtxn,
                 etx.home_subnet_id,
@@ -3273,16 +3624,161 @@ impl IpcBatchTransferMsg {
             );
         }
 
+        for (record, signatures) in &newly_slashable {
+            db.add_slash_presigs(
+                &mut wtxn,
+                &db::SlashPresigRecord {
+                    subnet_id: source_subnet_id,
+                    outpoint: record.outpoint,
+                    signatures: signatures.clone(),
+                    block_height,
+                    batch_transfer_txid: txid,
+                },
+            )?;
+            info!(
+                "Collateral {} of validator {} in subnet {} is slashable",
+                record.outpoint, record.pubkey, source_subnet_id
+            );
+        }
+
         // Commit all changes
         wtxn.commit()?;
 
         debug!(
             "Stored BatchTransfer data for checkpoint #{} for subnet {}",
-            checkpoint_number, self.subnet_id
+            checkpoint.checkpoint_number, self.subnet_id
         );
 
         Ok(checkpoint)
     }
+}
+
+pub struct CheckedSlashEntry {
+    pub record: db::UeCollateral,
+    pub script: crate::collateral::CollateralScript,
+    pub valid: Vec<(u16, Signature64)>,
+    pub invalid: Vec<u16>,
+    pub power: u64,
+    pub slashable: bool,
+}
+
+impl CheckedSlashEntry {
+    pub fn reaches_threshold(&self) -> bool {
+        self.power >= u64::from(self.script.configuration.threshold)
+    }
+
+    /// The valid signatures in ascending order of index, until their powers reach the threshold.
+    pub fn signatures_to_threshold(&self) -> Vec<(u16, Signature64)> {
+        let keys = self.script.configuration.sorted_keys();
+        let threshold = u64::from(self.script.configuration.threshold);
+        let mut valid = self.valid.clone();
+        valid.sort_by_key(|(index, _)| *index);
+        let mut power = 0;
+        valid
+            .into_iter()
+            .take_while(|(index, _)| {
+                let below = power < threshold;
+                power += keys
+                    .get(usize::from(*index))
+                    .map_or(0, |(_, p)| u64::from(*p));
+                below
+            })
+            .collect()
+    }
+}
+
+/// The collateral output of `subnet_id` at `outpoint` with its script.
+fn slash_collateral_of<D: db::DatabaseCore>(
+    db: &D,
+    txn: &RoTxn,
+    subnet_id: SubnetId,
+    outpoint: bitcoin::OutPoint,
+) -> Result<(db::UeCollateral, crate::collateral::CollateralScript), IpcLibError> {
+    let record = db
+        .get_ue_collateral_by_outpoint_txn(txn, &outpoint)?
+        .filter(|r| r.subnet_id == subnet_id)
+        .ok_or_else(|| {
+            IpcValidateError::InvalidMsg(format!(
+                "Slash pre-signature entry names {outpoint}, not a collateral of subnet {subnet_id}"
+            ))
+        })?;
+    let script = crate::collateral::collateral_script_of(db, txn, &record)?;
+    Ok((record, script))
+}
+
+/// Checks the posted slash pre-signatures of an output against the configuration named by the
+/// collateral script, resolving each to the key for which it verifies; `invalid` stays empty and
+/// the second value is the number of signatures that verify for no key without an earlier signature.
+pub fn check_posted_slash_signatures<D: db::DatabaseCore>(
+    db: &D,
+    txn: &RoTxn,
+    subnet_id: SubnetId,
+    posted: &PostedSlashSignatures,
+) -> Result<(CheckedSlashEntry, usize), IpcLibError> {
+    let outpoint = posted.outpoint();
+    let (record, script) = slash_collateral_of(db, txn, subnet_id, outpoint)?;
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let (valid, power, unresolved) = crate::slash::resolve_slash_signatures(
+        &secp,
+        &script,
+        outpoint,
+        record.value,
+        &posted.signatures,
+    )?;
+    let slashable = db
+        .get_slash_presigs_txn(txn, subnet_id, &outpoint)?
+        .is_some();
+    Ok((
+        CheckedSlashEntry {
+            record,
+            script,
+            valid,
+            invalid: vec![],
+            power,
+            slashable,
+        },
+        unresolved,
+    ))
+}
+
+/// Checks a slash pre-signature entry against the configuration named by the collateral script.
+pub fn check_slash_entry<D: db::DatabaseCore>(
+    db: &D,
+    txn: &RoTxn,
+    subnet_id: SubnetId,
+    entry: &SlashSignatureEntry,
+) -> Result<CheckedSlashEntry, IpcLibError> {
+    let outpoint = entry.outpoint();
+    let (record, script) = slash_collateral_of(db, txn, subnet_id, outpoint)?;
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let (valid, invalid, power) = crate::slash::check_slash_signatures(
+        &secp,
+        &script,
+        outpoint,
+        record.value,
+        &entry.signatures,
+    )?;
+    let slashable = db
+        .get_slash_presigs_txn(txn, subnet_id, &outpoint)?
+        .is_some();
+    Ok(CheckedSlashEntry {
+        record,
+        script,
+        valid,
+        invalid,
+        power,
+        slashable,
+    })
+}
+
+fn receives_transfers<D: db::DatabaseCore>(
+    db: &D,
+    txn: &RoTxn,
+    subnet_id: SubnetId,
+) -> Result<bool, IpcLibError> {
+    Ok(db
+        .get_subnet_state_txn(txn, subnet_id)?
+        .is_some_and(|subnet| subnet.is_activated()))
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -3323,22 +3819,24 @@ impl IpcStakeCollateralMsg {
             )));
         }
 
-        // Check if the validator with this public key is already registered
-        if !subnet.latest_committee().is_validator(&self.pubkey) {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Validator with public key '{}' must already be a validator in subnet {}",
-                self.pubkey, self.subnet_id,
-            )));
-        }
+        Ok(())
+    }
 
-        // Check diff of the collateral
-        // TODO this is a temporary solution, should revisit
-        let curr_collateral = subnet.total_collateral();
-        let new_collateral = curr_collateral + self.amount;
-        let diff = ((new_collateral.to_sat() as f64 - curr_collateral.to_sat() as f64)
-            / curr_collateral.to_sat() as f64)
-            * 100.0;
+    /// Validates the stake against `members`, the multisig members of the next configuration as
+    /// filled so far, and returns the validator's collateral after it.
+    pub fn validate_for_members(
+        &self,
+        members: &BTreeMap<XOnlyPublicKey, db::SubnetValidator>,
+    ) -> Result<Amount, IpcValidateError> {
+        let member = members.get(&self.pubkey).ok_or_else(|| {
+            IpcValidateError::InvalidMsg(format!(
+                "Validator with public key {} is not a multisig member of subnet {}",
+                self.pubkey, self.subnet_id
+            ))
+        })?;
 
+        let total_collateral: Amount = members.values().map(|m| m.collateral).sum();
+        let diff = self.amount.to_sat() as f64 / total_collateral.to_sat() as f64 * 100.0;
         if diff < Self::MIN_STAKE_DIFF {
             return Err(IpcValidateError::InvalidMsg(format!(
                 "Stake addition must change the total collateral by at least {:.2}%. Current change: {:.2}%",
@@ -3346,7 +3844,10 @@ impl IpcStakeCollateralMsg {
             )));
         }
 
-        Ok(())
+        member
+            .collateral
+            .checked_add(self.amount)
+            .ok_or_else(|| IpcValidateError::InvalidMsg("collateral value overflow".to_string()))
     }
 
     pub fn to_tx(
@@ -3379,7 +3880,7 @@ impl IpcStakeCollateralMsg {
         };
 
         //
-        // Create second output: pre-fund + pre-release script
+        // Create second output: amount sent to the multisig address
         //
 
         let stake_tx_out = bitcoin::TxOut {
@@ -3397,7 +3898,11 @@ impl IpcStakeCollateralMsg {
     }
 
     /// Parses an IpcStakeCollateralMsg from a Bitcoin transaction
-    pub fn from_tx<D: db::DatabaseCore>(db: &D, tx: &Transaction) -> Result<Self, IpcLibError> {
+    pub fn from_tx<D: db::DatabaseCore>(
+        db: &D,
+        txn: &RoTxn,
+        tx: &Transaction,
+    ) -> Result<Self, IpcLibError> {
         use bitcoin::blockdata::script::Instruction;
 
         // Helper closure for error creation
@@ -3454,7 +3959,7 @@ impl IpcStakeCollateralMsg {
             .map_err(|_| err("Could not parse address from output 1".to_string()))?
             .into_unchecked();
 
-        let subnet_id = match db.get_subnet_by_multisig_address(&multisig_address) {
+        let subnet_id = match db.get_subnet_by_multisig_address_txn(txn, &multisig_address) {
             Ok(Some(subnet)) => subnet.id,
             Ok(None) => {
                 error!(
@@ -3523,19 +4028,17 @@ impl IpcStakeCollateralMsg {
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
+        txn: &mut RwTxn,
         block_height: u64,
-        block_hash: bitcoin::BlockHash,
+        _block_hash: bitcoin::BlockHash,
         txid: Txid,
     ) -> Result<(), IpcLibError> {
-        let genesis_info =
-            db.get_subnet_genesis_info(self.subnet_id)?
-                .ok_or(IpcValidateError::InvalidMsg(format!(
-                    "subnet id={} does not exist",
-                    self.subnet_id
-                )))?;
+        let genesis_info = db.get_subnet_genesis_info_txn(txn, self.subnet_id)?.ok_or(
+            IpcValidateError::InvalidMsg(format!("subnet id={} does not exist", self.subnet_id)),
+        )?;
 
         let mut subnet_state = db
-            .get_subnet_state(self.subnet_id)
+            .get_subnet_state_txn(txn, self.subnet_id)
             .map_err(|e| {
                 error!("Error getting subnet info from Db: {}", e);
                 IpcValidateError::InvalidMsg(e.to_string())
@@ -3548,65 +4051,31 @@ impl IpcStakeCollateralMsg {
 
         self.validate_for_subnet(&subnet_state)?;
 
-        // we clone and modify the validator
-        let mut validator = subnet_state
-            .latest_committee()
-            .validators
-            .iter()
-            .find(|v| v.pubkey == self.pubkey)
-            .ok_or(IpcValidateError::InvalidMsg(format!(
-                "Validator with public key {} not part of committee",
-                self.pubkey
-            )))?
-            .clone();
-
-        let new_collateral = self.amount + validator.collateral;
-        let new_power = multisig::collateral_to_power(
-            &new_collateral,
-            &genesis_info.create_subnet_msg.min_validator_stake,
+        let members = crate::epochs::next_multisig_members(db, txn, &genesis_info, &subnet_state)?;
+        let new_collateral = self.validate_for_members(&members)?;
+        crate::collateral::refuse_excess_power(
+            db,
+            txn,
+            &genesis_info,
+            Some(&subnet_state),
+            block_height,
+            Some(&self.pubkey),
+            new_collateral,
         )?;
 
-        validator.collateral = new_collateral;
-        validator.power = new_power;
-
-        // Update the next committee or create one if it doesn't exist
-        let mut next_committee = subnet_state
-            .waiting_committee
-            .unwrap_or_else(|| subnet_state.committee.clone());
-
-        // Modify the validator in the next committee
-        next_committee.modify_validator(&self.subnet_id, &validator)?;
-
-        // Update the subnet state with the modified next committee
-        subnet_state.waiting_committee = Some(next_committee.clone());
-
-        let stake_change_configuration_number =
-            db.get_next_stake_change_configuration_number(self.subnet_id)?;
-
-        // Create a stake change request to track this change
-        let stake_change = db::StakeChangeRequest {
-            change: db::StakingChange::Deposit {
+        subnet_state
+            .pending_multisig_changes
+            .push(db::PendingMultisigChange::Stake {
+                pubkey: self.pubkey,
                 amount: self.amount,
-            },
-            validator_xpk: self.pubkey,
-            validator_subnet_address: validator.subnet_address,
-            configuration_number: stake_change_configuration_number,
-            committee_after_change: next_committee.clone(),
-            block_height,
-            block_hash,
-            checkpoint_block_height: None,
-            checkpoint_block_hash: None,
-            txid,
-        };
-
-        let mut wtxn = db.write_txn()?;
-
-        // Save the updated subnet state to the database
+            });
+        let mut wtxn = db.nested_write_txn(txn)?;
         db.save_subnet_state(&mut wtxn, self.subnet_id, &subnet_state)?;
-        // Add the stake change to the database
-        db.add_stake_change(&mut wtxn, self.subnet_id, stake_change)?;
-
         wtxn.commit()?;
+        info!(
+            "Subnet {} stake of {} by {} in block {} ({txid}), applied at the next cutoff",
+            self.subnet_id, self.amount, self.pubkey, block_height
+        );
 
         Ok(())
     }
@@ -3677,76 +4146,11 @@ impl IpcUnstakeCollateralMsg {
             )));
         }
 
-        let committee = subnet.latest_committee();
-
-        // Check if the validator with this public key is validator
-        // NOTE: mandatory check here
-        let pubkey = match self.pubkey {
-            Some(pubkey) => {
-                if !committee.is_validator(&pubkey) {
-                    return Err(IpcValidateError::InvalidMsg(format!(
-                        "Validator with public key '{}' must already be a validator in subnet {}",
-                        pubkey, self.subnet_id,
-                    )));
-                }
-
-                pubkey
-            }
-            None => {
-                return Err(IpcValidateError::InvalidField(
-                    "pubkey",
-                    "Validator public key is required".to_string(),
-                ));
-            }
-        };
-
-        // Check if the amount is not more than the current collateral
-        if self.amount > subnet.total_collateral() {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Unstake amount {} is greater than current collateral {}",
-                self.amount,
-                subnet.total_collateral()
-            )));
-        }
-
-        // Check rest of collateral is not less than the minimum required
-        // for a validator to participate in the committee
-        let validator = committee
-            .validators
-            .iter()
-            .find(|v| v.pubkey == pubkey)
-            .ok_or(IpcValidateError::InvalidMsg(format!(
-                "Validator with public key {} not part of committee",
-                pubkey
-            )))?;
-
-        let new_collateral =
-            validator
-                .collateral
-                .checked_sub(self.amount)
-                .ok_or(IpcValidateError::InvalidMsg(format!(
-                    "Amount {} is greater than current validator collateral {}",
-                    self.amount, validator.collateral
-                )))?;
-
-        let (_, sufficient_to_participate) = match multisig::collateral_to_power(
-            &new_collateral,
-            &genesis_info.create_subnet_msg.min_validator_stake,
-        ) {
-            Ok(power) => (power, true),
-            Err(crate::multisig::MultisigError::InsufficientCollateral) => (0, false),
-            Err(_) => {
-                return Err(IpcValidateError::InvalidMsg(
-                    "Collateral too high".to_string(),
-                ))
-            }
-        };
-
-        if !sufficient_to_participate && self.amount != validator.collateral {
-            return Err(IpcValidateError::InvalidMsg(format!(
-				"Validator with public key {} has insufficient collateral to participate in the committee after unstaking {}. Please unstake all {}.",
-				pubkey, self.amount, validator.collateral,
-			)));
+        if self.pubkey.is_none() {
+            return Err(IpcValidateError::InvalidField(
+                "pubkey",
+                "Validator public key is required".to_string(),
+            ));
         }
 
         // TODO Check diff of the collateral
@@ -3765,6 +4169,43 @@ impl IpcUnstakeCollateralMsg {
         // }
 
         Ok(())
+    }
+
+    /// Validates the unstake against `members`, the multisig members of the next configuration as
+    /// filled so far, and returns whether the validator leaves.
+    pub fn validate_for_members(
+        &self,
+        genesis_info: &db::SubnetGenesisInfo,
+        members: &BTreeMap<XOnlyPublicKey, db::SubnetValidator>,
+    ) -> Result<bool, IpcLibError> {
+        let pubkey = self.pubkey.ok_or_else(|| {
+            IpcValidateError::InvalidField("pubkey", "Validator public key is required".to_string())
+        })?;
+        let member = members.get(&pubkey).ok_or_else(|| {
+            IpcValidateError::InvalidMsg(format!(
+                "Validator with public key {pubkey} is not a multisig member of subnet {}",
+                self.subnet_id
+            ))
+        })?;
+        let rest = member.collateral.checked_sub(self.amount).ok_or_else(|| {
+            IpcValidateError::InvalidMsg(format!(
+                "Amount {} is greater than current collateral {}",
+                self.amount, member.collateral
+            ))
+        })?;
+        let leaves = match genesis_info.create_subnet_msg.power_of(&rest) {
+            Ok(_) => false,
+            Err(crate::multisig::MultisigError::InsufficientCollateral) => true,
+            Err(e) => return Err(e.into()),
+        };
+        if leaves && self.amount != member.collateral {
+            return Err(IpcValidateError::InvalidMsg(format!(
+                "Validator {pubkey} would keep less than the minimum stake after unstaking {}: unstake all {}",
+                self.amount, member.collateral
+            ))
+            .into());
+        }
+        Ok(leaves)
     }
 
     /// See `make_signature` for information
@@ -3864,7 +4305,11 @@ impl IpcUnstakeCollateralMsg {
     }
 
     /// Parses an IpcUnstakeCollateralMsg from a Bitcoin transaction
-    pub fn from_tx<D: db::DatabaseCore>(db: &D, tx: &Transaction) -> Result<Self, IpcLibError> {
+    pub fn from_tx<D: db::DatabaseCore>(
+        db: &D,
+        txn: &RoTxn,
+        tx: &Transaction,
+    ) -> Result<Self, IpcLibError> {
         use bitcoin::blockdata::script::Instruction;
 
         // Helper closure for error creation
@@ -3927,7 +4372,7 @@ impl IpcUnstakeCollateralMsg {
             .map_err(|_| err("Could not parse address from output 1".to_string()))?
             .into_unchecked();
 
-        let subnet = match db.get_subnet_by_multisig_address(&multisig_address) {
+        let subnet = match db.get_subnet_by_multisig_address_txn(txn, &multisig_address) {
             Ok(Some(subnet)) => subnet,
             Ok(None) => {
                 error!(
@@ -3960,10 +4405,20 @@ impl IpcUnstakeCollateralMsg {
             .previous_output
             .txid;
 
+        // The multisig members of the next configuration as filled so far are among these keys
+        let pending_joins =
+            subnet
+                .pending_multisig_changes
+                .iter()
+                .filter_map(|change| match change {
+                    db::PendingMultisigChange::Join(validator) => Some(validator),
+                    _ => None,
+                });
         let validator = subnet
-            .committee
+            .latest_committee()
             .validators
             .iter()
+            .chain(pending_joins)
             .find(|v| {
                 let msg = IpcUnstakeCollateralMsg::make_signature_msg(
                     &prev_txid, &v.pubkey, &amount, &subnet.id,
@@ -4063,19 +4518,17 @@ impl IpcUnstakeCollateralMsg {
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
+        txn: &mut RwTxn,
         block_height: u64,
-        block_hash: bitcoin::BlockHash,
+        _block_hash: bitcoin::BlockHash,
         txid: Txid,
     ) -> Result<(), IpcLibError> {
-        let genesis_info =
-            db.get_subnet_genesis_info(self.subnet_id)?
-                .ok_or(IpcValidateError::InvalidMsg(format!(
-                    "subnet id={} does not exist",
-                    self.subnet_id
-                )))?;
+        let genesis_info = db.get_subnet_genesis_info_txn(txn, self.subnet_id)?.ok_or(
+            IpcValidateError::InvalidMsg(format!("subnet id={} does not exist", self.subnet_id)),
+        )?;
 
         let mut subnet_state = db
-            .get_subnet_state(self.subnet_id)
+            .get_subnet_state_txn(txn, self.subnet_id)
             .map_err(|e| {
                 error!("Error getting subnet info from Db: {}", e);
                 IpcValidateError::InvalidMsg(e.to_string())
@@ -4091,93 +4544,25 @@ impl IpcUnstakeCollateralMsg {
         // checked before in validate_for_subnet
         let pubkey = self.pubkey.expect("pubkey should be present");
 
-        let committee = subnet_state.latest_committee();
+        let members = crate::epochs::next_multisig_members(db, txn, &genesis_info, &subnet_state)?;
+        let leaves = self.validate_for_members(&genesis_info, &members)?;
 
-        // we clone and modify the validator
-        let mut validator = committee
-            .validators
-            .iter()
-            .find(|v| v.pubkey == pubkey)
-            .ok_or(IpcValidateError::InvalidMsg(format!(
-                "Validator with public key {} not part of committee",
-                pubkey
-            )))?
-            .clone();
-
-        let new_collateral =
-            validator
-                .collateral
-                .checked_sub(self.amount)
-                .ok_or(IpcValidateError::InvalidMsg(format!(
-                    "Amount {} is greater than current collateral {}",
-                    self.amount, validator.collateral
-                )))?;
-
-        use crate::multisig::MultisigError;
-
-        // The amount user specified to unstake
-        // in case the remaining collateral is too low, we will withdraw all
-        // of the funds
-        let (new_power, sufficient_to_participate) = match multisig::collateral_to_power(
-            &new_collateral,
-            &genesis_info.create_subnet_msg.min_validator_stake,
-        ) {
-            Ok(power) => (power, true),
-            Err(MultisigError::InsufficientCollateral) => (0, false),
-            Err(e) => return Err(e.into()),
-        };
-
-        // Update the next committee or create one if it doesn't exist
-        let mut next_committee = subnet_state.latest_committee().clone();
-
-        if new_power == 0 || !sufficient_to_participate {
-            // Remove the validator from the committee if power is zero
-            next_committee.remove_validator(&self.subnet_id, &pubkey)?;
-            info!(
-                "Subnet={} Validator XPK {} left the committee by withdrawing {} collateral",
-                self.subnet_id, pubkey, self.amount
-            );
-        } else {
-            // Modify the validator in the next committee
-            validator.collateral = new_collateral;
-            validator.power = new_power;
-            next_committee.modify_validator(&self.subnet_id, &validator)?;
-            info!(
-                "Subnet={} Validator XPK {} updated collateral to {}",
-                self.subnet_id, pubkey, self.amount
-            );
-        }
-
-        // Update the subnet state with the modified next committee
-        subnet_state.waiting_committee = Some(next_committee.clone());
-
-        let stake_change_configuration_number =
-            db.get_next_stake_change_configuration_number(self.subnet_id)?;
-
-        // Create a stake change request to track this change
-        let stake_change = db::StakeChangeRequest {
-            change: db::StakingChange::Withdraw {
+        subnet_state
+            .pending_multisig_changes
+            .push(db::PendingMultisigChange::Unstake {
+                pubkey,
                 amount: self.amount,
-            },
-            validator_xpk: pubkey,
-            validator_subnet_address: validator.subnet_address,
-            configuration_number: stake_change_configuration_number,
-            committee_after_change: next_committee.clone(),
-            block_height,
-            block_hash,
-            checkpoint_block_height: None,
-            checkpoint_block_hash: None,
-            txid,
-        };
-
-        let mut wtxn = db.write_txn()?;
-
-        // Save the updated subnet state to the database
+            });
+        let mut wtxn = db.nested_write_txn(txn)?;
         db.save_subnet_state(&mut wtxn, self.subnet_id, &subnet_state)?;
-        // Add the stake change to the database
-        db.add_stake_change(&mut wtxn, self.subnet_id, stake_change)?;
-
         wtxn.commit()?;
+        info!(
+            "Subnet {} unstake of {} by {pubkey} in block {} ({txid}), applied at the next cutoff{}",
+            self.subnet_id,
+            self.amount,
+            block_height,
+            if leaves { ": the validator leaves" } else { "" }
+        );
 
         Ok(())
     }
@@ -4351,7 +4736,11 @@ impl IpcKillSubnetMsg {
     }
 
     /// Parses an IpcKillSubnetMsg from a Bitcoin transaction
-    pub fn from_tx<D: db::DatabaseCore>(db: &D, tx: &Transaction) -> Result<Self, IpcLibError> {
+    pub fn from_tx<D: db::DatabaseCore>(
+        db: &D,
+        txn: &RoTxn,
+        tx: &Transaction,
+    ) -> Result<Self, IpcLibError> {
         use bitcoin::blockdata::script::Instruction;
 
         // Helper closure for error creation
@@ -4405,7 +4794,7 @@ impl IpcKillSubnetMsg {
             .map_err(|_| err("Could not parse address from output 1".to_string()))?
             .into_unchecked();
 
-        let subnet = match db.get_subnet_by_multisig_address(&multisig_address) {
+        let subnet = match db.get_subnet_by_multisig_address_txn(txn, &multisig_address) {
             Ok(Some(subnet)) => subnet,
             Ok(None) => {
                 error!(
@@ -4532,19 +4921,17 @@ impl IpcKillSubnetMsg {
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
+        txn: &mut RwTxn,
         block_height: u64,
         block_hash: bitcoin::BlockHash,
         txid: Txid,
     ) -> Result<(), IpcLibError> {
-        let genesis_info =
-            db.get_subnet_genesis_info(self.subnet_id)?
-                .ok_or(IpcValidateError::InvalidMsg(format!(
-                    "subnet id={} does not exist",
-                    self.subnet_id
-                )))?;
+        let genesis_info = db.get_subnet_genesis_info_txn(txn, self.subnet_id)?.ok_or(
+            IpcValidateError::InvalidMsg(format!("subnet id={} does not exist", self.subnet_id)),
+        )?;
 
         let subnet_state = db
-            .get_subnet_state(self.subnet_id)
+            .get_subnet_state_txn(txn, self.subnet_id)
             .map_err(|e| {
                 error!("Error getting subnet info from Db: {}", e);
                 IpcValidateError::InvalidMsg(e.to_string())
@@ -4574,7 +4961,8 @@ impl IpcKillSubnetMsg {
             .clone();
 
         // Get all valid kill requests not including the new one to be added
-        let mut valid_kill_requests = db.get_valid_kill_requests(self.subnet_id, block_height)?;
+        let mut valid_kill_requests =
+            db.get_valid_kill_requests_txn(txn, self.subnet_id, block_height)?;
 
         // Create the kill request
         let kill_request = db::KillRequest {
@@ -4599,7 +4987,7 @@ impl IpcKillSubnetMsg {
         // Append the new kill request
         valid_kill_requests.push(kill_request.clone());
 
-        let mut wtxn = db.write_txn()?;
+        let mut wtxn = db.nested_write_txn(txn)?;
 
         // Add the kill request to the database
         db.add_kill_request(&mut wtxn, self.subnet_id, kill_request)?;
@@ -4688,54 +5076,105 @@ impl IpcValidate for IpcKillSubnetMsg {
 pub enum IpcMessage {
     CreateSubnet(IpcCreateSubnetMsg),
     JoinSubnet(IpcJoinSubnetMsg),
-    PrefundSubnet(IpcPrefundSubnetMsg),
     FundSubnet(IpcFundSubnetMsg),
     CheckpointSubnet(IpcCheckpointSubnetMsg),
     BatchTransfer(IpcBatchTransferMsg),
     StakeCollateral(IpcStakeCollateralMsg),
     UnstakeCollateral(IpcUnstakeCollateralMsg),
     KillSubnet(IpcKillSubnetMsg),
+    JoinUe { input: usize, msg: IpcJoinUeMsg },
 }
 
 impl IpcMessage {
-    pub fn from_witness(w: Vec<u8>) -> Result<Self, IpcSerializeError> {
-        let tag = if w.len() >= IPC_TAG_LENGTH {
-            &w[..IPC_TAG_LENGTH]
+    /// The messages of `tx`'s reveal inputs, in input order, with the input index.
+    pub fn from_reveal_inputs(tx: &Transaction) -> Vec<(usize, Self)> {
+        tx.input
+            .iter()
+            .enumerate()
+            .filter_map(|(index, input)| {
+                let found = bitcoin_utils::reveal_input(input)?;
+                if let Err(e) = found.check_exact() {
+                    warn!(
+                        "Skipping reveal input {index} of transaction {}: {e}",
+                        tx.compute_txid()
+                    );
+                    return None;
+                }
+                match Self::from_reveal_input(tx, index, &found.data) {
+                    Ok(msg) => Some((index, msg)),
+                    Err(IpcLibError::MsgParseError("tag", e)) => {
+                        trace!("Input {index}: not an IPC message: {e}");
+                        None
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Skipping IPC message in transaction {} input {index}: {e}",
+                            tx.compute_txid()
+                        );
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// The message of the reveal input `tx.input[index]`, whose executed leaf holds `data`.
+    pub fn from_reveal_input(
+        tx: &Transaction,
+        index: usize,
+        data: &[u8],
+    ) -> Result<Self, IpcLibError> {
+        let tag = if data.len() >= IPC_TAG_LENGTH {
+            &data[..IPC_TAG_LENGTH]
         } else {
-            return Err(IpcSerializeError::DeserializationError(
+            return Err(IpcLibError::MsgParseError(
+                "tag",
                 "Message too short for a valid tag".to_string(),
             ));
         };
         let tag = std::str::from_utf8(tag).map_err(|e| {
-            IpcSerializeError::DeserializationError(format!("Could not deserialize tag: {}", e))
+            IpcLibError::MsgParseError("tag", format!("Could not deserialize tag: {}", e))
         })?;
+        let tag =
+            IpcTag::from_str(tag).map_err(|e| IpcLibError::MsgParseError("tag", e.to_string()))?;
+        let parse_err =
+            |e: IpcSerializeError| IpcLibError::MsgParseError(tag.as_str(), e.to_string());
 
-        match IpcTag::from_str(tag)? {
-            IpcTag::CreateSubnet => Ok(IpcMessage::CreateSubnet(IpcCreateSubnetMsg::from_bytes(
-                &w,
-            )?)),
-
-            IpcTag::JoinSubnet => Ok(IpcMessage::JoinSubnet(IpcJoinSubnetMsg::from_bytes(&w)?)),
-            //
-            // The bellow messages will be processed from output
-            //
-            IpcTag::BatchTransfer => {
-                Err(IpcSerializeError::DeserializationError("Skip".to_string()))
+        match tag {
+            IpcTag::CreateSubnet => {
+                if tx.input.len() != 1 || tx.output.len() != 1 {
+                    return Err(IpcLibError::MsgParseError(
+                        tag.as_str(),
+                        format!(
+                            "a create reveal has exactly one input and one output, found {} and {}",
+                            tx.input.len(),
+                            tx.output.len()
+                        ),
+                    ));
+                }
+                Ok(IpcMessage::CreateSubnet(
+                    IpcCreateSubnetMsg::from_bytes(data).map_err(parse_err)?,
+                ))
             }
-            IpcTag::CheckpointSubnet => {
-                Err(IpcSerializeError::DeserializationError("Skip".to_string()))
-            }
-            IpcTag::PrefundSubnet => {
-                Err(IpcSerializeError::DeserializationError("Skip".to_string()))
-            }
-            IpcTag::FundSubnet => Err(IpcSerializeError::DeserializationError("Skip".to_string())),
-            IpcTag::StakeCollateral => {
-                Err(IpcSerializeError::DeserializationError("Skip".to_string()))
-            }
-            IpcTag::UnstakeCollateral => {
-                Err(IpcSerializeError::DeserializationError("Skip".to_string()))
-            }
-            IpcTag::KillSubnet => Err(IpcSerializeError::DeserializationError("Skip".to_string())),
+            IpcTag::JoinSubnet => Ok(IpcMessage::JoinSubnet(
+                IpcJoinSubnetMsg::from_bytes(data).map_err(parse_err)?,
+            )),
+            IpcTag::JoinUe => Ok(IpcMessage::JoinUe {
+                input: index,
+                msg: IpcJoinUeMsg::from_bytes(data).map_err(parse_err)?,
+            }),
+            IpcTag::BatchTransfer => Ok(IpcMessage::BatchTransfer(
+                IpcBatchTransferMsg::from_reveal_input(&tx.input[index], data)?,
+            )),
+            // Carried by outputs
+            IpcTag::CheckpointSubnet
+            | IpcTag::FundSubnet
+            | IpcTag::StakeCollateral
+            | IpcTag::UnstakeCollateral
+            | IpcTag::KillSubnet => Err(IpcLibError::MsgParseError(
+                tag.as_str(),
+                "not a reveal message".to_string(),
+            )),
         }
     }
 }
@@ -4961,2809 +5400,10 @@ pub enum IpcLibError {
 
     #[error(transparent)]
     MultisigError(#[from] crate::multisig::MultisigError),
+
+    #[error(transparent)]
+    CollateralError(#[from] crate::collateral::CollateralError),
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::eth_utils::{
-        delegated_fvm_to_eth_address, evm_address_to_delegated_fvm, set_fvm_network,
-    };
-    use bitcoin::hex::DisplayHex;
-    use bitcoin::{Amount, XOnlyPublicKey};
-    use fvm_shared::address::{set_current_network, Network as FvmNetwork};
-
-    fn set_test_fvm_network() {
-        set_current_network(FvmNetwork::Testnet);
-    }
-
-    #[test]
-    fn test_ipc_tag_as_str() {
-        assert_eq!(IpcTag::CreateSubnet.as_str(), IPC_CREATE_SUBNET_TAG);
-    }
-
-    #[test]
-    fn test_ipc_tag_from_str() {
-        assert_eq!(
-            IpcTag::from_str(IPC_CREATE_SUBNET_TAG).unwrap(),
-            IpcTag::CreateSubnet
-        );
-        assert!(IpcTag::from_str("INVALID_TAG").is_err());
-    }
-
-    //
-    // Create subnet
-    //
-
-    #[test]
-    fn test_ipc_create_subnet_msg_serialize() {
-        set_test_fvm_network();
-        let validator1 = XOnlyPublicKey::from_str(
-            "18845781f631c48f1c9709e23092067d06837f30aa0cd0544ac887fe91ddd166",
-        )
-        .unwrap();
-        let validator2 = XOnlyPublicKey::from_str(
-            "6a6538f93a1ae66a2b68aad837dbf3ce97010ecafbed440b79ab798cf28984df",
-        )
-        .unwrap();
-
-        let params = IpcCreateSubnetMsg {
-            min_validator_stake: Amount::from_sat(1000),
-            min_validators: 2,
-            bottomup_check_period: 10,
-            active_validators_limit: 20,
-            min_cross_msg_fee: Amount::from_sat(50),
-            whitelist: vec![validator1, validator2],
-        };
-
-        let serialized = params.to_bytes().expect("Serialization failed");
-
-        println!("{:?}", serialized);
-
-        let params = IpcCreateSubnetMsg::from_bytes(&serialized).unwrap();
-        assert_eq!(params.min_validator_stake, Amount::from_sat(1000));
-        assert_eq!(params.min_validators, 2);
-        assert_eq!(params.bottomup_check_period, 10);
-        assert_eq!(params.active_validators_limit, 20);
-        assert_eq!(params.min_cross_msg_fee, Amount::from_sat(50));
-        assert_eq!(params.whitelist, vec![validator1, validator2]);
-    }
-
-    #[test]
-    fn test_ipc_create_subnet_msg_deserialize() {
-        set_test_fvm_network();
-
-        let validator1 = XOnlyPublicKey::from_str(
-            "18845781f631c48f1c9709e23092067d06837f30aa0cd0544ac887fe91ddd166",
-        )
-        .unwrap();
-        let validator2 = XOnlyPublicKey::from_str(
-            "6a6538f93a1ae66a2b68aad837dbf3ce97010ecafbed440b79ab798cf28984df",
-        )
-        .unwrap();
-
-        // Postcard binary format from the above serialization test
-        // Works like a snapshot for deserialization
-        let serialized = vec![
-            73, 80, 67, 67, 82, 84, 232, 7, 2, 10, 20, 50, 2, 24, 132, 87, 129, 246, 49, 196, 143,
-            28, 151, 9, 226, 48, 146, 6, 125, 6, 131, 127, 48, 170, 12, 208, 84, 74, 200, 135, 254,
-            145, 221, 209, 102, 106, 101, 56, 249, 58, 26, 230, 106, 43, 104, 170, 216, 55, 219,
-            243, 206, 151, 1, 14, 202, 251, 237, 68, 11, 121, 171, 121, 140, 242, 137, 132, 223,
-        ];
-
-        let params = IpcCreateSubnetMsg::from_bytes(&serialized).unwrap();
-        assert_eq!(params.min_validator_stake, Amount::from_sat(1000));
-        assert_eq!(params.min_validators, 2);
-        assert_eq!(params.bottomup_check_period, 10);
-        assert_eq!(params.active_validators_limit, 20);
-        assert_eq!(params.min_cross_msg_fee, Amount::from_sat(50));
-        assert_eq!(params.whitelist, vec![validator1, validator2]);
-    }
-
-    #[test]
-    fn print_postcard_savings_create_msg() {
-        let validator1 = XOnlyPublicKey::from_str(
-            "18845781f631c48f1c9709e23092067d06837f30aa0cd0544ac887fe91ddd166",
-        )
-        .unwrap();
-        let validator2 = XOnlyPublicKey::from_str(
-            "6a6538f93a1ae66a2b68aad837dbf3ce97010ecafbed440b79ab798cf28984df",
-        )
-        .unwrap();
-
-        let old_serialized = format!(
-        "{}{}min_validator_stake=1000{}min_validators=2{}bottomup_check_period=10{}active_validators_limit=20{}min_cross_msg_fee=50{}whitelist={},{}",
-        IPC_CREATE_SUBNET_TAG,
-        IPC_TAG_DELIMITER,
-        IPC_TAG_DELIMITER,
-        IPC_TAG_DELIMITER,
-        IPC_TAG_DELIMITER,
-        IPC_TAG_DELIMITER,
-        IPC_TAG_DELIMITER,
-        validator1,
-        validator2,
-    );
-
-        // Postcard binary format from the above serialization test
-        // Works like a snapshot for deserialization
-        let serialized = vec![
-            73, 80, 67, 67, 82, 84, 232, 7, 2, 10, 20, 50, 2, 24, 132, 87, 129, 246, 49, 196, 143,
-            28, 151, 9, 226, 48, 146, 6, 125, 6, 131, 127, 48, 170, 12, 208, 84, 74, 200, 135, 254,
-            145, 221, 209, 102, 106, 101, 56, 249, 58, 26, 230, 106, 43, 104, 170, 216, 55, 219,
-            243, 206, 151, 1, 14, 202, 251, 237, 68, 11, 121, 171, 121, 140, 242, 137, 132, 223,
-        ];
-
-        // Print savings from old serialization
-        println!(
-        "Old string-based serialization size: {}\nNew postcard serialization size: {}\nSavings: {} bytes ({}% savings)",
-        old_serialized.len(),
-        serialized.len(),
-        old_serialized.len() as isize - serialized.len() as isize,
-        100 - (serialized.len() * 100 / old_serialized.len()),
-    );
-    }
-
-    //
-    // Join subnet
-    //
-
-    #[test]
-    fn test_ipc_join_subnet_msg_validate() {
-        set_test_fvm_network();
-
-        let pubkey = XOnlyPublicKey::from_str(
-            "18845781f631c48f1c9709e23092067d06837f30aa0cd0544ac887fe91ddd166",
-        )
-        .unwrap();
-
-        let valid_msg = IpcJoinSubnetMsg {
-            subnet_id: SubnetId::from_txid(
-                &Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
-                    .unwrap(),
-            ),
-            collateral: Amount::from_sat(1000),
-            ip: "127.0.0.1:8080".parse().unwrap(),
-            backup_address: bitcoin::Address::from_str(
-                "bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n",
-            )
-            .unwrap(),
-            pubkey,
-        };
-        assert!(valid_msg.validate().is_ok());
-
-        // Test invalid subnet_id
-        let mut invalid_msg = valid_msg.clone();
-        invalid_msg.subnet_id = SubnetId::default();
-        assert!(matches!(
-            invalid_msg.validate(),
-            Err(IpcValidateError::InvalidField("subnet_id", _))
-        ));
-
-        // Test zero collateral
-        let mut invalid_msg = valid_msg.clone();
-        invalid_msg.collateral = Amount::ZERO;
-        assert!(matches!(
-            invalid_msg.validate(),
-            Err(IpcValidateError::InvalidField("collateral", _))
-        ));
-
-        // Test wrong network address
-        let mut invalid_msg = valid_msg.clone();
-        invalid_msg.backup_address =
-        	// TODO make this work with any network type
-            bitcoin::Address::from_str("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx").unwrap();
-        assert!(matches!(
-            invalid_msg.validate(),
-            Err(IpcValidateError::InvalidField("backup_address", _))
-        ));
-    }
-
-    #[test]
-    fn test_ipc_join_subnet_msg_serialize_deserialize() {
-        set_test_fvm_network();
-
-        let pubkey = XOnlyPublicKey::from_str(
-            "18845781f631c48f1c9709e23092067d06837f30aa0cd0544ac887fe91ddd166",
-        )
-        .unwrap();
-
-        let create_txid =
-            &Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
-                .unwrap();
-
-        let msg = IpcJoinSubnetMsg {
-            subnet_id: SubnetId::from_txid(create_txid),
-            collateral: Amount::from_sat(1000),
-            ip: "127.0.0.1:8080".parse().unwrap(),
-            backup_address: bitcoin::Address::from_str(
-                "bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n",
-            )
-            .unwrap(),
-            pubkey,
-        };
-
-        let serialized = msg.to_bytes().expect("Serialization failed");
-
-        println!("{:?}", serialized);
-
-        // Test deserialization
-        let deserialized = IpcJoinSubnetMsg::from_bytes(&serialized).unwrap();
-
-        // Skipped fields should be default values
-        assert_eq!(deserialized.collateral, Amount::from_sat(0));
-        // Other fields should match
-        assert_eq!(deserialized.subnet_id, SubnetId::from_txid(create_txid));
-        assert_eq!(deserialized.ip, msg.ip);
-        assert_eq!(deserialized.backup_address, msg.backup_address);
-        assert_eq!(deserialized.pubkey, msg.pubkey);
-
-        // It should be invalid because it's missing collateral and subnet_id
-        assert!(deserialized.validate().is_err());
-    }
-
-    #[test]
-    fn print_postcard_savings_join_msg() {
-        let old_serialized = "IPCJOI#backup_address=bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n#ip=127.0.0.1:8080#pubkey=18845781f631c48f1c9709e23092067d06837f30aa0cd0544ac887fe91ddd166#subnet_id=/b4/t410fhor637l2pmjle6whfq7go5upmf74qg6dbr4uzei
-        test ipc_lib::tests::test_ipc_join_subnet_msg_serialize_deserialize";
-
-        // Postcard binary format from the above serialization test
-        // Works like a snapshot for deserialization
-        let serialized = vec![
-            73, 80, 67, 74, 79, 73, 48, 47, 98, 52, 47, 116, 52, 49, 48, 102, 104, 111, 114, 54,
-            51, 55, 108, 50, 112, 109, 106, 108, 101, 54, 119, 104, 102, 113, 55, 103, 111, 53,
-            117, 112, 109, 102, 55, 52, 113, 103, 54, 100, 98, 114, 52, 117, 122, 101, 105, 0, 127,
-            0, 0, 1, 144, 63, 44, 98, 99, 114, 116, 49, 113, 51, 102, 122, 110, 115, 112, 114, 51,
-            101, 48, 50, 97, 114, 116, 109, 57, 100, 102, 55, 116, 107, 56, 50, 55, 97, 50, 120,
-            104, 110, 121, 50, 109, 52, 122, 122, 114, 54, 110, 24, 132, 87, 129, 246, 49, 196,
-            143, 28, 151, 9, 226, 48, 146, 6, 125, 6, 131, 127, 48, 170, 12, 208, 84, 74, 200, 135,
-            254, 145, 221, 209, 102,
-        ];
-
-        // Print savings from old serialization
-        println!(
-        "Old string-based serialization size: {}\nNew postcard serialization size: {}\nSavings: {} bytes ({}% savings)",
-        old_serialized.len(),
-        serialized.len(),
-        old_serialized.len() as isize - serialized.len() as isize,
-        100 - (serialized.len() * 100 / old_serialized.len()),
-    );
-    }
-
-    //
-    // SubnetId
-    //
-
-    #[test]
-    fn test_subnet_id_creation() {
-        set_test_fvm_network();
-
-        let txid =
-            Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
-                .unwrap();
-        let subnet_id = SubnetId::from_txid(&txid);
-        let addr = subnet_id.addr();
-
-        println!("{subnet_id} {addr}");
-
-        let mut expected_txid20 = [0u8; 20];
-        expected_txid20.copy_from_slice(&txid.as_byte_array()[0..20]);
-
-        assert_eq!(subnet_id.txid20(), expected_txid20);
-    }
-
-    #[test]
-    fn test_subnet_id_from_str() {
-        set_test_fvm_network();
-        let subnet_id_str = format!(
-            "{}/t410fhor637l2pmjle6whfq7go5upmf74qg6dbr4uzei",
-            crate::L1_NAME
-        );
-        let subnet_id = SubnetId::from_str(&subnet_id_str).unwrap();
-
-        assert_eq!(
-            subnet_id.txid20().to_hex(),
-            "3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3"
-        );
-    }
-
-    #[test]
-    fn test_subnet_id_display() {
-        set_test_fvm_network();
-        let txid =
-            Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
-                .unwrap();
-        let subnet_id = SubnetId::from_txid(&txid);
-
-        assert_eq!(
-            subnet_id.to_string(),
-            format!(
-                "{}/t410fhor637l2pmjle6whfq7go5upmf74qg6dbr4uzei",
-                crate::L1_NAME
-            )
-        );
-    }
-
-    #[test]
-    fn test_invalid_subnet_id() {
-        set_test_fvm_network();
-
-        // Test invalid txid
-        let result = SubnetId::from_str(&format!("{}/invalid-txid", crate::L1_NAME));
-        assert!(matches!(result, Err(SubnetIdError::InvalidFvmAddress(_))));
-
-        // Test missing prefix
-        let result =
-            SubnetId::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b");
-        assert!(matches!(result, Err(SubnetIdError::InvalidFormat(_, _))));
-
-        // Test missing prefix
-        let result =
-            SubnetId::from_str("t420fhor637l2pmjle6whfq7go5upmf74qg6drcffcmr2t64kusy6lzfagfyi6m");
-        assert!(matches!(result, Err(SubnetIdError::InvalidFormat(_, _))));
-
-        // Test wrong prefix
-        let result = SubnetId::from_str(
-            "wrongchain/t420fhor637l2pmjle6whfq7go5upmf74qg6drcffcmr2t64kusy6lzfagfyi6m",
-        );
-        assert!(matches!(result, Err(SubnetIdError::InvalidFormat(_, _))));
-    }
-
-    #[test]
-    fn test_subnet_id_serde() {
-        set_test_fvm_network();
-
-        let txid =
-            Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
-                .unwrap();
-        let subnet_id = SubnetId::from_txid(&txid);
-
-        // Test JSON serialization
-        let serialized = serde_json::to_string(&subnet_id).unwrap();
-        let expected = format!(
-            "\"{}/t410fhor637l2pmjle6whfq7go5upmf74qg6dbr4uzei\"",
-            crate::L1_NAME
-        );
-        assert_eq!(serialized, expected);
-
-        // Test JSON deserialization
-        let deserialized: SubnetId = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(deserialized, subnet_id);
-    }
-
-    #[test]
-    fn test_txid_to_subnet_id_to_eth_addr_conversion() {
-        // Set FVM network for address formatting
-        set_fvm_network();
-
-        // 1. Start with a valid txid
-        let txid =
-            Txid::from_str("06426ef74c42f874ce7824c640074d0e0bd8a676b49e91ea567a5eb596cfb8cb")
-                .unwrap();
-
-        // 2. Create a SubnetId from the txid
-        let subnet_id = SubnetId::from_txid(&txid);
-
-        // Get the txid20 directly from Txid
-        let txid20 = Txid20::from_txid(&txid);
-
-        // Also get txid20 from subnet_id for comparison
-        let subnet_txid20 = subnet_id.txid20();
-
-        // These should match
-        assert_eq!(
-            txid20, subnet_txid20,
-            "txid20 from Txid and from SubnetId should match"
-        );
-
-        // 3. Convert the txid20 to an Ethereum address
-        let eth_addr = alloy_primitives::Address::from_slice(&txid20);
-
-        // Verify the Ethereum address bytes match the txid20
-        assert_eq!(
-            eth_addr.as_slice(),
-            &txid20,
-            "Ethereum address bytes should match txid20"
-        );
-
-        // 4. Convert the Ethereum address to an FVM delegated address
-        let eth_fvm_addr = evm_address_to_delegated_fvm(&eth_addr, L1_DELEGATED_NAMESPACE);
-
-        // 5. Extract the Ethereum address back from the FVM address
-        let recovered_eth_addr = delegated_fvm_to_eth_address(&eth_fvm_addr)
-            .expect("Should be able to convert delegated address back to Ethereum address");
-
-        // The recovered ETH address should match the original
-        assert_eq!(
-            recovered_eth_addr, eth_addr,
-            "Recovered Ethereum address should match original"
-        );
-
-        // 6. Create a Subnet ID from the txid20
-        let subnet_id_from_txid20 = SubnetId::from_txid20(&txid20);
-
-        // 7. Create a Subnet ID directly from the Ethereum address
-        let subnet_id_from_eth = {
-            let txid20: Txid20 = eth_addr.into_array();
-            SubnetId::from_txid20(&txid20)
-        };
-
-        // Both subnet IDs should match the original
-        assert_eq!(
-            subnet_id_from_txid20, subnet_id,
-            "SubnetId from txid20 should match original"
-        );
-        assert_eq!(
-            subnet_id_from_eth, subnet_id,
-            "SubnetId from Ethereum address should match original"
-        );
-
-        // Verify the string representation
-        println!("TXID: {}", txid);
-        println!("Subnet ID: {}", subnet_id);
-        println!("ETH Address: 0x{}", eth_addr.as_hex());
-        println!("ETH FVM Address: {}", eth_fvm_addr);
-        println!("Txid20 hex: {}", txid20.to_hex());
-    }
-}
-
-#[cfg(test)]
-mod prefund_msg_tests {
-    use crate::DEFAULT_BTC_FEE_RATE;
-
-    use super::*;
-
-    fn create_test_msg() -> IpcPrefundSubnetMsg {
-        let txid =
-            Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
-                .unwrap();
-        let subnet_id = SubnetId::from_txid(&txid);
-        let eth_addr =
-            alloy_primitives::Address::from_str("742d35Cc6634C0532925a3b844Bc454e4438f44e")
-                .unwrap();
-
-        IpcPrefundSubnetMsg {
-            subnet_id,
-            amount: Amount::from_sat(1000),
-            address: eth_addr,
-        }
-    }
-
-    fn get_addresses() -> (bitcoin::Address, bitcoin::Address) {
-        let multisig_address = bitcoin::Address::from_str(
-            "bc1pzc5j0fyekrc9p63avup65y8h8rhp7m5ql5tg7590wuhhqdtlkfusng6er8",
-        )
-        .unwrap()
-        .assume_checked();
-        let release_address =
-            bitcoin::Address::from_str("bcrt1qvr3jycfxtrkk8u6hp5caxc25tueek5f90mpnsv")
-                .unwrap()
-                .assume_checked();
-
-        (multisig_address, release_address)
-    }
-
-    #[test]
-    fn test_to_tx_structure() {
-        let msg = create_test_msg();
-        let (multisig_address, release_address) = get_addresses();
-
-        // Generate transaction
-        let tx = msg
-            .to_tx(DEFAULT_BTC_FEE_RATE, &multisig_address, &release_address)
-            .unwrap();
-
-        // Check basic structure
-        assert_eq!(
-            tx.output.len(),
-            2,
-            "Transaction should have exactly 2 outputs"
-        );
-
-        // First output should be OP_RETURN
-        assert!(
-            tx.output[0].script_pubkey.is_op_return(),
-            "First output should be OP_RETURN"
-        );
-        assert_eq!(
-            tx.output[0].value,
-            Amount::ZERO,
-            "OP_RETURN output should have zero value"
-        );
-
-        // Second output should have the correct value and script
-        assert!(
-            tx.output[1].script_pubkey.is_p2tr(),
-            "Second output should be p2tr"
-        );
-        assert_eq!(
-            tx.output[1].value,
-            Amount::from_sat(1000),
-            "Second output should have correct value"
-        );
-    }
-
-    #[test]
-    fn test_from_tx_valid() {
-        let original_msg = create_test_msg();
-        let (multisig_address, release_address) = get_addresses();
-
-        // Create transaction using to_tx
-        let tx = original_msg
-            .to_tx(DEFAULT_BTC_FEE_RATE, &multisig_address, &release_address)
-            .unwrap();
-
-        // Parse it back using from_tx
-        let parsed_msg = IpcPrefundSubnetMsg::from_tx(&tx).unwrap();
-
-        // Verify all fields match
-        assert_eq!(parsed_msg.subnet_id, original_msg.subnet_id);
-        assert_eq!(parsed_msg.amount, original_msg.amount);
-        assert_eq!(parsed_msg.address, original_msg.address);
-    }
-
-    #[test]
-    fn test_from_tx_invalid_cases() {
-        let (multisig_address, release_address) = get_addresses();
-
-        // Test case 1: Empty transaction
-        let empty_tx = Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![],
-            output: vec![],
-        };
-        assert!(matches!(
-            IpcPrefundSubnetMsg::from_tx(&empty_tx),
-            Err(IpcLibError::MsgParseError(IPC_PREFUND_SUBNET_TAG, _))
-        ));
-
-        // Test case 2: Transaction with only one output
-        let tx = create_test_msg()
-            .to_tx(DEFAULT_BTC_FEE_RATE, &multisig_address, &release_address)
-            .unwrap();
-        let single_output_tx = Transaction {
-            version: tx.version,
-            lock_time: tx.lock_time,
-            input: tx.input.clone(),
-            output: vec![tx.output[0].clone()], // Only the OP_RETURN output
-        };
-        assert!(matches!(
-            IpcPrefundSubnetMsg::from_tx(&single_output_tx),
-            Err(IpcLibError::MsgParseError(IPC_PREFUND_SUBNET_TAG, _))
-        ));
-
-        // Test case 3: Wrong tag in OP_RETURN
-        let mut wrong_tag_tx = tx.clone();
-        let mut wrong_data = Vec::new();
-        // same length as "IPCPFD"
-        let invalid_tag = "IPC123";
-        // sanity check if we change tag length
-        assert_eq!(invalid_tag.len(), IPC_TAG_LENGTH);
-        wrong_data.extend_from_slice(invalid_tag.as_bytes()); // Different tag
-        wrong_data.extend_from_slice(&[0u8; SubnetId::INNER_LEN]); // txid
-        wrong_data.extend_from_slice(&[0u8; 20]); // address
-        let wrong_data: [u8; IpcPrefundSubnetMsg::DATA_LEN] = wrong_data.try_into().unwrap();
-        wrong_tag_tx.output[0].script_pubkey = bitcoin_utils::make_op_return_script(wrong_data);
-        assert!(matches!(
-            IpcPrefundSubnetMsg::from_tx(&wrong_tag_tx),
-            Err(IpcLibError::MsgParseError(IPC_PREFUND_SUBNET_TAG, _))
-        ));
-    }
-}
-
-#[cfg(test)]
-mod checkpoint_msg_tests {
-    use super::*;
-    use crate::{
-        db::DatabaseCore,
-        test_utils::{self, create_test_db},
-        DEFAULT_BTC_FEE_RATE,
-    };
-    use std::str::FromStr;
-
-    #[test]
-    #[test_retry::retry(3)]
-    fn test_checkpoint_with_unstakes() {
-        // Set up test database
-        let db = create_test_db();
-
-        // Create a test subnet
-        let subnet = test_utils::generate_subnet(3);
-        let committee = &subnet.committee;
-        let utxos = create_test_utxos(committee.address_checked().script_pubkey());
-
-        // dbg!(&subnet);
-
-        // Save subnets to database
-        {
-            let mut wtxn = db.write_txn().expect("Should create transaction");
-            db.save_subnet_state(&mut wtxn, subnet.id, &subnet)
-                .expect("Should save subnet");
-            wtxn.commit().unwrap();
-        }
-
-        // Create checkpoint message with unstakes
-        let mut checkpoint_msg = create_test_checkpoint_msg();
-        // Update subnet i
-        checkpoint_msg.subnet_id = subnet.id;
-        // Remove transfers for this test
-        checkpoint_msg.transfers.clear();
-        // Update unstake address
-        checkpoint_msg.unstakes.first_mut().unwrap().address = subnet
-            .committee
-            .validators
-            .first()
-            .unwrap()
-            .backup_address
-            .clone();
-
-        // Verify the test checkpoint message has unstakes
-        assert!(!checkpoint_msg.unstakes.is_empty());
-        let original_unstakes = checkpoint_msg.unstakes.clone();
-
-        // Generate the transaction
-        let checkpoint_psbt = checkpoint_msg
-            .to_checkpoint_psbt(committee, committee, DEFAULT_BTC_FEE_RATE, &utxos)
-            .expect("Should create checkpoint PSBT");
-
-        let checkpoint_tx = checkpoint_psbt.extract_tx().expect("must extract tx");
-
-        dbg!(&checkpoint_tx);
-
-        // Parse the transaction back to a checkpoint message
-        let parsed_msg = IpcCheckpointSubnetMsg::from_checkpoint_tx(&db, &checkpoint_tx)
-            .expect("Should parse checkpoint message");
-        dbg!(&parsed_msg);
-
-        // Verify unstakes were correctly serialized and deserialized
-        assert_eq!(parsed_msg.unstakes.len(), original_unstakes.len());
-        for (i, unstake) in parsed_msg.unstakes.iter().enumerate() {
-            assert_eq!(unstake.amount, original_unstakes[i].amount);
-            assert_eq!(unstake.address, original_unstakes[i].address);
-            // Note: pubkey is not preserved in the checkpoint transaction
-        }
-
-        // Verify metadata and markers
-        let (withdrawal_count, transfer_count, unstake_count, killed) =
-            IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&checkpoint_tx.output[0])
-                .expect("Should extract markers");
-
-        assert_eq!(withdrawal_count as usize, checkpoint_msg.withdrawals.len());
-        assert_eq!(transfer_count as usize, checkpoint_msg.transfers.len());
-        assert_eq!(unstake_count as usize, original_unstakes.len());
-        assert_eq!(killed, checkpoint_msg.is_kill_checkpoint);
-    }
-
-    fn create_test_checkpoint_msg() -> IpcCheckpointSubnetMsg {
-        // Generate a subnet with 3 validators
-        let subnet_state = test_utils::generate_subnet(3);
-
-        // Create a second subnet for cross-subnet transfers
-        let destination_subnet = test_utils::generate_subnet(3);
-
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_str(
-            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-        )
-        .unwrap();
-
-        // Create an unstake
-        let unstake = IpcUnstake {
-            amount: Amount::from_sat(40000),
-            address: bitcoin::Address::from_str("bcrt1qgtzpfqlfkz4nhkpvz2enqtucm2pzhdvlssxnss")
-                .unwrap(),
-            pubkey: bitcoin::XOnlyPublicKey::from_str(
-                "b15f99928f2478a10c5739a03f5495d342e77352d624e7cc8ebfbded544f9ac0",
-            )
-            .unwrap(),
-        };
-
-        // Create a withdrawal
-        let withdrawal = IpcWithdrawal {
-            amount: Amount::from_sat(50000),
-            address: bitcoin::Address::from_str("bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n")
-                .unwrap(),
-        };
-
-        // Create a cross-subnet transfer
-        let transfer = IpcCrossSubnetTransfer {
-            amount: Amount::from_sat(30000),
-            destination_subnet_id: destination_subnet.id,
-            subnet_multisig_address: Some(destination_subnet.committee.multisig_address.clone()),
-            subnet_user_address: alloy_primitives::Address::from_str(
-                "742d35Cc6634C0532925a3b844Bc454e4438f44e",
-            )
-            .unwrap(),
-        };
-
-        IpcCheckpointSubnetMsg {
-            subnet_id: subnet_state.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            unstakes: vec![unstake],
-            withdrawals: vec![withdrawal],
-            transfers: vec![transfer],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-            change_address: Some(subnet_state.committee.multisig_address.clone()),
-            next_committee_configuration_number: 30, // arbitrary test number
-            is_kill_checkpoint: false,
-        }
-    }
-
-    fn create_test_checkpoint_msg_multiple_transfers(n_transfers: usize) -> IpcCheckpointSubnetMsg {
-        let subnet_state = test_utils::generate_subnet(4);
-        let destination_subnet = test_utils::generate_subnet(4);
-
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_str(
-            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-        )
-        .unwrap();
-
-        let mut transfers = Vec::with_capacity(n_transfers);
-
-        for i in 0..n_transfers {
-            let transfer = IpcCrossSubnetTransfer {
-                amount: Amount::from_sat(10000 + (i as u64 * 1000)), // Varying amounts
-                destination_subnet_id: destination_subnet.id,
-                subnet_multisig_address: Some(
-                    destination_subnet.committee.multisig_address.clone(),
-                ),
-                subnet_user_address: alloy_primitives::Address::from_str(
-                    // Varying addresses
-                    &format!("742d35Cc6634C0532925a3b844Bc454e4438f4{:02x}", i),
-                )
-                .unwrap(),
-            };
-            transfers.push(transfer);
-        }
-
-        IpcCheckpointSubnetMsg {
-            subnet_id: subnet_state.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            unstakes: vec![],
-            withdrawals: vec![],
-            transfers,
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-            change_address: Some(subnet_state.committee.multisig_address.clone()),
-            next_committee_configuration_number: 30, // arbitrary test number
-            is_kill_checkpoint: false,
-        }
-    }
-
-    fn create_test_utxos(
-        script_pub_key: bitcoin::ScriptBuf,
-    ) -> Vec<bitcoincore_rpc::json::ListUnspentResultEntry> {
-        vec![bitcoincore_rpc::json::ListUnspentResultEntry {
-            txid: bitcoin::Txid::from_str(
-                "f61b1742ca13176464adb3cb66050c00787bb3a4eead37e985f2df1e37718126",
-            )
-            .unwrap(),
-            vout: 0,
-            address: None,
-            label: None,
-            redeem_script: None,
-            witness_script: None,
-            script_pub_key,
-            amount: bitcoin::Amount::from_sat(200000),
-            confirmations: 10,
-            spendable: true,
-            solvable: true,
-            descriptor: None,
-            safe: true,
-        }]
-    }
-
-    #[test]
-    fn test_checkpoint_to_txs_basic() {
-        let checkpoint_msg = create_test_checkpoint_msg();
-        let subnet = test_utils::generate_subnet(3);
-        let committee = &subnet.committee;
-        let utxos = create_test_utxos(committee.address_checked().script_pubkey());
-
-        let fee_rate = DEFAULT_BTC_FEE_RATE;
-
-        // Generate transactions
-        let checkpoint_psbt = checkpoint_msg
-            .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
-            .unwrap();
-        let checkpoint_tx = checkpoint_psbt.unsigned_tx.clone();
-
-        let batch_tx = checkpoint_msg
-            .make_reveal_batch_transfer_tx(
-                checkpoint_tx.compute_txid(),
-                fee_rate,
-                &committee.address_checked(),
-            )
-            .unwrap();
-
-        // First output should be OP_RETURN with metadata
-        assert!(
-            checkpoint_tx.output[0].script_pubkey.is_op_return(),
-            "First output should be OP_RETURN"
-        );
-
-        // Extract OP_RETURN data from metadata output
-        let op_return_data = checkpoint_tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(bitcoin::blockdata::script::Instruction::PushBytes(data)) => {
-                    Some(data.as_bytes())
-                }
-                _ => None,
-            })
-            .unwrap();
-
-        // Check the withdrawal count marker
-        assert_eq!(
-            op_return_data[IpcCheckpointSubnetMsg::MARKERS_OFFSET],
-            1,
-            "Withdrawal count marker should be 1"
-        );
-
-        // Check the transfer count marker
-        assert_eq!(
-            op_return_data[IpcCheckpointSubnetMsg::MARKERS_OFFSET + 1],
-            1,
-            "Transfer count marker should be 1"
-        );
-
-        // Check the unstake count marker
-        assert_eq!(
-            op_return_data[IpcCheckpointSubnetMsg::MARKERS_OFFSET + 2],
-            1,
-            "Unstake count marker should be 1"
-        );
-
-        assert_eq!(checkpoint_tx.output.len(), 6, "Should have 6 outputs");
-
-        // Since we have transfers, we should have a batch transaction
-        assert!(
-            batch_tx.is_some(),
-            "Should have a batch transfer transaction"
-        );
-
-        if let Some(reveal_tx) = batch_tx {
-            // The reveal transaction should have one input
-            assert_eq!(reveal_tx.input.len(), 1, "Reveal tx should have 1 input");
-
-            // Input should point to checkpoint transaction
-            assert_eq!(
-                reveal_tx.input[0].previous_output.txid,
-                checkpoint_tx.compute_txid(),
-                "Reveal tx input should point to checkpoint tx"
-            );
-
-            // Should have witness data
-            assert!(
-                !reveal_tx.input[0].witness.is_empty(),
-                "Reveal tx input should have witness data"
-            );
-
-            // Should have one output
-            assert_eq!(reveal_tx.output.len(), 1, "Reveal tx should have 1 output");
-        }
-    }
-
-    #[test]
-    fn test_checkpoint_without_transfers() {
-        // Create a subnet with 3 validators
-        let subnet = test_utils::generate_subnet(3);
-        let committee = &subnet.committee;
-        let utxos = create_test_utxos(committee.address_checked().script_pubkey());
-
-        // Create a simple checkpoint with only withdrawals
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_str(
-            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-        )
-        .unwrap();
-
-        let withdrawal = IpcWithdrawal {
-            amount: Amount::from_sat(50000),
-            address: bitcoin::Address::from_str("bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n")
-                .unwrap(),
-        };
-        let withdrawal2 = IpcWithdrawal {
-            amount: Amount::from_sat(50000),
-            address: bitcoin::Address::from_str("bcrt1qvr3jycfxtrkk8u6hp5caxc25tueek5f90mpnsv")
-                .unwrap(),
-        };
-
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: subnet.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            withdrawals: vec![withdrawal, withdrawal2],
-            transfers: vec![],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-            unstakes: vec![],
-            change_address: Some(committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        };
-
-        let fee_rate = DEFAULT_BTC_FEE_RATE;
-
-        // Generate transactions
-        let checkpoint_psbt = checkpoint_msg
-            .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
-            .unwrap();
-        let checkpoint_tx = checkpoint_psbt.unsigned_tx.clone();
-
-        let batch_tx = checkpoint_msg
-            .make_reveal_batch_transfer_tx(
-                checkpoint_tx.compute_txid(),
-                fee_rate,
-                &committee.address_checked(),
-            )
-            .unwrap();
-
-        assert!(
-            batch_tx.is_none(),
-            "No batch transaction should be created when there are no transfers"
-        );
-
-        // Verify structure
-        assert_eq!(checkpoint_tx.output.len(), 4, "Should have 4 outputs");
-        assert!(
-            checkpoint_tx.output[0].script_pubkey.is_op_return(),
-            "First output should be OP_RETURN"
-        );
-
-        // Extract OP_RETURN data
-        let op_return_data = checkpoint_tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(bitcoin::blockdata::script::Instruction::PushBytes(data)) => {
-                    Some(data.as_bytes())
-                }
-                _ => None,
-            })
-            .unwrap();
-
-        // Check the withdrawal count marker
-        assert_eq!(
-            op_return_data[IpcCheckpointSubnetMsg::MARKERS_OFFSET],
-            2,
-            "Withdrawal count marker should be 1"
-        );
-
-        // Check the transfer count marker
-        assert_eq!(
-            op_return_data[IpcCheckpointSubnetMsg::MARKERS_OFFSET + 1],
-            0,
-            "Transfer count marker should be 0"
-        );
-    }
-
-    #[test]
-    fn test_checkpoint_empty() {
-        // Create a subnet with 3 validators
-        let subnet = test_utils::generate_subnet(3);
-        let committee = &subnet.committee;
-        let utxos = create_test_utxos(committee.address_checked().script_pubkey());
-
-        // Create a simple checkpoint with no withdrawals and no transfers
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_str(
-            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-        )
-        .unwrap();
-
-        // Create empty checkpoint message
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: subnet.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            withdrawals: vec![],
-            transfers: vec![],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-            unstakes: vec![],
-            change_address: Some(committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        };
-
-        let fee_rate = DEFAULT_BTC_FEE_RATE;
-
-        // Generate transactions
-        let checkpoint_psbt = checkpoint_msg
-            .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
-            .unwrap();
-        let checkpoint_tx = checkpoint_psbt.unsigned_tx.clone();
-
-        let batch_tx = checkpoint_msg
-            .make_reveal_batch_transfer_tx(
-                checkpoint_tx.compute_txid(),
-                fee_rate,
-                &committee.address_checked(),
-            )
-            .unwrap();
-
-        assert!(
-            batch_tx.is_none(),
-            "No batch transaction should be created when there are no transfers"
-        );
-
-        // Verify structure - should only have OP_RETURN metadata and change output
-        assert_eq!(checkpoint_tx.output.len(), 2, "Should have 2 outputs");
-        assert!(
-            checkpoint_tx.output[0].script_pubkey.is_op_return(),
-            "First output should be OP_RETURN"
-        );
-
-        // Extract OP_RETURN data
-        let op_return_data = checkpoint_tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(bitcoin::blockdata::script::Instruction::PushBytes(data)) => {
-                    Some(data.as_bytes())
-                }
-                _ => None,
-            })
-            .unwrap();
-
-        // Check the withdrawal count marker
-        assert_eq!(
-            op_return_data[IpcCheckpointSubnetMsg::MARKERS_OFFSET],
-            0,
-            "Withdrawal count marker should be 0"
-        );
-
-        // Check the transfer count marker
-        assert_eq!(
-            op_return_data[IpcCheckpointSubnetMsg::MARKERS_OFFSET + 1],
-            0,
-            "Transfer count marker should be 0"
-        );
-
-        // Verify no batch transaction is returned when there are no transfers
-        assert!(
-            batch_tx.is_none(),
-            "No batch transaction should be created when there are no transfers"
-        );
-    }
-
-    #[test]
-    fn test_batch_transfer_reveal_tx_tag() {
-        // Create a test checkpoint message with transfers
-        let checkpoint_msg = create_test_checkpoint_msg();
-
-        // Get the batched transfer data
-        let transfer_data = checkpoint_msg.make_batched_transfer_data().unwrap();
-
-        println!("{:?}", transfer_data);
-
-        // Check that the transfer data starts with the correct tag
-        let tag_bytes = IPC_TRANSFER_TAG.as_bytes();
-        let prefix = &transfer_data[0..tag_bytes.len()];
-
-        assert_eq!(
-            prefix, tag_bytes,
-            "Transfer data should start with IPC:TFR tag"
-        );
-
-        let tag_str = std::str::from_utf8(prefix).unwrap();
-        assert_eq!(
-            tag_str, IPC_TRANSFER_TAG,
-            "Transfer tag should be valid UTF-8"
-        );
-
-        // Verify we have additional data after the tag
-        assert!(
-            transfer_data.len() > tag_bytes.len(),
-            "Transfer data should contain more than just the tag"
-        );
-    }
-
-    #[test]
-    fn print_postcard_savings_batch_transfer_msg() {
-        let checkpoint_1_transfers = create_test_checkpoint_msg_multiple_transfers(1)
-            .make_batched_transfer_data()
-            .unwrap();
-        // println!("{:?}", checkpoint_1_transfers);
-        let old_checkpoint_1_transfer = [
-            73, 80, 67, 84, 70, 82, 1, 19, 194, 87, 48, 180, 147, 217, 61, 218, 58, 159, 102, 135,
-            19, 235, 46, 174, 111, 27, 185, 1, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163,
-            184, 68, 188, 69, 78, 68, 56, 244, 0, 144, 78,
-        ];
-
-        let old_len = old_checkpoint_1_transfer.len() as isize;
-        let new_len = checkpoint_1_transfers.len() as isize;
-        println!(
-            "Bincode size 1 transfer: {}\nPostcard size: {}\nDiff: {} bytes",
-            old_len,
-            new_len,
-            old_len - new_len,
-        );
-
-        let checkpoint_5_transfers = create_test_checkpoint_msg_multiple_transfers(5)
-            .make_batched_transfer_data()
-            .unwrap();
-        // println!("{:?}", checkpoint_5_transfers);
-
-        let old_checkpoint_5_batch_transfers = vec![
-            73, 80, 67, 84, 70, 82, 1, 122, 221, 179, 48, 179, 107, 209, 110, 158, 205, 125, 18,
-            233, 196, 43, 196, 26, 42, 107, 251, 5, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37,
-            163, 184, 68, 188, 69, 78, 68, 56, 244, 0, 251, 16, 39, 20, 116, 45, 53, 204, 102, 52,
-            192, 83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244, 1, 251, 248, 42, 20, 116, 45,
-            53, 204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244, 2, 251, 224,
-            46, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56,
-            244, 3, 251, 200, 50, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163, 184, 68,
-            188, 69, 78, 68, 56, 244, 4, 251, 176, 54,
-        ];
-
-        let old_len = old_checkpoint_5_batch_transfers.len() as isize;
-        let new_len = checkpoint_5_transfers.len() as isize;
-        println!(
-            "Bincode size 5 transfers: {}\nPostcard size: {}\nDiff: {} bytes",
-            old_len,
-            new_len,
-            old_len - new_len,
-        );
-
-        let checkpoint_15_transfers = create_test_checkpoint_msg_multiple_transfers(15)
-            .make_batched_transfer_data()
-            .unwrap();
-        // println!("{:?}", checkpoint_15_transfers);
-
-        let old_checkpoint_15_batch_transfers = vec![
-            73, 80, 67, 84, 70, 82, 1, 14, 163, 184, 103, 216, 174, 124, 241, 177, 96, 47, 229, 47,
-            93, 137, 70, 188, 206, 89, 55, 15, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163,
-            184, 68, 188, 69, 78, 68, 56, 244, 0, 251, 16, 39, 20, 116, 45, 53, 204, 102, 52, 192,
-            83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244, 1, 251, 248, 42, 20, 116, 45, 53,
-            204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244, 2, 251, 224, 46,
-            20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244,
-            3, 251, 200, 50, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69,
-            78, 68, 56, 244, 4, 251, 176, 54, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163,
-            184, 68, 188, 69, 78, 68, 56, 244, 5, 251, 152, 58, 20, 116, 45, 53, 204, 102, 52, 192,
-            83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244, 6, 251, 128, 62, 20, 116, 45, 53,
-            204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244, 7, 251, 104, 66,
-            20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244,
-            8, 251, 80, 70, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69,
-            78, 68, 56, 244, 9, 251, 56, 74, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163,
-            184, 68, 188, 69, 78, 68, 56, 244, 10, 251, 32, 78, 20, 116, 45, 53, 204, 102, 52, 192,
-            83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244, 11, 251, 8, 82, 20, 116, 45, 53,
-            204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56, 244, 12, 251, 240,
-            85, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163, 184, 68, 188, 69, 78, 68, 56,
-            244, 13, 251, 216, 89, 20, 116, 45, 53, 204, 102, 52, 192, 83, 41, 37, 163, 184, 68,
-            188, 69, 78, 68, 56, 244, 14, 251, 192, 93,
-        ];
-
-        let old_len = old_checkpoint_15_batch_transfers.len() as isize;
-        let new_len = checkpoint_15_transfers.len() as isize;
-        println!(
-            "Bincode size 15 transfers: {}\nPostcard size: {}\nDiff: {} bytes",
-            old_len,
-            new_len,
-            old_len - new_len,
-        );
-    }
-
-    #[test]
-    fn test_batch_transfer_serialization_roundtrip() {
-        // Create a checkpoint message with 5 transfers using existing helper
-        let checkpoint_msg = create_test_checkpoint_msg_multiple_transfers(5);
-
-        // 1. Serialize the transfer data using make_batched_transfer_data
-        let serialized = checkpoint_msg.make_batched_transfer_data().unwrap();
-
-        let wire_data = IpcBatchTransferMsg::witness_to_wire_data(&serialized).unwrap();
-
-        // One subnet for native transfers
-        assert_eq!(1, wire_data.transfers.len());
-
-        let transfers = wire_data
-            .transfers
-            .get(
-                // All transfers go to the same subnet in this test
-                &checkpoint_msg
-                    .transfers
-                    .first()
-                    .unwrap()
-                    .destination_subnet_id
-                    .txid20(),
-            )
-            .unwrap();
-
-        assert_eq!(checkpoint_msg.transfers.len(), transfers.len());
-        assert!(wire_data.token_registrations.is_empty());
-        assert!(wire_data.token_transfers.is_empty());
-    }
-
-    #[test]
-    #[test_retry::retry(3)]
-    fn test_checkpoint_batch_transfers_to_same_subnet() {
-        // Create a subnet with 3 validators - this will be our source subnet
-        let source_subnet = test_utils::generate_subnet(3);
-        let committee = &source_subnet.committee;
-        let utxos = create_test_utxos(committee.address_checked().script_pubkey());
-
-        // Create a destination subnet for transfers
-        let destination_subnet = test_utils::generate_subnet(3);
-
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_str(
-            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-        )
-        .unwrap();
-
-        // Create two transfers to the same destination subnet but different addresses
-        let transfer1 = IpcCrossSubnetTransfer {
-            amount: Amount::from_sat(30000),
-            destination_subnet_id: destination_subnet.id,
-            subnet_multisig_address: Some(destination_subnet.committee.multisig_address.clone()),
-            subnet_user_address: alloy_primitives::Address::from_str(
-                "742d35Cc6634C0532925a3b844Bc454e4438f44e",
-            )
-            .unwrap(),
-        };
-
-        let transfer2 = IpcCrossSubnetTransfer {
-            amount: Amount::from_sat(40000),
-            destination_subnet_id: destination_subnet.id,
-            subnet_multisig_address: Some(destination_subnet.committee.multisig_address.clone()),
-            subnet_user_address: alloy_primitives::Address::from_str(
-                "1111111111111111111111111111111111111111", // Different address
-            )
-            .unwrap(),
-        };
-
-        // Create a second destination subnet for a third transfer
-        let destination_subnet2 = test_utils::generate_subnet(3);
-
-        let transfer3 = IpcCrossSubnetTransfer {
-            amount: Amount::from_sat(50000),
-            destination_subnet_id: destination_subnet2.id,
-            subnet_multisig_address: Some(destination_subnet2.committee.multisig_address.clone()),
-            subnet_user_address: alloy_primitives::Address::from_str(
-                "2222222222222222222222222222222222222222",
-            )
-            .unwrap(),
-        };
-
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: source_subnet.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            transfers: vec![transfer1.clone(), transfer2.clone(), transfer3.clone()],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-            withdrawals: vec![],
-            unstakes: vec![],
-            change_address: Some(committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        };
-
-        let fee_rate = DEFAULT_BTC_FEE_RATE;
-
-        // Generate transactions
-        let checkpoint_psbt = checkpoint_msg
-            .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
-            .unwrap();
-        let checkpoint_tx = checkpoint_psbt.unsigned_tx.clone();
-
-        // Verify transaction output structure:
-        // 1. OP_RETURN metadata
-        // 2. Batch transfer commit output
-        // 3. First destination subnet output (combined from transfer1 + transfer2)
-        // 4. Second destination subnet output (from transfer3)
-        // 5. Change output
-        assert_eq!(checkpoint_tx.output.len(), 5, "Should have 5 outputs");
-
-        // First output should be OP_RETURN with metadata
-        assert!(
-            checkpoint_tx.output[0].script_pubkey.is_op_return(),
-            "First output should be OP_RETURN"
-        );
-
-        // Extract OP_RETURN data from metadata output
-        let op_return_data = checkpoint_tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(bitcoin::blockdata::script::Instruction::PushBytes(data)) => {
-                    Some(data.as_bytes())
-                }
-                _ => None,
-            })
-            .unwrap();
-
-        // Check the transfer count marker is 3
-        assert_eq!(
-            op_return_data[IpcCheckpointSubnetMsg::MARKERS_OFFSET + 1],
-            3,
-            "Transfer count marker should be 3"
-        );
-
-        // Check that there's a batch transfer commit output
-        let batch_tx_out = &checkpoint_tx.output[1]; // Second output should be batch transfer commit
-        assert!(
-            batch_tx_out.script_pubkey.is_p2tr(),
-            "Batch transfer commit output should be P2TR"
-        );
-
-        // Third output should be to the first destination subnet
-        let combined_output = &checkpoint_tx.output[2];
-        assert_eq!(
-            combined_output.script_pubkey,
-            destination_subnet
-                .committee
-                .multisig_address
-                .assume_checked()
-                .script_pubkey(),
-            "Output should be to the first destination subnet multisig address"
-        );
-
-        // The combined output value should be transfer1 + transfer2
-        let expected_value = transfer1.amount + transfer2.amount;
-        assert_eq!(
-            combined_output.value, expected_value,
-            "Combined output value should equal sum of transfer1 and transfer2"
-        );
-
-        // Fourth output should be to the second destination subnet
-        let second_subnet_output = &checkpoint_tx.output[3];
-        assert_eq!(
-            second_subnet_output.script_pubkey,
-            destination_subnet2
-                .committee
-                .multisig_address
-                .assume_checked()
-                .script_pubkey(),
-            "Output should be to the second destination subnet multisig address"
-        );
-
-        // The second subnet output value should match transfer3
-        assert_eq!(
-            second_subnet_output.value, transfer3.amount,
-            "Second subnet output value should equal transfer3"
-        );
-
-        // Make the batch reveal transaction
-        let batch_tx = checkpoint_msg
-            .make_reveal_batch_transfer_tx(
-                checkpoint_tx.compute_txid(),
-                fee_rate,
-                &committee.address_checked(),
-            )
-            .unwrap();
-
-        // Verify we have a batch transaction
-        assert!(
-            batch_tx.is_some(),
-            "Should have a batch transfer transaction"
-        );
-    }
-
-    #[test]
-    fn test_stake_collateral_from_tx() {
-        let db = crate::test_utils::create_test_db();
-        let subnet_id = crate::test_utils::generate_subnet_id();
-        let subnet_state = crate::db::SubnetState {
-            id: subnet_id,
-            committee_number: 1,
-            committee: crate::db::SubnetCommittee {
-                configuration_number: 0,
-                threshold: 1,
-                validators: vec![],
-                multisig_address: bitcoin::Address::from_str(
-                    "bcrt1p2wqu7w8n8mnw37sl40u6y9tlpyy9hy6d2k4wt6r8ut7897ejl8fsgdhxzg",
-                )
-                .unwrap(),
-            },
-            waiting_committee: None,
-            last_checkpoint_number: None,
-            killed: db::SubnetKillState::NotKilled,
-            marked_for_kill_checkpoint_number: None,
-        };
-
-        {
-            let mut wtxn = db.write_txn().unwrap();
-            db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state)
-                .expect("saves subnet");
-            wtxn.commit().expect("commits transaction");
-        }
-
-        let txbytes = hex::decode("020000000001019c40ba653f54403e8bfda357ccd6fff74746dea98d22316cd194544c27fe81ac0000000000fdffffff030000000000000000286a2649504353544b851c1bda327584479e98a7c28ea7adc097d290efd105310bcf714231bb99faf460ec5300000000002251205381cf38f33ee6e8fa1fabf9a2157f09085b934d55aae5e867e2fc72fb32f9d31e03b229010000002251209acb5b5b3729a8f9ca2c2df76a6e600974f858352dbbca140e7e7d732e9da145024730440220316c97ebc27947c85e5ddec43d35075dc029b244188161265c4f540ceabd40d302200a7940cb366e46f1ba744ea84f1c34b6ade3fd3425f424099f19289fb64321ff012103fe6bbd509c039530b43c6c93524ec4d3df82da5de278096c095694166ccb828200000000").expect("Failed to parse transaction hex");
-
-        let tx: bitcoin::Transaction =
-            bitcoin::consensus::deserialize(&txbytes).expect("Failed to deserialize transaction");
-
-        let msg = IpcStakeCollateralMsg::from_tx(&db, &tx).expect("Should parse tx as msg");
-
-        assert_eq!(msg.amount, Amount::from_sat(5500000));
-        assert_eq!(
-            msg.pubkey,
-            XOnlyPublicKey::from_str(
-                "851c1bda327584479e98a7c28ea7adc097d290efd105310bcf714231bb99faf4"
-            )
-            .unwrap()
-        );
-
-        dbg!(&msg);
-    }
-
-    #[test]
-    fn test_unstake_collateral_from_tx() {
-        use crate::db::SubnetValidators;
-        use crate::DEFAULT_BTC_FEE_RATE;
-
-        let db = crate::test_utils::create_test_db();
-
-        // Create test data
-        let mut subnet_state = crate::test_utils::generate_subnet(4);
-        let subnet_id = subnet_state.id;
-
-        let keypairs = crate::test_utils::generate_keypairs(1);
-        let keypair = keypairs.first().expect("should generate");
-        let (xpk, _) = keypair.x_only_public_key();
-
-        let prev_txid = bitcoin::Txid::all_zeros();
-
-        // Update the subnet to use our validator
-        subnet_state
-            .committee
-            .validators
-            .first_mut()
-            .unwrap()
-            .pubkey = xpk;
-
-        subnet_state.committee.multisig_address = subnet_state
-            .committee
-            .validators
-            .multisig_address(&subnet_id);
-
-        {
-            let mut wtxn = db.write_txn().unwrap();
-            db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state)
-                .expect("saves subnet");
-            wtxn.commit().expect("commits transaction");
-        }
-
-        let amount = bitcoin::Amount::from_sat(5500000);
-
-        // Create the unstake message
-        let unstake_msg = IpcUnstakeCollateralMsg {
-            subnet_id,
-            amount,
-            pubkey: Some(xpk),
-        };
-
-        let msg =
-            IpcUnstakeCollateralMsg::make_signature_msg(&prev_txid, &xpk, &amount, &subnet_id);
-
-        dbg!(&subnet_state.committee);
-        dbg!(prev_txid);
-        dbg!(xpk);
-        dbg!(amount);
-        dbg!(subnet_id);
-        dbg!(msg);
-
-        let signature = unstake_msg.make_signature(&prev_txid, keypair.secret_key());
-
-        // Generate a transaction from the message
-        let mut tx = unstake_msg
-            .to_tx(
-                DEFAULT_BTC_FEE_RATE,
-                &subnet_state.committee.multisig_address.assume_checked(),
-                signature,
-            )
-            .expect("Should create transaction");
-
-        tx.input = vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                txid: prev_txid,
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::MAX,
-            witness: bitcoin::Witness::new(),
-        }];
-
-        // Test parsing the transaction back into a message
-        let parsed_msg =
-            IpcUnstakeCollateralMsg::from_tx(&db, &tx).expect("Should parse tx as msg");
-
-        // Verify the parsed message matches the original
-        assert_eq!(parsed_msg.subnet_id, subnet_id);
-        assert_eq!(parsed_msg.amount, amount);
-        assert_eq!(parsed_msg.pubkey, Some(xpk));
-
-        // Print debug info
-        println!("Original subnet_id: {}", subnet_id);
-        println!("Parsed subnet_id  : {}", parsed_msg.subnet_id);
-
-        // Test with hexadecimal transaction (easier to debug if needed)
-        let serialized_tx = bitcoin::consensus::serialize(&tx);
-        let hex_tx = hex::encode(&serialized_tx);
-        println!("Transaction hex: {}", hex_tx);
-
-        let tx_from_hex: bitcoin::Transaction =
-            bitcoin::consensus::deserialize(&hex::decode(hex_tx).unwrap()).unwrap();
-
-        let parsed_msg_from_hex = IpcUnstakeCollateralMsg::from_tx(&db, &tx_from_hex)
-            .expect("Should parse tx from hex as msg");
-
-        assert_eq!(parsed_msg_from_hex.subnet_id, subnet_id);
-        assert_eq!(parsed_msg_from_hex.amount, amount);
-        assert_eq!(parsed_msg_from_hex.pubkey, Some(xpk));
-    }
-
-    #[test]
-    fn test_unstake_collateral_unknown_signature() {
-        use crate::DEFAULT_BTC_FEE_RATE;
-
-        let db = crate::test_utils::create_test_db();
-
-        // Create test data
-        let subnet_state = crate::test_utils::generate_subnet(4);
-        let subnet_id = subnet_state.id;
-
-        // Intentionaly don't add this validator to the subnet committee
-        let keypairs = crate::test_utils::generate_keypairs(1);
-        let keypair = keypairs.first().expect("should generate");
-        let (xpk, _) = keypair.x_only_public_key();
-
-        let prev_txid = bitcoin::Txid::all_zeros();
-
-        {
-            let mut wtxn = db.write_txn().unwrap();
-            db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state)
-                .expect("saves subnet");
-            wtxn.commit().expect("commits transaction");
-        }
-
-        let amount = bitcoin::Amount::from_sat(5500000);
-
-        // Create the unstake message
-        let unstake_msg = IpcUnstakeCollateralMsg {
-            subnet_id,
-            amount,
-            pubkey: Some(xpk),
-        };
-
-        let msg =
-            IpcUnstakeCollateralMsg::make_signature_msg(&prev_txid, &xpk, &amount, &subnet_id);
-
-        dbg!(&subnet_state.committee);
-        dbg!(prev_txid);
-        dbg!(xpk);
-        dbg!(amount);
-        dbg!(subnet_id);
-        dbg!(msg);
-
-        let signature = unstake_msg.make_signature(&prev_txid, keypair.secret_key());
-
-        // Generate a transaction from the message
-        let mut tx = unstake_msg
-            .to_tx(
-                DEFAULT_BTC_FEE_RATE,
-                &subnet_state.committee.multisig_address.assume_checked(),
-                signature,
-            )
-            .expect("Should create transaction");
-
-        tx.input = vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                txid: prev_txid,
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::MAX,
-            witness: bitcoin::Witness::new(),
-        }];
-
-        // Test parsing the transaction back into a message
-        let parsed_msg = IpcUnstakeCollateralMsg::from_tx(&db, &tx);
-        assert!(parsed_msg.is_err());
-
-        let expected_error_msg = format!(
-            "Signature doesn't match any of the validators in the committee for subnet {}",
-            subnet_id
-        );
-
-        if let Err(IpcLibError::IpcValidateError(crate::ipc_lib::IpcValidateError::InvalidMsg(
-            msg,
-        ))) = parsed_msg
-        {
-            assert_eq!(msg, expected_error_msg);
-        } else {
-            panic!(
-                "Expected IpcValidateError::InvalidMsg but got: {:?}",
-                parsed_msg
-            );
-        }
-    }
-
-    #[test]
-    fn test_kill_checkpoint_change_distribution() {
-        let subnet = test_utils::generate_subnet(3);
-
-        // Clone the multisig address early to avoid borrow issues
-        let committee_address = subnet.committee.multisig_address.clone();
-
-        // Create unstakes with different amounts
-        let unstake1 = IpcUnstake {
-            amount: Amount::from_sat(300_000), // 30% of total
-            address: subnet.committee.validators[0].backup_address.clone(),
-            pubkey: subnet.committee.validators[0].pubkey,
-        };
-        let unstake2 = IpcUnstake {
-            amount: Amount::from_sat(500_000), // 50% of total
-            address: subnet.committee.validators[1].backup_address.clone(),
-            pubkey: subnet.committee.validators[1].pubkey,
-        };
-        let unstake3 = IpcUnstake {
-            amount: Amount::from_sat(200_000), // 20% of total
-            address: subnet.committee.validators[2].backup_address.clone(),
-            pubkey: subnet.committee.validators[2].pubkey,
-        };
-
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_byte_array([42u8; 32]);
-
-        // Create a kill checkpoint with unstakes
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: subnet.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            withdrawals: vec![],
-            transfers: vec![],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-            unstakes: vec![unstake1.clone(), unstake2.clone(), unstake3.clone()],
-            change_address: None, // Kill checkpoints shouldn't have change address
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: true,
-        };
-
-        // Create test UTXOs with extra funds that will become change
-        let extra_change = Amount::from_sat(100_000); // This should be distributed among unstakes
-        let script_pub_key = committee_address
-            .clone()
-            .require_network(NETWORK)
-            .unwrap()
-            .script_pubkey();
-        let unspent = vec![bitcoincore_rpc::json::ListUnspentResultEntry {
-            txid: bitcoin::Txid::from_str(
-                "f61b1742ca13176464adb3cb66050c00787bb3a4eead37e985f2df1e37718126",
-            )
-            .unwrap(),
-            vout: 0,
-            address: None,
-            label: None,
-            redeem_script: None,
-            witness_script: None,
-            script_pub_key: script_pub_key.clone(),
-            amount: checkpoint_msg
-                .unstakes
-                .iter()
-                .map(|u| u.amount)
-                .sum::<Amount>()
-                + extra_change
-                + Amount::from_sat(4_000), // Add some buffer for fees
-            descriptor: None,
-            spendable: true,
-            solvable: true,
-            safe: true,
-            confirmations: 6,
-        }];
-
-        // Generate the checkpoint PSBT
-        let psbt_result = checkpoint_msg.to_checkpoint_psbt(
-            &subnet.committee,
-            &subnet.committee, // Same committee (no rotation)
-            DEFAULT_BTC_FEE_RATE,
-            &unspent,
-        );
-
-        assert!(psbt_result.is_ok(), "Failed to create checkpoint PSBT");
-        let psbt = psbt_result.unwrap();
-
-        // Check that there's no change output in the transaction
-        let committee_script = committee_address
-            .require_network(NETWORK)
-            .unwrap()
-            .script_pubkey();
-        let change_outputs: Vec<_> = psbt
-            .unsigned_tx
-            .output
-            .iter()
-            .filter(|out| out.script_pubkey == committee_script)
-            .collect();
-
-        dbg!(&psbt.unsigned_tx);
-        dbg!(&change_outputs);
-
-        assert_eq!(
-            change_outputs.len(),
-            0,
-            "Kill checkpoint should not have change output"
-        );
-
-        // Verify that unstake outputs have been increased
-        // The unstake outputs should be outputs 1, 2, 3 (after metadata at index 0)
-        let total_original_unstakes: Amount =
-            checkpoint_msg.unstakes.iter().map(|u| u.amount).sum();
-        let total_final_unstakes: Amount = psbt.unsigned_tx.output[1..4]
-            .iter()
-            .map(|out| out.value)
-            .sum();
-
-        // The final unstakes should be larger than original due to distributed change
-        assert!(
-            total_final_unstakes > total_original_unstakes,
-            "Unstake outputs should have increased due to change distribution"
-        );
-
-        // Verify proportional distribution
-        let expected_increase_1 = Amount::from_sat((extra_change.to_sat() as f64 * 0.3) as u64); // 30%
-        let expected_increase_2 = Amount::from_sat((extra_change.to_sat() as f64 * 0.5) as u64); // 50%
-        let expected_increase_3 = Amount::from_sat((extra_change.to_sat() as f64 * 0.2) as u64); // 20%
-
-        let actual_1 = psbt.unsigned_tx.output[1].value;
-        let actual_2 = psbt.unsigned_tx.output[2].value;
-        let actual_3 = psbt.unsigned_tx.output[3].value;
-
-        // Allow some tolerance for rounding
-
-        dbg!(actual_1 - (unstake1.amount + expected_increase_1));
-        dbg!(actual_2 - (unstake2.amount + expected_increase_2));
-        dbg!(actual_3 - (unstake3.amount + expected_increase_3));
-
-        assert!((actual_1 - (unstake1.amount + expected_increase_1)) < Amount::from_sat(200));
-        assert!((actual_2 - (unstake2.amount + expected_increase_2)) < Amount::from_sat(200));
-        assert!((actual_3 - (unstake3.amount + expected_increase_3)) < Amount::from_sat(200));
-
-        // Verify total is conserved (minus fees)
-        let total_input: Amount = unspent.iter().map(|u| u.amount).sum();
-        let total_output: Amount = psbt.unsigned_tx.output.iter().map(|out| out.value).sum();
-        assert!(
-            total_input >= total_output,
-            "Total output should not exceed total input"
-        );
-    }
-
-    #[test]
-    fn test_unstake_collateral_replay_attack() {
-        use crate::db::SubnetValidators;
-        use crate::DEFAULT_BTC_FEE_RATE;
-
-        let db = crate::test_utils::create_test_db();
-
-        // Create test data
-        let mut subnet_state = crate::test_utils::generate_subnet(4);
-        let subnet_id = subnet_state.id;
-
-        let keypairs = crate::test_utils::generate_keypairs(1);
-        let keypair = keypairs.first().expect("should generate");
-        let (xpk, _) = keypair.x_only_public_key();
-
-        let prev_txid = bitcoin::Txid::all_zeros();
-
-        // Update the subnet to use our validator
-        subnet_state
-            .committee
-            .validators
-            .first_mut()
-            .unwrap()
-            .pubkey = xpk;
-
-        subnet_state.committee.multisig_address = subnet_state
-            .committee
-            .validators
-            .multisig_address(&subnet_id);
-
-        {
-            let mut wtxn = db.write_txn().unwrap();
-            db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state)
-                .expect("saves subnet");
-            wtxn.commit().expect("commits transaction");
-        }
-
-        let amount = bitcoin::Amount::from_sat(5500000);
-
-        // Create the unstake message
-        let unstake_msg = IpcUnstakeCollateralMsg {
-            subnet_id,
-            amount,
-            pubkey: Some(xpk),
-        };
-
-        let msg =
-            IpcUnstakeCollateralMsg::make_signature_msg(&prev_txid, &xpk, &amount, &subnet_id);
-
-        dbg!(&subnet_state.committee);
-        dbg!(prev_txid);
-        dbg!(xpk);
-        dbg!(amount);
-        dbg!(subnet_id);
-        dbg!(msg);
-
-        let signature = unstake_msg.make_signature(&prev_txid, keypair.secret_key());
-
-        // Generate a transaction from the message
-        let mut tx = unstake_msg
-            .to_tx(
-                DEFAULT_BTC_FEE_RATE,
-                &subnet_state.committee.multisig_address.assume_checked(),
-                signature,
-            )
-            .expect("Should create transaction");
-
-        tx.input = vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                // Intentionally set to a different txid to simulate a replay attack
-                txid: Txid::from_str(
-                    "5e66f5f4e961aa5aa35d226c100e1931d5f4ee99e149a3a9549edad279f77236",
-                )
-                .expect("valid txid"),
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::MAX,
-            witness: bitcoin::Witness::new(),
-        }];
-
-        // Test parsing the transaction back into a message
-        let parsed_msg = IpcUnstakeCollateralMsg::from_tx(&db, &tx);
-        assert!(parsed_msg.is_err());
-
-        // Even though our validator is in the committee, the prev_txid is different
-        // it will not match the signature
-
-        let expected_error_msg = format!(
-            "Signature doesn't match any of the validators in the committee for subnet {}",
-            subnet_id
-        );
-
-        if let Err(IpcLibError::IpcValidateError(crate::ipc_lib::IpcValidateError::InvalidMsg(
-            msg,
-        ))) = parsed_msg
-        {
-            assert_eq!(msg, expected_error_msg);
-        } else {
-            panic!(
-                "Expected IpcValidateError::InvalidMsg but got: {:?}",
-                parsed_msg
-            );
-        }
-    }
-
-    // ---- ERC token registration (ETR) and ERC transfer (ETX) tests ----
-
-    fn create_test_checkpoint_msg_with_etr_etx() -> IpcCheckpointSubnetMsg {
-        let subnet_state = test_utils::generate_subnet(4);
-        let destination_subnet = test_utils::generate_subnet(4);
-
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_str(
-            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-        )
-        .unwrap();
-
-        let transfer = test_utils::create_rand_ipc_cross_subnet_transfer(&destination_subnet, None);
-        let etr = test_utils::create_rand_erc_token_registration();
-        let etx = test_utils::create_rand_erc_transfer(subnet_state.id, destination_subnet.id);
-
-        IpcCheckpointSubnetMsg {
-            subnet_id: subnet_state.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            unstakes: vec![],
-            withdrawals: vec![],
-            transfers: vec![transfer],
-            token_registrations: vec![etr],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![etx],
-            change_address: Some(subnet_state.committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        }
-    }
-
-    #[test]
-    fn test_etr_etx_serialization_roundtrip() {
-        let checkpoint_msg = create_test_checkpoint_msg_with_etr_etx();
-
-        // Serialize
-        let serialized = checkpoint_msg.make_batched_transfer_data().unwrap();
-
-        // Deserialize
-        let wire_data = IpcBatchTransferMsg::witness_to_wire_data(&serialized).unwrap();
-
-        // Verify native transfers
-        assert_eq!(wire_data.transfers.len(), 1);
-
-        // Verify token registrations roundtrip
-        assert_eq!(wire_data.token_registrations.len(), 1);
-        let etr = &wire_data.token_registrations[0];
-        assert_eq!(
-            etr.home_token_address,
-            checkpoint_msg.token_registrations[0].home_token_address
-        );
-        assert_eq!(etr.name, "TestToken");
-        assert_eq!(etr.symbol, "TT");
-        assert_eq!(etr.decimals, 18);
-
-        // Verify ERC transfers roundtrip
-        assert_eq!(wire_data.token_transfers.len(), 1);
-        let dst_key = checkpoint_msg.token_transfers[0]
-            .destination_subnet_id
-            .txid20();
-        let etx_list = wire_data.token_transfers.get(&dst_key).unwrap();
-        assert_eq!(etx_list.len(), 1);
-        assert_eq!(
-            etx_list[0].home_subnet_id,
-            checkpoint_msg.token_transfers[0].home_subnet_id
-        );
-        assert_eq!(
-            etx_list[0].home_token_address,
-            checkpoint_msg.token_transfers[0].home_token_address
-        );
-        assert_eq!(etx_list[0].amount, checkpoint_msg.token_transfers[0].amount);
-        assert_eq!(
-            etx_list[0].recipient,
-            checkpoint_msg.token_transfers[0].recipient
-        );
-    }
-
-    #[test]
-    fn test_etr_only_checkpoint_has_batch_transfer() {
-        let subnet_state = test_utils::generate_subnet(4);
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_str(
-            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-        )
-        .unwrap();
-
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: subnet_state.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            unstakes: vec![],
-            withdrawals: vec![],
-            transfers: vec![],
-            token_registrations: vec![test_utils::create_rand_erc_token_registration()],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-            change_address: Some(subnet_state.committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        };
-
-        checkpoint_msg.validate().unwrap();
-
-        // ETR-only should still produce a batch transfer reveal tx
-        let data = checkpoint_msg.make_batched_transfer_data().unwrap();
-        assert!(
-            data.len() > IPC_TAG_LENGTH,
-            "ETR-only should produce non-empty witness data"
-        );
-
-        let wire_data = IpcBatchTransferMsg::witness_to_wire_data(&data).unwrap();
-        assert!(wire_data.transfers.is_empty());
-        assert_eq!(wire_data.token_registrations.len(), 1);
-        assert!(wire_data.token_transfers.is_empty());
-    }
-
-    #[test]
-    fn test_etx_only_checkpoint_has_batch_transfer() {
-        let subnet_state = test_utils::generate_subnet(4);
-        let destination_subnet = test_utils::generate_subnet(4);
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_str(
-            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-        )
-        .unwrap();
-
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: subnet_state.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            unstakes: vec![],
-            withdrawals: vec![],
-            transfers: vec![],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![test_utils::create_rand_erc_transfer(
-                subnet_state.id,
-                destination_subnet.id,
-            )],
-            change_address: Some(subnet_state.committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        };
-
-        checkpoint_msg.validate().unwrap();
-
-        let data = checkpoint_msg.make_batched_transfer_data().unwrap();
-        let wire_data = IpcBatchTransferMsg::witness_to_wire_data(&data).unwrap();
-        assert!(wire_data.transfers.is_empty());
-        assert!(wire_data.token_registrations.is_empty());
-        assert_eq!(wire_data.token_transfers.len(), 1);
-    }
-
-    #[test]
-    fn test_mixed_checkpoint_markers() {
-        let checkpoint_msg = create_test_checkpoint_msg_with_etr_etx();
-        let fee_rate = bitcoin::FeeRate::from_sat_per_vb(10).unwrap();
-
-        let metadata_tx_out = checkpoint_msg.make_metadata_tx_out(fee_rate);
-        let (withdrawal_count, transfer_count, unstake_count, killed) =
-            IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&metadata_tx_out)
-                .expect("Should extract markers");
-
-        assert_eq!(withdrawal_count, 0);
-        assert_eq!(transfer_count, 1);
-        assert_eq!(unstake_count, 0);
-        assert!(!killed);
-    }
-
-    #[test]
-    fn test_batch_transfer_validate_rejects_empty_token_name() {
-        let mut etr = test_utils::create_rand_erc_token_registration();
-        etr.name = "".to_string();
-
-        let batch_msg = IpcBatchTransferMsg {
-            subnet_id: SubnetId::default(),
-            checkpoint_txid: test_utils::create_rand_txid(),
-            checkpoint_vout: 0,
-            transfers: vec![],
-            token_registrations: vec![etr],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-        };
-
-        let result = batch_msg.validate();
-        assert!(result.is_err());
-        assert!(format!("{:?}", result.unwrap_err()).contains("name must not be empty"));
-    }
-
-    #[test]
-    fn test_batch_transfer_validate_rejects_empty_token_symbol() {
-        let mut etr = test_utils::create_rand_erc_token_registration();
-        etr.symbol = "".to_string();
-
-        let batch_msg = IpcBatchTransferMsg {
-            subnet_id: SubnetId::default(),
-            checkpoint_txid: test_utils::create_rand_txid(),
-            checkpoint_vout: 0,
-            transfers: vec![],
-            token_registrations: vec![etr],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-        };
-
-        let result = batch_msg.validate();
-        assert!(result.is_err());
-        assert!(format!("{:?}", result.unwrap_err()).contains("symbol must not be empty"));
-    }
-
-    #[test]
-    fn test_batch_transfer_validate_rejects_zero_token_address_etr() {
-        let mut etr = test_utils::create_rand_erc_token_registration();
-        etr.home_token_address = alloy_primitives::Address::ZERO;
-
-        let batch_msg = IpcBatchTransferMsg {
-            subnet_id: SubnetId::default(),
-            checkpoint_txid: test_utils::create_rand_txid(),
-            checkpoint_vout: 0,
-            transfers: vec![],
-            token_registrations: vec![etr],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-        };
-
-        let result = batch_msg.validate();
-        assert!(result.is_err());
-        assert!(format!("{:?}", result.unwrap_err()).contains("Token address must not be zero"));
-    }
-
-    #[test]
-    fn test_batch_transfer_validate_rejects_zero_token_address_etx() {
-        let subnet_state = test_utils::generate_subnet(4);
-        let destination_subnet = test_utils::generate_subnet(4);
-        let mut etx = test_utils::create_rand_erc_transfer(subnet_state.id, destination_subnet.id);
-        etx.home_token_address = alloy_primitives::Address::ZERO;
-
-        let batch_msg = IpcBatchTransferMsg {
-            subnet_id: SubnetId::default(),
-            checkpoint_txid: test_utils::create_rand_txid(),
-            checkpoint_vout: 0,
-            transfers: vec![],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![etx],
-        };
-
-        let result = batch_msg.validate();
-        assert!(result.is_err());
-        assert!(format!("{:?}", result.unwrap_err()).contains("token address must not be zero"));
-    }
-
-    #[test]
-    fn test_batch_transfer_validate_rejects_zero_recipient_etx() {
-        let subnet_state = test_utils::generate_subnet(4);
-        let destination_subnet = test_utils::generate_subnet(4);
-        let mut etx = test_utils::create_rand_erc_transfer(subnet_state.id, destination_subnet.id);
-        etx.recipient = alloy_primitives::Address::ZERO;
-
-        let batch_msg = IpcBatchTransferMsg {
-            subnet_id: SubnetId::default(),
-            checkpoint_txid: test_utils::create_rand_txid(),
-            checkpoint_vout: 0,
-            transfers: vec![],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![etx],
-        };
-
-        let result = batch_msg.validate();
-        assert!(result.is_err());
-        assert!(format!("{:?}", result.unwrap_err()).contains("recipient must not be zero"));
-    }
-
-    #[test]
-    fn test_batch_transfer_validate_rejects_zero_amount_etx() {
-        let subnet_state = test_utils::generate_subnet(4);
-        let destination_subnet = test_utils::generate_subnet(4);
-        let mut etx = test_utils::create_rand_erc_transfer(subnet_state.id, destination_subnet.id);
-        etx.amount = U256::ZERO;
-
-        let batch_msg = IpcBatchTransferMsg {
-            subnet_id: SubnetId::default(),
-            checkpoint_txid: test_utils::create_rand_txid(),
-            checkpoint_vout: 0,
-            transfers: vec![],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![etx],
-        };
-
-        let result = batch_msg.validate();
-        assert!(result.is_err());
-        assert!(format!("{:?}", result.unwrap_err()).contains("amount must be greater than zero"));
-    }
-
-    #[test]
-    fn test_multiple_erc_transfers_to_different_subnets_roundtrip() {
-        let subnet_state = test_utils::generate_subnet(4);
-        let dest1 = test_utils::generate_subnet(4);
-        let dest2 = test_utils::generate_subnet(4);
-        let checkpoint_hash = bitcoin::hashes::sha256::Hash::from_str(
-            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-        )
-        .unwrap();
-
-        let etx1 = test_utils::create_rand_erc_transfer(subnet_state.id, dest1.id);
-        let etx2 = test_utils::create_rand_erc_transfer(subnet_state.id, dest2.id);
-        let etx3 = test_utils::create_rand_erc_transfer(subnet_state.id, dest1.id);
-
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: subnet_state.id,
-            checkpoint_hash,
-            checkpoint_height: 50,
-            unstakes: vec![],
-            withdrawals: vec![],
-            transfers: vec![],
-            token_registrations: vec![
-                test_utils::create_rand_erc_token_registration(),
-                test_utils::create_rand_erc_token_registration(),
-            ],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![etx1, etx2, etx3],
-            change_address: Some(subnet_state.committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        };
-
-        checkpoint_msg.validate().unwrap();
-
-        // Verify markers
-        let fee_rate = bitcoin::FeeRate::from_sat_per_vb(10).unwrap();
-        let metadata_tx_out = checkpoint_msg.make_metadata_tx_out(fee_rate);
-        IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&metadata_tx_out).unwrap();
-
-        // Verify roundtrip
-        let data = checkpoint_msg.make_batched_transfer_data().unwrap();
-        let wire_data = IpcBatchTransferMsg::witness_to_wire_data(&data).unwrap();
-
-        assert_eq!(wire_data.token_registrations.len(), 2);
-        // 3 ETX across 2 destination subnets
-        let total_etx: usize = wire_data.token_transfers.values().map(|v| v.len()).sum();
-        assert_eq!(total_etx, 3);
-        assert_eq!(
-            wire_data.token_transfers.len(),
-            2,
-            "Should have 2 destination subnets"
-        );
-    }
-
-    // ── U256 arithmetic tests ──
-
-    // ── U256/I256 arithmetic tests (using alloy_primitives) ──
-
-    #[test]
-    fn test_u256_arithmetic() {
-        let a = U256::from(1000u64);
-        let b = U256::from(2000u64);
-        assert_eq!(a + b, U256::from(3000u64));
-        assert_eq!(b - a, U256::from(1000u64));
-        assert!(a < b);
-        assert!(a.checked_sub(b).is_none());
-    }
-
-    #[test]
-    fn test_i256_supply_adjustment() {
-        let balance = U256::from(1000u64);
-        let mint_delta = I256::try_from(500i64).unwrap();
-        let burn_delta = I256::try_from(-300i64).unwrap();
-
-        // Mint: balance + positive delta
-        let balance_i = I256::try_from(balance).unwrap();
-        let after_mint: U256 = (balance_i + mint_delta).into_raw().into();
-        assert_eq!(after_mint, U256::from(1500u64));
-
-        // Burn: balance + negative delta
-        let after_burn_i = I256::try_from(after_mint).unwrap() + burn_delta;
-        assert!(after_burn_i >= I256::ZERO);
-        let after_burn: U256 = after_burn_i.into_raw().into();
-        assert_eq!(after_burn, U256::from(1200u64));
-    }
-
-    #[test]
-    fn test_i256_underflow_detection() {
-        let balance = U256::from(100u64);
-        let burn_delta = I256::try_from(-200i64).unwrap();
-        let result = I256::try_from(balance).unwrap() + burn_delta;
-        assert!(result < I256::ZERO, "Should detect underflow");
-    }
-
-    // ── Checkpoint output structure tests for ETR/ETX-only checkpoints ──
-
-    #[test]
-    fn test_etr_only_checkpoint_output_structure() {
-        let subnet = test_utils::generate_subnet(3);
-        let committee = &subnet.committee;
-        let utxos = create_test_utxos(committee.address_checked().script_pubkey());
-
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: subnet.id,
-            checkpoint_hash: bitcoin::hashes::sha256::Hash::from_str(
-                "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-            )
-            .unwrap(),
-            checkpoint_height: 50,
-            withdrawals: vec![],
-            transfers: vec![],
-            token_registrations: vec![test_utils::create_rand_erc_token_registration()],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-            unstakes: vec![],
-            change_address: Some(committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        };
-
-        let fee_rate = DEFAULT_BTC_FEE_RATE;
-        let checkpoint_psbt = checkpoint_msg
-            .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
-            .unwrap();
-        let checkpoint_tx = checkpoint_psbt.unsigned_tx;
-
-        // ETR-only: should have exactly 3 outputs:
-        // 1. OP_RETURN metadata
-        // 2. Batch transfer commit output (for the witness blob)
-        // 3. Change output
-        // NO value-transfer outputs to destination subnets
-        assert_eq!(
-            checkpoint_tx.output.len(),
-            3,
-            "ETR-only checkpoint should have 3 outputs (OP_RETURN + commit + change)"
-        );
-        assert!(
-            checkpoint_tx.output[0].script_pubkey.is_op_return(),
-            "First output should be OP_RETURN"
-        );
-        // Second output is the commit (P2TR)
-        assert!(
-            !checkpoint_tx.output[1].script_pubkey.is_op_return(),
-            "Second output should be the commit output, not OP_RETURN"
-        );
-
-        // Reveal tx should exist (the witness blob needs to be published)
-        let reveal_tx = checkpoint_msg
-            .make_reveal_batch_transfer_tx(
-                checkpoint_tx.compute_txid(),
-                fee_rate,
-                &committee.address_checked(),
-            )
-            .unwrap();
-        assert!(
-            reveal_tx.is_some(),
-            "ETR-only checkpoint should produce a reveal transaction"
-        );
-    }
-
-    #[test]
-    fn test_etx_only_checkpoint_output_structure() {
-        let subnet = test_utils::generate_subnet(3);
-        let destination = test_utils::generate_subnet(3);
-        let committee = &subnet.committee;
-        let utxos = create_test_utxos(committee.address_checked().script_pubkey());
-
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: subnet.id,
-            checkpoint_hash: bitcoin::hashes::sha256::Hash::from_str(
-                "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-            )
-            .unwrap(),
-            checkpoint_height: 50,
-            withdrawals: vec![],
-            transfers: vec![],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![test_utils::create_rand_erc_transfer(
-                subnet.id,
-                destination.id,
-            )],
-            unstakes: vec![],
-            change_address: Some(committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        };
-
-        let fee_rate = DEFAULT_BTC_FEE_RATE;
-        let checkpoint_psbt = checkpoint_msg
-            .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
-            .unwrap();
-        let checkpoint_tx = checkpoint_psbt.unsigned_tx;
-
-        // ETX-only (no native transfers): should have exactly 3 outputs:
-        // 1. OP_RETURN metadata
-        // 2. Batch transfer commit output (for the witness blob)
-        // 3. Change output
-        // NO BTC value-transfer outputs — ETX doesn't move BTC between multisigs
-        assert_eq!(
-            checkpoint_tx.output.len(),
-            3,
-            "ETX-only checkpoint should have 3 outputs (OP_RETURN + commit + change)"
-        );
-        assert!(
-            checkpoint_tx.output[0].script_pubkey.is_op_return(),
-            "First output should be OP_RETURN"
-        );
-    }
-
-    #[test]
-    fn test_mixed_native_and_erc_checkpoint_output_structure() {
-        let subnet = test_utils::generate_subnet(3);
-        let destination = test_utils::generate_subnet(3);
-        let committee = &subnet.committee;
-        let utxos = create_test_utxos(committee.address_checked().script_pubkey());
-
-        let native_transfer = IpcCrossSubnetTransfer {
-            amount: Amount::from_sat(30000),
-            destination_subnet_id: destination.id,
-            subnet_multisig_address: Some(destination.committee.multisig_address.clone()),
-            subnet_user_address: test_utils::create_rand_eth_addr(),
-        };
-
-        let checkpoint_msg = IpcCheckpointSubnetMsg {
-            subnet_id: subnet.id,
-            checkpoint_hash: bitcoin::hashes::sha256::Hash::from_str(
-                "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
-            )
-            .unwrap(),
-            checkpoint_height: 50,
-            withdrawals: vec![],
-            transfers: vec![native_transfer],
-            token_registrations: vec![test_utils::create_rand_erc_token_registration()],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![test_utils::create_rand_erc_transfer(
-                subnet.id,
-                destination.id,
-            )],
-            unstakes: vec![],
-            change_address: Some(committee.multisig_address.clone()),
-            next_committee_configuration_number: 1,
-            is_kill_checkpoint: false,
-        };
-
-        let fee_rate = DEFAULT_BTC_FEE_RATE;
-        let checkpoint_psbt = checkpoint_msg
-            .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
-            .unwrap();
-        let checkpoint_tx = checkpoint_psbt.unsigned_tx;
-
-        // Mixed native + ERC: should have 4 outputs:
-        // 1. OP_RETURN metadata
-        // 2. Batch transfer commit output
-        // 3. Native transfer value output (to destination multisig)
-        // 4. Change output
-        // The ETR and ETX are in the witness blob — no extra outputs for them
-        assert_eq!(
-            checkpoint_tx.output.len(),
-            4,
-            "Mixed checkpoint should have 4 outputs (OP_RETURN + commit + 1 native transfer + change)"
-        );
-        assert!(
-            checkpoint_tx.output[0].script_pubkey.is_op_return(),
-            "First output should be OP_RETURN"
-        );
-    }
-}
-
-#[cfg(test)]
-mod validate_erc_batch_tests {
-    use super::*;
-    use crate::db::DatabaseCore;
-    use crate::test_utils;
-
-    /// Seed a fresh DB with a single token balance entry.
-    fn db_with_balance(
-        home_subnet: SubnetId,
-        token: alloy_primitives::Address,
-        holder: SubnetId,
-        balance: U256,
-    ) -> crate::db::HeedDb {
-        let db = test_utils::create_test_db();
-        let mut wtxn = db.write_txn().unwrap();
-        db.set_token_balance(&mut wtxn, home_subnet, token, holder, balance)
-            .unwrap();
-        wtxn.commit().unwrap();
-        db
-    }
-
-    fn etr(token: alloy_primitives::Address, initial_supply: u64) -> IpcErcTokenRegistration {
-        IpcErcTokenRegistration {
-            home_token_address: token,
-            name: "Token".to_string(),
-            symbol: "TK".to_string(),
-            decimals: 18,
-            initial_supply: U256::from(initial_supply),
-        }
-    }
-
-    fn ets_mint(token: alloy_primitives::Address, amount: i64) -> IpcErcSupplyAdjustment {
-        IpcErcSupplyAdjustment {
-            home_token_address: token,
-            delta: I256::try_from(amount).unwrap(),
-        }
-    }
-
-    fn ets_burn(token: alloy_primitives::Address, amount: i64) -> IpcErcSupplyAdjustment {
-        IpcErcSupplyAdjustment {
-            home_token_address: token,
-            delta: I256::try_from(-amount).unwrap(),
-        }
-    }
-
-    fn etx(
-        home: SubnetId,
-        token: alloy_primitives::Address,
-        amount: u64,
-        dest: SubnetId,
-    ) -> IpcCrossSubnetErcTransfer {
-        IpcCrossSubnetErcTransfer {
-            home_subnet_id: home,
-            home_token_address: token,
-            amount: U256::from(amount),
-            destination_subnet_id: dest,
-            recipient: test_utils::create_rand_eth_addr(),
-        }
-    }
-
-    // ── happy paths ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_empty_batch_ok() {
-        let db = test_utils::create_test_db();
-        let source = test_utils::generate_subnet_id();
-        assert!(validate_erc_batch_data(source, &[], &[], &[], &db).is_ok());
-    }
-
-    #[test]
-    fn test_new_registration_ok() {
-        let db = test_utils::create_test_db();
-        let source = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        assert!(validate_erc_batch_data(source, &[etr(token, 1_000_000)], &[], &[], &db).is_ok());
-    }
-
-    #[test]
-    fn test_mint_ok() {
-        // Minting always succeeds (increases balance); DB balance starts at 0.
-        let db = test_utils::create_test_db();
-        let source = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        assert!(validate_erc_batch_data(source, &[], &[ets_mint(token, 500)], &[], &db).is_ok());
-    }
-
-    #[test]
-    fn test_burn_within_balance_ok() {
-        let source = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        let db = db_with_balance(source, token, source, U256::from(1000u64));
-        assert!(validate_erc_batch_data(source, &[], &[ets_burn(token, 500)], &[], &db).is_ok());
-    }
-
-    #[test]
-    fn test_transfer_within_balance_ok() {
-        let source = test_utils::generate_subnet_id();
-        let dest = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        let db = db_with_balance(source, token, source, U256::from(1000u64));
-        assert!(
-            validate_erc_batch_data(source, &[], &[], &[etx(source, token, 500, dest)], &db)
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn test_register_then_transfer_in_same_batch_ok() {
-        // Token registered with initial_supply=1000 and transferred 500 in the same checkpoint.
-        let db = test_utils::create_test_db();
-        let source = test_utils::generate_subnet_id();
-        let dest = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        assert!(validate_erc_batch_data(
-            source,
-            &[etr(token, 1000)],
-            &[],
-            &[etx(source, token, 500, dest)],
-            &db,
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn test_mint_before_burn_order_in_batch_ok() {
-        // Even when the burn appears before the mint in the slice, mints are processed first.
-        // DB balance = 100, batch has burn 250 then mint 300.
-        // Expected: mint first → 400, then burn → 150. Should pass.
-        let source = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        let db = db_with_balance(source, token, source, U256::from(100u64));
-        assert!(validate_erc_batch_data(
-            source,
-            &[],
-            &[ets_burn(token, 250), ets_mint(token, 300)],
-            &[],
-            &db,
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn test_foreign_token_transfer_ok() {
-        // Token's home subnet differs from the checkpoint submitter.
-        let home = test_utils::generate_subnet_id();
-        let source = test_utils::generate_subnet_id();
-        let dest = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        // source_subnet holds 1000 of the foreign token
-        let db = db_with_balance(home, token, source, U256::from(1000u64));
-        assert!(
-            validate_erc_batch_data(source, &[], &[], &[etx(home, token, 500, dest)], &db).is_ok()
-        );
-    }
-
-    // ── error paths ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_duplicate_registration_in_batch_err() {
-        let db = test_utils::create_test_db();
-        let source = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        let result =
-            validate_erc_batch_data(source, &[etr(token, 1000), etr(token, 2000)], &[], &[], &db);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("registered more than once"),
-            "wrong error message"
-        );
-    }
-
-    #[test]
-    fn test_re_registration_of_existing_token_err() {
-        let source = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        let db = db_with_balance(source, token, source, U256::from(500u64));
-        let result = validate_erc_batch_data(source, &[etr(token, 1_000_000)], &[], &[], &db);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("already registered"),
-            "wrong error message"
-        );
-    }
-
-    #[test]
-    fn test_burn_exceeds_balance_err() {
-        let source = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        let db = db_with_balance(source, token, source, U256::from(100u64));
-        let result = validate_erc_batch_data(source, &[], &[ets_burn(token, 200)], &[], &db);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Burn exceeds balance"),
-            "wrong error message"
-        );
-    }
-
-    #[test]
-    fn test_transfer_exceeds_balance_err() {
-        let source = test_utils::generate_subnet_id();
-        let dest = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        let db = db_with_balance(source, token, source, U256::from(100u64));
-        let result =
-            validate_erc_batch_data(source, &[], &[], &[etx(source, token, 200, dest)], &db);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Insufficient balance"),
-            "wrong error message"
-        );
-    }
-
-    #[test]
-    fn test_register_then_over_transfer_err() {
-        // Register with initial_supply=100, transfer 200 — should fail.
-        let db = test_utils::create_test_db();
-        let source = test_utils::generate_subnet_id();
-        let dest = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        let result = validate_erc_batch_data(
-            source,
-            &[etr(token, 100)],
-            &[],
-            &[etx(source, token, 200, dest)],
-            &db,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_two_transfers_same_token_cumulative_check_err() {
-        // Balance = 300; two transfers of 200 each — second exceeds remaining balance.
-        let source = test_utils::generate_subnet_id();
-        let dest1 = test_utils::generate_subnet_id();
-        let dest2 = test_utils::generate_subnet_id();
-        let token = test_utils::create_rand_eth_addr();
-        let db = db_with_balance(source, token, source, U256::from(300u64));
-        let result = validate_erc_batch_data(
-            source,
-            &[],
-            &[],
-            &[
-                etx(source, token, 200, dest1),
-                etx(source, token, 200, dest2),
-            ],
-            &db,
-        );
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Insufficient balance"),
-            "wrong error message"
-        );
-    }
-
-    #[test]
-    fn test_etx_zero_amount_rejected() {
-        let source = test_utils::generate_subnet(4).id;
-        let dest = test_utils::generate_subnet(4).id;
-        let token = test_utils::create_rand_eth_addr();
-        let db = db_with_balance(source, token, source, U256::from(1000));
-
-        let result =
-            validate_erc_batch_data(source, &[], &[], &[etx(source, token, 0, dest)], &db);
-        assert!(result.is_err());
-        assert!(
-            result.unwrap_err().to_string().contains("Zero-amount ETX"),
-            "wrong error message"
-        );
-    }
-}
-
-#[cfg(test)]
-mod compact_amount_tests {
-    use super::compact_amount;
-    use alloy_primitives::{I256, U256};
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
-    struct Uw(#[serde(with = "compact_amount::u256")] U256);
-
-    #[derive(Serialize, Deserialize, PartialEq, Debug)]
-    struct Iw(#[serde(with = "compact_amount::i256")] I256);
-
-    fn rt_u256(v: U256) -> U256 {
-        let enc = postcard::to_stdvec(&Uw(v)).unwrap();
-        postcard::from_bytes::<Uw>(&enc).unwrap().0
-    }
-
-    fn rt_i256(v: I256) -> I256 {
-        let enc = postcard::to_stdvec(&Iw(v)).unwrap();
-        postcard::from_bytes::<Iw>(&enc).unwrap().0
-    }
-
-    fn wire_len_u256(v: U256) -> usize {
-        postcard::to_stdvec(&Uw(v)).unwrap().len()
-    }
-
-    #[test]
-    fn u256_roundtrips() {
-        assert_eq!(rt_u256(U256::ZERO), U256::ZERO);
-        assert_eq!(rt_u256(U256::from(1u64)), U256::from(1u64));
-        assert_eq!(rt_u256(U256::from(255u64)), U256::from(255u64));
-        assert_eq!(rt_u256(U256::from(256u64)), U256::from(256u64));
-        assert_eq!(rt_u256(U256::from(1_000_000u64)), U256::from(1_000_000u64));
-        assert_eq!(rt_u256(U256::from(u64::MAX)), U256::from(u64::MAX));
-        assert_eq!(rt_u256(U256::MAX), U256::MAX);
-    }
-
-    #[test]
-    fn u256_wire_sizes() {
-        // postcard wraps serialize_bytes as [varint(len)][bytes], adding 1 byte overhead.
-        // Total: 1 (outer varint) + 1 (inner length N) + N (payload) = 2 + N bytes.
-        assert_eq!(wire_len_u256(U256::ZERO), 2); // N=0
-        assert_eq!(wire_len_u256(U256::from(255u64)), 3); // N=1
-        assert_eq!(wire_len_u256(U256::from(1_000_000u64)), 5); // 0x0F4240 → N=3
-        assert_eq!(wire_len_u256(U256::MAX), 34); // N=32; 1 byte more than raw U256
-    }
-
-    #[test]
-    fn i256_roundtrips() {
-        assert_eq!(rt_i256(I256::ZERO), I256::ZERO);
-        assert_eq!(
-            rt_i256(I256::try_from(1i64).unwrap()),
-            I256::try_from(1i64).unwrap()
-        );
-        assert_eq!(
-            rt_i256(I256::try_from(-1i64).unwrap()),
-            I256::try_from(-1i64).unwrap()
-        );
-        assert_eq!(
-            rt_i256(I256::try_from(300_000i64).unwrap()),
-            I256::try_from(300_000i64).unwrap()
-        );
-        assert_eq!(
-            rt_i256(I256::try_from(-200_000i64).unwrap()),
-            I256::try_from(-200_000i64).unwrap()
-        );
-        assert_eq!(rt_i256(I256::MAX), I256::MAX);
-        assert_eq!(rt_i256(I256::MIN), I256::MIN);
-    }
-
-    #[test]
-    fn i256_sign_preserved() {
-        let pos = I256::try_from(1_000_000i64).unwrap();
-        let neg = I256::try_from(-1_000_000i64).unwrap();
-        assert!(rt_i256(pos) > I256::ZERO);
-        assert!(rt_i256(neg) < I256::ZERO);
-    }
-}
+mod tests;
