@@ -1071,14 +1071,13 @@ impl IpcJoinUeMsg {
 
     /// Builds the commit and reveal transactions with the wallet, the collateral naming the
     /// first configuration of `context`, and checks them against the monitor's rules at the
-    /// next Bitcoin block height. Nothing is sent.
+    /// next Bitcoin block height `next_height`. Nothing is sent.
     pub fn build_transactions(
         &self,
         rpc: &bitcoincore_rpc::Client,
         context: &crate::collateral::JoinContext,
+        next_height: u64,
     ) -> Result<(Transaction, Transaction), IpcLibError> {
-        use bitcoincore_rpc::RpcApi;
-
         let secp = bitcoin::secp256k1::Secp256k1::new();
         let data = self.to_bytes().map_err(|e| {
             error!("Could not serialize join-ue msg: {}", e);
@@ -1107,10 +1106,6 @@ impl IpcJoinUeMsg {
             Some(collateral),
         )?;
 
-        let next_height = rpc
-            .get_block_count()
-            .map_err(bitcoin_utils::BitcoinUtilsError::from)?
-            + 1;
         crate::collateral::check_join_ue(&secp, &reveal_tx, 0, &commit_tx, next_height, context)?;
         debug!(
             "Join-ue commit_txid={} reveal_txid={}",

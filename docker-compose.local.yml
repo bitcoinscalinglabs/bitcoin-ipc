@@ -46,6 +46,8 @@ services:
       - HOST_ADDR=${HOST_ADDR:-host.docker.internal}
       # Seconds between blocks mined by the devnet miner (scripts/miner.sh)
       - BLOCK_INTERVAL=${BLOCK_INTERVAL:-20}
+      # A Bitcoin block is final once at least this many Bitcoin blocks are on top of it (every monitor and provider)
+      - CONFIRMATIONS=${CONFIRMATIONS:-0}
       # Emission-chain runtime config for the monitor/provider (default off). ACTIVATION_HEIGHT
       # and SNAPSHOT_LENGTH must match what the subnet-A genesis is spun up with.
       - EMISSION_CHAIN_FEATURES=${EMISSION_CHAIN_FEATURES:-false}

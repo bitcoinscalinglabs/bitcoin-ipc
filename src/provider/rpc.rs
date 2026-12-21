@@ -204,6 +204,7 @@ pub async fn create_subnet(
         error!("Invalid create message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
+    run_blocking(&data, processed_tip).await?;
 
     let subnet_id = run_blocking(&data, move |data| {
         msg.submit_to_bitcoin(&data.btc_rpc)
@@ -273,24 +274,13 @@ pub async fn join_subnet(
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
 
-    let genesis_info = data
-        .db
-        .get_subnet_genesis_info(msg.subnet_id)
-        .map_err(|e| {
-            error!("Error getting subnet info from Db: {}", e);
-            RpcError::DbError(e)
-        })?
-        .ok_or(RpcError::InvalidParams(format!(
-            "Subnet {} not found.",
-            msg.subnet_id
-        )))?;
-
     if let Some(epochs) = epochs {
         let server: Arc<ServerData> = Arc::clone(&data);
-        let join_txid =
-            spawn_join_subnet_ue(server, genesis_info, msg, epochs, nonce_range).await?;
+        let join_txid = spawn_join_subnet_ue(server, msg, epochs, nonce_range).await?;
         return Ok(JoinSubnetResponse { join_txid });
     }
+    run_blocking(&data, processed_tip).await?;
+    let genesis_info = subnet_genesis_info(&data, msg.subnet_id)?;
     check_subnet(&data, &genesis_info, &msg)
         .and_then(|()| {
             let Some(state) = data
@@ -326,15 +316,28 @@ pub async fn join_subnet(
 /// other requests meanwhile.
 async fn spawn_join_subnet_ue(
     data: Arc<ServerData>,
-    genesis_info: db::SubnetGenesisInfo,
     join: IpcJoinSubnetMsg,
     epochs: u32,
     nonce_range: (u64, u32),
 ) -> Result<bitcoin::Txid, JsonRpcError> {
     run_blocking(&data, move |data| {
-        join_subnet_ue(data, &genesis_info, join, epochs, nonce_range)
+        join_subnet_ue(data, join, epochs, nonce_range)
     })
     .await
+}
+
+/// The genesis information of `subnet_id`, refused for a subnet unknown to the monitor.
+fn subnet_genesis_info(
+    data: &ServerData,
+    subnet_id: SubnetId,
+) -> Result<db::SubnetGenesisInfo, JsonRpcError> {
+    data.db
+        .get_subnet_genesis_info(subnet_id)
+        .map_err(|e| {
+            error!("Error getting subnet info from Db: {}", e);
+            RpcError::DbError(e)
+        })?
+        .ok_or_else(|| RpcError::InvalidParams(format!("Subnet {subnet_id} not found.")).into())
 }
 
 /// The join-ue path of `joinsubnet`; the caller has checked the
@@ -342,11 +345,12 @@ async fn spawn_join_subnet_ue(
 /// the node's tip.
 fn join_subnet_ue(
     data: &ServerData,
-    genesis_info: &db::SubnetGenesisInfo,
     join: IpcJoinSubnetMsg,
     epochs: u32,
     nonce_range: (u64, u32),
 ) -> Result<bitcoin::Txid, JsonRpcError> {
+    let next_height = next_block_height(data)?;
+    let genesis_info = &subnet_genesis_info(data, join.subnet_id)?;
     let (validator_xpk, validator_sk) = data
         .validator_keys
         .of_subnet(join.subnet_id)
@@ -355,7 +359,6 @@ fn join_subnet_ue(
         .eots_keys
         .signer_of(join.subnet_id)
         .map_err(|e| refuse_join(e.to_string()))?;
-    let next_height = next_block_height(data)?;
     check_validator_key(&join, validator_xpk)
         .map_err(refuse("set --from to the address of that key"))?;
     refuse_accepted_join(data, &join)?;
@@ -374,7 +377,7 @@ fn join_subnet_ue(
         msg.pk_eots,
         u128::from(start) + u128::from(count)
     );
-    send_join(data, &msg, &context)
+    send_join(data, &msg, &context, next_height)
 }
 
 /// Logs and returns the refusal of a join-ue: `m` says what is wrong and what the validator can do.
@@ -549,10 +552,11 @@ fn send_join(
     data: &ServerData,
     msg: &IpcJoinUeMsg,
     context: &collateral::JoinContext,
+    next_height: u64,
 ) -> Result<bitcoin::Txid, JsonRpcError> {
     let subnet_id = msg.join.subnet_id;
     let (commit, reveal) = msg
-        .build_transactions(&data.btc_rpc, context)
+        .build_transactions(&data.btc_rpc, context, next_height)
         .map_err(|e| JsonRpcError::internal(e.to_string()))?;
     let txid = reveal.compute_txid();
     bitcoin_utils::submit_to_mempool(&data.btc_rpc, vec![commit, reveal])
@@ -894,6 +898,7 @@ pub async fn fund_subnet(
         error!("Invalid fund message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
+    run_blocking(&data, processed_tip).await?;
 
     let subnet_state = data
         .db
@@ -925,7 +930,6 @@ pub async fn fund_subnet(
     };
 
     let fund_txid = run_blocking(&data, move |data| {
-        processed_tip(data)?;
         msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address)
             .map_err(|e| JsonRpcError::internal(e.to_string()))
     })
@@ -1889,6 +1893,7 @@ pub async fn stake_collateral(
         error!("Invalid stake collateral message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
+    run_blocking(&data, processed_tip).await?;
 
     let subnet_state = data
         .db
@@ -2039,6 +2044,7 @@ pub async fn unstake_collateral(
         error!("Invalid unstake collateral message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
+    run_blocking(&data, processed_tip).await?;
 
     let genesis_info = data
         .db
@@ -2130,6 +2136,7 @@ fn unstake_ue_blocking(
 ) -> Result<UnstakeUeResponse, JsonRpcError> {
     info!("unstakeue: {}", params.subnet_id);
 
+    let next_height = next_block_height(data)?;
     let (validator_xpk, validator_sk) = validator_key(data, params.subnet_id)?;
     let invalid = |m: String| -> JsonRpcError {
         error!("unstakeue rejected: {m}");
@@ -2154,7 +2161,6 @@ fn unstake_ue_blocking(
         )));
     }
 
-    let next_height = next_block_height(data)?;
     // The matured records paying the backup address of the latest matured one
     let Some(latest) = records
         .iter()
@@ -2279,6 +2285,7 @@ pub async fn kill_subnet(
         error!("Invalid kill subnet message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
+    run_blocking(&data, processed_tip).await?;
 
     let genesis_info = data
         .db
@@ -2408,6 +2415,7 @@ fn dev_kill_subnet_blocking(
         params.subnet_id,
         params.secret_keys.len()
     );
+    processed_tip(data)?;
 
     let genesis_info = data
         .db

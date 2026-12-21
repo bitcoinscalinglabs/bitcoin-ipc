@@ -1809,23 +1809,30 @@ async fn the_rotation_checkpoint_of_epoch_1_spends_every_fund_utxo_when_ms_c_1_e
 
 /// The parent finality passes `H_1` and `H_2` between two checkpoints (`P_{h'} = 1089`,
 /// `P_h = 1180`): the checkpoint is the rotation checkpoint of epoch 3. It spends every fund UTXO
-/// of `C_1` and pays its change to `MS(C_3)`.
+/// of `C_1` and pays its change to `MS(C_3)`, also once the monitor has recorded the rotation
+/// checkpoint of epoch 3.
 #[tokio::test]
 async fn a_parent_finality_past_two_cutoffs_gives_one_rotation_checkpoint_of_the_later_epoch() {
-    let f = EpochZeroFixture::new([9000, 9000, 9000, 1300]).await;
-    in_epoch_2(&f);
-    f.cutoff(1180);
-    assert_eq!(f.state().epoch, 3);
-    let (c_1, c_3) = (multisig_of_epoch(&f, 1), multisig_of_epoch(&f, 3));
-    assert_ne!(c_1, c_3);
-    let request = request_of(&f);
-    let wallet = WalletRpc::default();
-    wallet.0.lock().unwrap().funds = funds_at(&[&c_1, &c_3], 3);
-    let (_dir, data) = provider(f, &wallet);
-    set_processed(&data, 1180);
-    let psbt = provider_checkpoint(&data, request, Some(1089), 1180).await;
-    assert_checkpoint(&psbt, true, &c_1, &c_3);
-    assert_eq!(psbt.unsigned_tx.input.len(), 3, "every fund UTXO of C_1");
+    for recorded in [false, true] {
+        let f = EpochZeroFixture::new([9000, 9000, 9000, 1300]).await;
+        in_epoch_2(&f);
+        f.cutoff(1180);
+        assert_eq!(f.state().epoch, 3);
+        let (c_1, c_3) = (multisig_of_epoch(&f, 1), multisig_of_epoch(&f, 3));
+        assert_ne!(c_1, c_3);
+        let request = request_of(&f);
+        if recorded {
+            record_rotation(&f, 1181);
+            assert_eq!(f.state().last_rotation_epoch, 3);
+        }
+        let wallet = WalletRpc::default();
+        wallet.0.lock().unwrap().funds = funds_at(&[&c_1, &c_3], 3);
+        let (_dir, data) = provider(f, &wallet);
+        set_processed(&data, 1181);
+        let psbt = provider_checkpoint(&data, request, Some(1089), 1180).await;
+        assert_checkpoint(&psbt, true, &c_1, &c_3);
+        assert_eq!(psbt.unsigned_tx.input.len(), 3, "every fund UTXO of C_1");
+    }
 }
 
 /// The monitor at 1095: a checkpoint with `P_h = 1096` is refused as the monitor has not
@@ -2012,8 +2019,7 @@ async fn join_ue_is_refused_while_the_monitor_has_not_processed_tip_minus_confir
     wallet.0.lock().unwrap().tip = 100 + crate::confirmations();
     hold_validator_key(&data, id, 1);
     hold_eots_key(&data, id);
-    let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
-    let join = || join_subnet_ue(&data, &genesis, checked(id, 1, 22, 1).msg.join, 2, (7, 50));
+    let join = || join_subnet_ue(&data, checked(id, 1, 22, 1).msg.join, 2, (7, 50));
 
     set_processed(&data, 99);
     assert_monitor_behind(join());
@@ -2021,6 +2027,124 @@ async fn join_ue_is_refused_while_the_monitor_has_not_processed_tip_minus_confir
     set_processed(&data, 100);
     join().map_err(refusal).unwrap();
     assert_eq!(submitted(&wallet), 2);
+}
+
+/// While the monitor has not processed `tip − CONFIRMATIONS`, every request that sends a Bitcoin
+/// transaction other than the checkpoint is refused with `MonitorBehind`, also for a subnet the
+/// monitor does not know yet.
+#[tokio::test]
+async fn every_transaction_but_the_checkpoint_is_refused_first_while_the_monitor_is_behind() {
+    let (dir, db) = database().await;
+    let wallet = WalletRpc::default();
+    let server = Arc::new(provider_with_keys(db, dir.path(), &wallet));
+    wallet.0.lock().unwrap().tip = 101 + crate::confirmations();
+    let id = subnet(70);
+    hold_validator_key(&server, id, 1);
+    let data = || Data::new(server.clone());
+    let join = |epochs| JoinSubnetRequest {
+        subnet_id: id,
+        collateral: Amount::from_sat(100_000),
+        ip: "192.0.2.1:8080".parse().unwrap(),
+        backup_address: Address::p2tr(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            pubkey(1),
+            None,
+            network(),
+        )
+        .into_unchecked(),
+        pubkey: pubkey(1),
+        epochs,
+        eots_nonce_start: None,
+        eots_nonce_count: None,
+    };
+    let create = IpcCreateSubnetMsg {
+        min_validator_stake: Amount::from_sat(100_000),
+        power_unit_exponent: 4,
+        min_validators: 4,
+        bottomup_check_period: 30,
+        active_validators_limit: 10,
+        min_cross_msg_fee: Amount::from_sat(1),
+        whitelist: (1..=6).map(pubkey).collect(),
+        epoch_length: 10,
+        min_timeout: 1,
+        max_timeout: 1000,
+        min_deposit: Amount::from_sat(330),
+        kill_vote_period: 36,
+        kill_delay_period: 5,
+    };
+    let amount = Amount::from_sat(1000);
+
+    assert_monitor_behind(create_subnet(data(), Params(create)).await);
+    assert_monitor_behind(join_subnet(data(), Params(join(None))).await);
+    assert_monitor_behind(join_subnet(data(), Params(join(Some(2)))).await);
+    let deposit = IpcFundSubnetMsg {
+        subnet_id: id,
+        amount,
+        address: alloy_primitives::Address::from([7; 20]),
+    };
+    assert_monitor_behind(fund_subnet(data(), Params(deposit)).await);
+    let stake = IpcStakeCollateralMsg {
+        subnet_id: id,
+        amount,
+        pubkey: pubkey(1),
+    };
+    assert_monitor_behind(stake_collateral(data(), Params(stake)).await);
+    let unstake = IpcUnstakeCollateralMsg {
+        subnet_id: id,
+        amount,
+        pubkey: None,
+    };
+    assert_monitor_behind(unstake_collateral(data(), Params(unstake)).await);
+    assert_monitor_behind(unstake_ue(data(), Params(GetSubnetParams { subnet_id: id })).await);
+    let kill = IpcKillSubnetMsg {
+        subnet_id: id,
+        pubkey: None,
+    };
+    assert_monitor_behind(kill_subnet(data(), Params(kill)).await);
+    #[cfg(feature = "dev")]
+    {
+        let kill = DevKillSubnetParams {
+            subnet_id: id,
+            secret_keys: vec![],
+        };
+        assert_monitor_behind(dev_kill_subnet(data(), Params(kill)).await);
+    }
+    assert_eq!(submitted(&wallet), 0);
+}
+
+/// A join-ue and an exit take every height from one read of the node's tip.
+#[tokio::test]
+async fn a_join_ue_and_an_exit_read_the_tip_once() {
+    let tip_reads = |wallet: &WalletRpc| {
+        let state = wallet.0.lock().unwrap();
+        state.calls.iter().filter(|m| *m == "getblockcount").count()
+    };
+
+    let (dir, db) = database().await;
+    let id = subnet(67);
+    create(&db, id);
+    let wallet = WalletRpc::default();
+    let data = provider_with_keys(db, dir.path(), &wallet);
+    hold_validator_key(&data, id, 1);
+    hold_eots_key(&data, id);
+    let before = tip_reads(&wallet);
+    join_subnet_ue(&data, checked(id, 1, 22, 1).msg.join, 2, (7, 50))
+        .map_err(refusal)
+        .unwrap();
+    assert_eq!(tip_reads(&wallet) - before, 1);
+
+    let f = EpochZeroFixture::new([1000; 4]).await;
+    let id = f.id;
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().tip = 1000 + crate::confirmations();
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 1000);
+    let before = tip_reads(&wallet);
+    succeeded(unstake_ue_blocking(
+        &data,
+        GetSubnetParams { subnet_id: id },
+    ));
+    assert_eq!(tip_reads(&wallet) - before, 1);
 }
 
 #[tokio::test]
@@ -2152,14 +2276,7 @@ async fn join_ue_uses_the_validator_key_of_the_subnet() {
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet);
     let join_to = |n: u8, owner: u8| {
-        let genesis = data.db.get_subnet_genesis_info(subnet(n)).unwrap().unwrap();
-        join_subnet_ue(
-            &data,
-            &genesis,
-            checked(subnet(n), owner, 22, 1).msg.join,
-            2,
-            (1, 4),
-        )
+        join_subnet_ue(&data, checked(subnet(n), owner, 22, 1).msg.join, 2, (1, 4))
     };
     for n in [1, 2] {
         hold_validator_key(&data, subnet(n), n);
@@ -2385,10 +2502,9 @@ fn pk_eots_of(
 }
 
 fn join(data: &ServerData, id: SubnetId, nonces: (u64, u32)) -> Result<bitcoin::Txid, String> {
-    let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
     hold_validator_key(data, id, 1);
     hold_eots_key(data, id);
-    join_subnet_ue(data, &genesis, checked(id, 1, 22, 1).msg.join, 2, nonces)
+    join_subnet_ue(data, checked(id, 1, 22, 1).msg.join, 2, nonces)
         .map_err(|e| serde_json::to_string(&e).unwrap())
 }
 
@@ -2491,10 +2607,9 @@ async fn join_ue_without_an_eots_key_for_the_subnet_is_refused_and_sends_nothing
     let neighbor = subnet(97);
     let pk_neighbor = hold_eots_key(&data, neighbor);
     let neighbor_files = key_files_in(dir.path());
-    let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
     let join_msg = || checked(id, 1, 22, 1).msg.join;
 
-    let refused = refusal(join_subnet_ue(&data, &genesis, join_msg(), 2, (7, 50)).unwrap_err());
+    let refused = refusal(join_subnet_ue(&data, join_msg(), 2, (7, 50)).unwrap_err());
     assert!(
         refused.contains(&format!("no EOTS key for subnet {id}")),
         "{refused}"
@@ -2517,7 +2632,7 @@ async fn join_ue_without_an_eots_key_for_the_subnet_is_refused_and_sends_nothing
 
     // With the EOTS key imported, the join is sent
     hold_eots_key(&data, id);
-    assert!(join_subnet_ue(&data, &genesis, join_msg(), 2, (7, 50)).is_ok());
+    assert!(join_subnet_ue(&data, join_msg(), 2, (7, 50)).is_ok());
     assert_eq!(submitted(&wallet), 2);
 }
 
@@ -2675,12 +2790,10 @@ async fn a_stalled_join_leaves_signeotsvote_and_a_read_only_method_answering() {
     // A join to `joining` stalls at the node while sending, on this single-threaded runtime
     let gate = Arc::new(Gate::default());
     wallet.0.lock().unwrap().gate = Some(gate.clone());
-    let genesis = data.db.get_subnet_genesis_info(joining).unwrap().unwrap();
     hold_validator_key(&data, joining, 1);
     hold_eots_key(&data, joining);
     let stalled = tokio::spawn(spawn_join_subnet_ue(
         data.clone(),
-        genesis,
         checked(joining, 1, 22, 1).msg.join,
         2,
         (7, 50),
@@ -2796,7 +2909,7 @@ async fn join_ue_checks_the_validator_key_the_epochs_and_the_nonce_range() {
     hold_validator_key(&data, id, 1);
     hold_eots_key(&data, id);
     let request = |join: IpcJoinSubnetMsg, epochs, nonces| {
-        refusal(join_subnet_ue(&data, &genesis, join, epochs, nonces).unwrap_err())
+        refusal(join_subnet_ue(&data, join, epochs, nonces).unwrap_err())
     };
     let join = || checked(id, 1, 22, 1).msg.join;
 
@@ -2821,7 +2934,7 @@ async fn join_ue_checks_the_validator_key_the_epochs_and_the_nonce_range() {
     assert_eq!(submitted(&wallet), 0);
 
     // The smallest range is accepted and carried as requested
-    let txid = succeeded(join_subnet_ue(&data, &genesis, join(), 2, (1, 1)));
+    let txid = succeeded(join_subnet_ue(&data, join(), 2, (1, 1)));
     let (_, commitment) = pk_eots_of(&wallet, txid);
     assert_eq!((commitment.start, commitment.count), (1, 1));
 }
@@ -2920,7 +3033,7 @@ async fn before_activation_the_join_timeout_counts_from_the_next_bitcoin_block()
     hold_eots_key(&data, id);
     let n = genesis.create_subnet_msg.min_timeout;
 
-    let txid = join_subnet_ue(&data, &genesis, checked(id, 1, 22, 1).msg.join, n, (7, 50))
+    let txid = join_subnet_ue(&data, checked(id, 1, 22, 1).msg.join, n, (7, 50))
         .map_err(refusal)
         .unwrap();
 
@@ -2966,7 +3079,7 @@ async fn after_activation_the_join_timeout_counts_from_the_epoch_at_the_next_bit
     let (_dir, data, genesis) = active_at_1087(EpochZeroFixture::new([9000; 4]).await, &wallet);
     let id = genesis.subnet_id;
 
-    let txid = join_subnet_ue(&data, &genesis, checked(id, 5, 25, 5).msg.join, 1, (7, 50))
+    let txid = join_subnet_ue(&data, checked(id, 5, 25, 5).msg.join, 1, (7, 50))
         .map_err(refusal)
         .unwrap();
 
@@ -2992,7 +3105,7 @@ async fn after_activation_a_join_for_two_epochs_times_out_at_the_end_of_epoch_se
     let (_dir, data, genesis) = active_at_1087(EpochZeroFixture::new([9000; 4]).await, &wallet);
     let id = genesis.subnet_id;
 
-    let txid = join_subnet_ue(&data, &genesis, checked(id, 5, 25, 5).msg.join, 2, (7, 50))
+    let txid = join_subnet_ue(&data, checked(id, 5, 25, 5).msg.join, 2, (7, 50))
         .map_err(refusal)
         .unwrap();
 
@@ -3011,7 +3124,7 @@ async fn the_total_power_at_a_join_counts_the_collaterals_from_the_epoch_at_the_
     let unit = genesis.create_subnet_msg.power_unit().to_sat();
     join.collateral = Amount::from_sat(u64::from(crate::multisig::MAX_TOTAL_POWER) * unit);
 
-    join_subnet_ue(&data, &genesis, join, 1, (7, 50))
+    join_subnet_ue(&data, join, 1, (7, 50))
         .map_err(refusal)
         .unwrap();
 
@@ -3033,8 +3146,13 @@ async fn join_ue_is_refused_when_the_key_is_not_in_the_whitelist() {
         .create_subnet_msg
         .whitelist
         .retain(|key| *key != join_msg.pubkey);
+    let mut txn = data.db.write_txn().unwrap();
+    data.db
+        .save_subnet_genesis_info(&mut txn, id, &genesis)
+        .unwrap();
+    txn.commit().unwrap();
 
-    let refused = refusal(join_subnet_ue(&data, &genesis, join_msg, 2, (7, 50)).unwrap_err());
+    let refused = refusal(join_subnet_ue(&data, join_msg, 2, (7, 50)).unwrap_err());
     assert!(refused.contains("not whitelisted"), "{refused}");
     assert_eq!(submitted(&wallet), 0);
 }
@@ -3070,7 +3188,7 @@ async fn join_ue_is_refused_with_a_collateral_above_the_maximum_power() {
     let above = u64::from(crate::multisig::MAX_TOTAL_POWER) + 1;
     join_msg.collateral = Amount::from_sat(above * unit);
 
-    let refused = refusal(join_subnet_ue(&data, &genesis, join_msg, 2, (7, 50)).unwrap_err());
+    let refused = refusal(join_subnet_ue(&data, join_msg, 2, (7, 50)).unwrap_err());
     assert!(refused.contains("collateral too high"), "{refused}");
     assert!(refused.contains("smaller --collateral"), "{refused}");
     assert_eq!(submitted(&wallet), 0);

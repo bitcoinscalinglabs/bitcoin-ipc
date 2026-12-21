@@ -2095,7 +2095,7 @@ fn chain_join_ue_and_exit() {
         &eots_key_of(&keypair.x_only_public_key().0),
         test_commitment(),
     );
-    let (commit, reveal) = msg.build_transactions(rpc, &context()).unwrap();
+    let (commit, reveal) = msg.build_transactions(rpc, &context(), tip + 1).unwrap();
     let reveal_txid = reveal.compute_txid();
     crate::bitcoin_utils::submit_to_mempool(rpc, vec![commit, reveal]).unwrap();
     rpc.generate_to_address(1, &mine_to).unwrap();
