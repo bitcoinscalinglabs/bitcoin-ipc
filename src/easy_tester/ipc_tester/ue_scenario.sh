@@ -482,10 +482,17 @@ capture_node_logs() {
 }
 track_node_logs() { OUTAGE_LOG_NODE="$1"; OUTAGE_LOG_SINCE="$2"; OUTAGE_LOG_LABEL="$3"; }
 
+# import_key <n>: validator n gives its provider its validator key for the subnet
+import_key() {
+  cli "$1" wallet import --wallet-type btc --subnet "$SUBNET" --path "/root/.ipc/validator$1/validator.sk" \
+    || fail "import of the validator key of validator$1"
+}
+
 # join_ue <n> <epochs>: validator n joins with join-ue; records its backup address and txids
 join_ue() {
   local n="$1" epochs="$2" out
   BACKUP[$n]=$(new_btc_address)
+  import_key "$n"
   if ! out=$(cli "$n" subnet join-ue --from "$(evm "$n")" --subnet "$SUBNET" --collateral "$COLLATERAL" \
     --ip "${IP_PREFIX}$((n - 1))" --backup-address "${BACKUP[$n]}" --epochs "$epochs" 2>&1); then
     echo "$out"; fail "join-ue of validator$n"
@@ -673,6 +680,8 @@ step_create() {
 
 step_bootstrap() {
   say "2. bootstrap: validators 1-4 join with join-ue, seat for $EPOCHS_BOOTSTRAP epochs"
+  import_key 1
+  import_key 5
   expect_fail "join-ue refuses another validator's --from key" cli 1 subnet join-ue --from "$(evm 5)" \
     --subnet "$SUBNET" --collateral "$COLLATERAL" --ip "${IP_PREFIX}4" \
     --backup-address "$(new_btc_address)" --epochs "$EPOCHS_BOOTSTRAP"
@@ -1151,6 +1160,9 @@ PY
   # Subnet B must be active for the join to reach the key check.
   CHECKPOINT_TIMEOUT=$((3 * EPOCH_LENGTH)) wait_for "subnet B's monitor has set H_0" 0 subnet_b_active
   before=$(provider_reply 1 geteotskeys "{\"subnet_id\":\"$PAIR_B\"}" b | jq -ceS '.result | sort_by(.pubkey)')
+  timeout 30 ipc-cli --config-path /root/.ipc/validator1/config.toml \
+    wallet import --wallet-type btc --subnet "$PAIR_B" --path /root/.ipc/validator1/validator.sk \
+    || fail "import of validator1's key for subnet B into provider 3030"
   backup=$(new_btc_address)
   timeout 30 ipc-cli --config-path /root/.ipc/validator1/config.toml \
     subnet join-ue --from "$(evm 1)" --subnet "$PAIR_B" --collateral "$COLLATERAL" \

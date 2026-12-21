@@ -268,7 +268,7 @@ fn process_env_files(dir: &Path, home_dir: &str) -> io::Result<()> {
             let content = fs::read_to_string(&path)?;
             let mut updated_content = content.replace("$HOME", home_dir);
             // A validator gets an EOTS key and the seed of its nonces
-            if updated_content.contains("VALIDATOR_SK_PATH=") {
+            if updated_content.contains("VALIDATOR_KEY_DIR=") {
                 if !updated_content.contains("EOTS_SK_PATH=") {
                     let eots_path = write_eots_secret(&path, "eots.sk", "EOTS key")?;
                     updated_content.push_str(&format!("\nEOTS_SK_PATH={}\n", eots_path.display()));

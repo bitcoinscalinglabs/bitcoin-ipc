@@ -845,16 +845,22 @@ fn provider(f: EpochZeroFixture, wallet: &WalletRpc) -> (tempfile::TempDir, Arc<
     let client = Arc::new(bitcoincore_rpc::Client::from_jsonrpc(
         jsonrpc::Client::with_transport(wallet.clone()),
     ));
-    (
-        f._dir,
-        Arc::new(ServerData {
-            db: Arc::new(f.db),
-            btc_rpc: client.clone(),
-            btc_watchonly_rpc: client,
-            validator: Some((pubkey(1), secret(1))),
-            eots_keys: None,
-        }),
-    )
+    let data = ServerData {
+        db: Arc::new(f.db),
+        btc_rpc: client.clone(),
+        btc_watchonly_rpc: client,
+        validator_keys: Arc::new(ValidatorKeys::load(f._dir.path()).unwrap()),
+        eots_keys: Arc::new(EotsKeys::load(f._dir.path().to_path_buf(), None).unwrap()),
+    };
+    hold_validator_key(&data, f.id, 1);
+    (f._dir, Arc::new(data))
+}
+
+/// Imports `secret(n)` as the validator key of `id`.
+fn hold_validator_key(data: &ServerData, id: SubnetId, n: u8) {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), hex::encode(secret(n).secret_bytes())).unwrap();
+    data.validator_keys.import(id, file.path()).unwrap();
 }
 
 async fn provider_checkpoint(data: &Arc<ServerData>, msg: IpcCheckpointSubnetMsg) -> bitcoin::Psbt {
@@ -1689,8 +1695,294 @@ async fn unstakeue_skips_spent_collateral() {
     assert!(wallet.0.lock().unwrap().submitted.is_empty());
 }
 
-/// A join that finds no EOTS key generates the key and the nonce seed files, which a provider
-/// started again on the same files loads.
+async fn rpc(server: &RpcServer, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+    })
+    .to_string();
+    let request: jsonrpc_v2::RequestObject = serde_json::from_str(&request).unwrap();
+    serde_json::to_value(server.handle(request).await).unwrap()
+}
+
+fn succeeded<T>(result: Result<T, JsonRpcError>) -> T {
+    result.unwrap_or_else(|e| panic!("provider refused: {}", serde_json::to_string(&e).unwrap()))
+}
+
+fn assert_keyless<T>(result: Result<T, JsonRpcError>, id: SubnetId) {
+    let error = result
+        .err()
+        .expect("a subnet without a validator key must be refused");
+    let text = serde_json::to_string(&error).unwrap();
+    assert!(text.contains(&id.to_string()), "{text}");
+    assert!(text.contains("validator key"), "{text}");
+}
+
+/// `signature` signs `digest` with `secret(expected)`, not with `secret(other)`.
+fn assert_signature(
+    signature: &bitcoin::secp256k1::schnorr::Signature,
+    digest: [u8; 32],
+    expected: u8,
+    other: u8,
+) {
+    let secp = Secp256k1::new();
+    let message = bitcoin::secp256k1::Message::from_digest(digest);
+    assert!(secp
+        .verify_schnorr(signature, &message, &pubkey(expected))
+        .is_ok());
+    assert!(secp
+        .verify_schnorr(signature, &message, &pubkey(other))
+        .is_err());
+}
+
+fn collateral_of(
+    data: &ServerData,
+    id: SubnetId,
+    owner: u8,
+) -> (UeCollateral, collateral::CollateralScript) {
+    let record = data
+        .db
+        .get_ue_collaterals(id)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.pubkey == pubkey(owner))
+        .unwrap();
+    let txn = data.db.read_txn().unwrap();
+    let script = collateral::collateral_script_of(&*data.db, &txn, &record).unwrap();
+    (record, script)
+}
+
+#[tokio::test]
+async fn importvalidatorkey_lets_the_provider_sign_for_the_subnet_without_a_restart() {
+    let EpochZeroFixture { _dir: dir, db, id } = EpochZeroFixture::new([1000; 4]).await;
+    let data = Arc::new(provider_with_keys(
+        db,
+        dir.path(),
+        &WalletRpc::default(),
+        None,
+    ));
+    let (record, _) = collateral_of(&data, id, 3);
+    let server = make_rpc_server(data.clone());
+    let slash = serde_json::json!({
+        "subnet_id": id, "txid": record.outpoint.txid, "vout": record.outpoint.vout,
+    });
+
+    let refused = rpc(&server, "signslash", slash.clone()).await;
+    assert!(refused.get("error").is_some(), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("no validator key for subnet {id}")),
+        "{refused}"
+    );
+
+    let path = dir.path().join("validator.sk");
+    std::fs::write(&path, hex::encode(secret(1).secret_bytes())).unwrap();
+    let imported = rpc(
+        &server,
+        "importvalidatorkey",
+        serde_json::json!({"subnet_id": id, "path": path}),
+    )
+    .await;
+    assert_eq!(
+        imported["result"]["pubkey"],
+        serde_json::json!(pubkey(1)),
+        "{imported}"
+    );
+    let signed = rpc(&server, "signslash", slash).await;
+    assert!(signed["result"]["signature"].as_str().is_some(), "{signed}");
+}
+
+#[tokio::test]
+async fn join_ue_uses_the_validator_key_of_the_subnet() {
+    let (dir, db) = database().await;
+    for n in [1, 2, 3] {
+        create(&db, subnet(n));
+    }
+    let wallet = WalletRpc::default();
+    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    let join_to = |n: u8, owner: u8| {
+        let genesis = data.db.get_subnet_genesis_info(subnet(n)).unwrap().unwrap();
+        join_subnet_ue(
+            &data,
+            &genesis,
+            checked(subnet(n), owner, 22, 1).msg.join,
+            2,
+            (1, 4),
+        )
+    };
+    for n in [1, 2] {
+        hold_validator_key(&data, subnet(n), n);
+        let message = join_ue_of(&wallet, succeeded(join_to(n, n)));
+        assert_eq!(message.join.subnet_id, subnet(n));
+        assert_eq!(message.join.pubkey, pubkey(n));
+        message.validate().unwrap();
+        let mut wrong_key = message;
+        wrong_key.join.pubkey = pubkey(3 - n);
+        assert!(IpcJoinUeMsg::from_bytes(&wrong_key.to_bytes().unwrap()).is_err());
+    }
+    assert_keyless(join_to(3, 1), subnet(3));
+    assert!(join_to(1, 1).is_ok());
+}
+
+#[tokio::test]
+async fn unstakeue_signs_with_the_validator_key_of_the_subnet() {
+    for n in [1, 2] {
+        let f = EpochZeroFixture::new([1000; 4]).await;
+        let id = f.id;
+        let wallet = WalletRpc::default();
+        wallet.0.lock().unwrap().tip = 1000;
+        let (_dir, data) = provider(f, &wallet);
+        hold_validator_key(&data, id, n);
+        hold_validator_key(&data, subnet(92), 3 - n);
+        let (record, script) = collateral_of(&data, id, n);
+        let exit = || unstake_ue_blocking(&data, GetSubnetParams { subnet_id: id });
+
+        succeeded(exit());
+
+        let tx = wallet.0.lock().unwrap().submitted.pop().unwrap();
+        assert_eq!(tx.input.len(), 1);
+        assert_eq!(tx.input[0].previous_output, record.outpoint);
+        let previous_outputs = [bitcoin::TxOut {
+            value: record.value,
+            script_pubkey: script.script_pubkey(&Secp256k1::new()).unwrap(),
+        }];
+        let digest = bitcoin::sighash::SighashCache::new(&tx)
+            .taproot_script_spend_signature_hash(
+                0,
+                &bitcoin::sighash::Prevouts::All(&previous_outputs),
+                bitcoin::taproot::TapLeafHash::from_script(
+                    &script.exit_leaf(),
+                    bitcoin::taproot::LeafVersion::TapScript,
+                ),
+                bitcoin::TapSighashType::Default,
+            )
+            .unwrap()
+            .to_byte_array();
+        let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(
+            tx.input[0].witness.iter().next().unwrap(),
+        )
+        .unwrap();
+        assert_signature(&signature, digest, n, 3 - n);
+        assert_keyless(
+            unstake_ue_blocking(
+                &data,
+                GetSubnetParams {
+                    subnet_id: subnet(93),
+                },
+            ),
+            subnet(93),
+        );
+        assert!(exit().is_ok());
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_signatures_use_the_validator_key_of_the_subnet() {
+    for n in [1, 2] {
+        let f = EpochZeroFixture::new([9000; 4]).await;
+        let id = f.id;
+        let mut request = f.message(&[]);
+        request.change_address = None;
+        let wallet = WalletRpc::default();
+        wallet.0.lock().unwrap().funds = fund_utxos(&f.signer().address, 3);
+        let (_dir, data) = provider(f, &wallet);
+        hold_validator_key(&data, id, n);
+        hold_validator_key(&data, subnet(92), 3 - n);
+        let checkpoint = |msg: &IpcCheckpointSubnetMsg| {
+            gen_checkpoint_psbt_blocking(&data, serde_json::to_value(msg).unwrap())
+        };
+
+        let response = succeeded(checkpoint(&request));
+
+        let psbt = response.unsigned_psbt;
+        assert!(!psbt.inputs.is_empty());
+        assert_eq!(response.psbt_inputs_signatures.len(), psbt.inputs.len());
+        let previous_outputs: Vec<_> = psbt
+            .inputs
+            .iter()
+            .map(|input| input.witness_utxo.clone().unwrap())
+            .collect();
+        for (index, signature) in response.psbt_inputs_signatures.iter().enumerate() {
+            let (script, version) = psbt.inputs[index].tap_scripts.values().next().unwrap();
+            let digest = bitcoin::sighash::SighashCache::new(&psbt.unsigned_tx)
+                .taproot_script_spend_signature_hash(
+                    index,
+                    &bitcoin::sighash::Prevouts::All(&previous_outputs),
+                    bitcoin::taproot::TapLeafHash::from_script(script, *version),
+                    bitcoin::TapSighashType::Default,
+                )
+                .unwrap()
+                .to_byte_array();
+            assert_signature(signature, digest, n, 3 - n);
+        }
+        let mut keyless = request.clone();
+        keyless.subnet_id = subnet(93);
+        assert_keyless(checkpoint(&keyless), subnet(93));
+        assert!(checkpoint(&request).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn slash_pre_signatures_use_the_validator_key_of_the_subnet() {
+    for n in [1, 2] {
+        let f = EpochZeroFixture::new([1000; 4]).await;
+        let id = f.id;
+        let (_dir, data) = provider(f, &WalletRpc::default());
+        hold_validator_key(&data, id, n);
+        hold_validator_key(&data, subnet(92), 3 - n);
+        let (record, script) = collateral_of(&data, id, 3);
+        let slash = |subnet_id| {
+            sign_slash(
+                Data::new(data.clone()),
+                Params(SignSlashParams {
+                    subnet_id,
+                    txid: record.outpoint.txid,
+                    vout: record.outpoint.vout,
+                }),
+            )
+        };
+
+        let response = succeeded(slash(id).await);
+
+        assert_eq!(
+            script.configuration.sorted_keys()[response.index as usize].0,
+            pubkey(n)
+        );
+        let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(
+            &hex::decode(response.signature).unwrap(),
+        )
+        .unwrap();
+        let digest =
+            crate::slash::slash_sighash(&Secp256k1::new(), &script, record.outpoint, record.value)
+                .unwrap();
+        assert_signature(&signature, digest, n, 3 - n);
+        assert_keyless(slash(subnet(93)).await, subnet(93));
+        assert!(slash(id).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn importvalidatorkey_of_a_missing_file_fails_and_leaves_the_keys_unchanged() {
+    let f = EpochZeroFixture::new([1000; 4]).await;
+    let id = f.id;
+    let (dir, data) = provider(f, &WalletRpc::default());
+    for subnet_id in [id, subnet(92)] {
+        let params = ImportValidatorKeyParams {
+            subnet_id,
+            path: dir.path().join("missing.sk"),
+        };
+        let Err(e) = import_validator_key(Data::new(data.clone()), Params(params)).await else {
+            panic!("imported a missing key file");
+        };
+        assert!(serde_json::to_string(&e).unwrap().contains("missing.sk"));
+    }
+    assert_eq!(
+        data.validator_keys.of_subnet(id).unwrap(),
+        (pubkey(1), secret(1))
+    );
+    assert!(data.validator_keys.of_subnet(subnet(92)).is_err());
+}
+
 /// A provider whose EOTS keys live in `dir`, with the monitor at Bitcoin height 100.
 fn provider_with_keys(
     db: crate::db::HeedDb,
@@ -1709,18 +2001,13 @@ fn provider_with_keys(
         db: Arc::new(db),
         btc_rpc: client.clone(),
         btc_watchonly_rpc: client,
-        validator: Some((pubkey(1), secret(1))),
-        eots_keys: Some(Arc::new(
-            crate::provider::eots_keys::EotsKeys::load(dir.to_path_buf(), configured).unwrap(),
-        )),
+        validator_keys: Arc::new(ValidatorKeys::load(dir).unwrap()),
+        eots_keys: Arc::new(EotsKeys::load(dir.to_path_buf(), configured).unwrap()),
     }
 }
 
-/// The EOTS key and nonce commitment of the join-ue message in the submitted reveal `txid`.
-fn pk_eots_of(
-    wallet: &WalletRpc,
-    txid: bitcoin::Txid,
-) -> (bitcoin::XOnlyPublicKey, crate::eots::EotsNonceCommitment) {
+/// The join-ue message in the submitted reveal `txid`.
+fn join_ue_of(wallet: &WalletRpc, txid: bitcoin::Txid) -> IpcJoinUeMsg {
     let reveal = wallet
         .0
         .lock()
@@ -1733,11 +2020,21 @@ fn pk_eots_of(
     let [(_, IpcMessage::JoinUe { msg, .. })] = &IpcMessage::from_reveal_inputs(&reveal)[..] else {
         panic!("the reveal carries one join-ue message");
     };
+    msg.clone()
+}
+
+/// The EOTS key and nonce commitment of the join-ue message in the submitted reveal `txid`.
+fn pk_eots_of(
+    wallet: &WalletRpc,
+    txid: bitcoin::Txid,
+) -> (bitcoin::XOnlyPublicKey, crate::eots::EotsNonceCommitment) {
+    let msg = join_ue_of(wallet, txid);
     (msg.pk_eots, msg.nonce_commitment)
 }
 
 fn join(data: &ServerData, id: SubnetId, nonces: (u64, u32)) -> Result<bitcoin::Txid, String> {
     let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
+    hold_validator_key(data, id, 1);
     join_subnet_ue(data, &genesis, checked(id, 1, 22, 1).msg.join, 2, nonces)
         .map_err(|e| serde_json::to_string(&e).unwrap())
 }
@@ -1756,6 +2053,8 @@ fn key_files_in(dir: &std::path::Path) -> Vec<String> {
     names
 }
 
+/// A join that finds no EOTS key generates the key and the nonce seed files beside the validator
+/// keys, which a provider started again on the same files loads.
 #[tokio::test]
 async fn join_ue_generates_an_eots_key_and_seed_per_subnet() {
     let (dir, db) = database().await;
@@ -1765,13 +2064,17 @@ async fn join_ue_generates_an_eots_key_and_seed_per_subnet() {
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet, None);
     assert!(key_files_in(dir.path()).is_empty());
+    let no_join = |_: &bitcoin::XOnlyPublicKey| Ok(None);
+    for id in [first, second] {
+        assert!(data.eots_keys.signer_of(id, no_join).unwrap().is_none());
+    }
 
     let first_txid = join(&data, first, (7, 50)).unwrap();
     let second_txid = join(&data, second, (3, 40)).unwrap();
     let (pk_first, commitment_first) = pk_eots_of(&wallet, first_txid);
     let (pk_second, commitment_second) = pk_eots_of(&wallet, second_txid);
     assert_ne!(pk_first, pk_second);
-    let keys = data.eots_keys.as_ref().unwrap();
+    let keys = &data.eots_keys;
     let files_of = |id| crate::provider::eots_signer::EotsKeyFiles::of_subnet(dir.path(), id);
     let hex20 = |n: u8| hex::encode([n; 20]);
     assert_eq!(
@@ -1789,6 +2092,12 @@ async fn join_ue_generates_an_eots_key_and_seed_per_subnet() {
         )
     };
     assert_ne!(seed_of(first), seed_of(second));
+    for id in [first, second] {
+        assert_ne!(
+            std::fs::read(files_of(id).key).unwrap(),
+            std::fs::read(files_of(id).seed).unwrap()
+        );
+    }
     assert_eq!(
         commitment_first,
         crate::eots::commit_nonces(&seed_of(first), &first, 7, 50)
@@ -1801,14 +2110,37 @@ async fn join_ue_generates_an_eots_key_and_seed_per_subnet() {
             .unwrap()
             .0
     );
-    let no_join = |_: &bitcoin::XOnlyPublicKey| Ok(None);
     for (id, pk) in [(first, pk_first), (second, pk_second)] {
         let signer = keys.signer_of(id, no_join).unwrap().unwrap();
         let signer = signer.lock().unwrap();
         assert_eq!(signer.pk_eots(), pk);
+        assert_ne!(
+            signer.pk_eots(),
+            pubkey(1),
+            "the EOTS key is the validator key"
+        );
         assert_eq!(signer.key_path(), files_of(id).key);
     }
     assert!(keys.signer_of(subnet(95), no_join).unwrap().is_none());
+    // A subnet without a validator key gets no EOTS key
+    create(&data.db, subnet(95));
+    let genesis = data
+        .db
+        .get_subnet_genesis_info(subnet(95))
+        .unwrap()
+        .unwrap();
+    assert_keyless(
+        join_subnet_ue(
+            &data,
+            &genesis,
+            checked(subnet(95), 1, 22, 1).msg.join,
+            2,
+            (7, 50),
+        ),
+        subnet(95),
+    );
+    assert!(!files_of(subnet(95)).key.exists());
+    assert!(!files_of(subnet(95)).seed.exists());
 
     // The vote databases stay open in `data`: the restart loads a copy of the files
     let again = tempfile::tempdir().unwrap();
@@ -1822,6 +2154,15 @@ async fn join_ue_generates_an_eots_key_and_seed_per_subnet() {
         let signer = restarted.signer_of(id, no_join).unwrap().unwrap();
         let mut signer = signer.lock().unwrap();
         assert_eq!(signer.pk_eots(), pk);
+        assert_eq!(
+            signer.secret_key(),
+            keys.signer_of(id, no_join)
+                .unwrap()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .secret_key()
+        );
         assert_eq!(signer.seed(), seed_of(id));
         // The vote at a committed height is signed by the subnet's key
         let commitment = if id == first {
@@ -1834,6 +2175,7 @@ async fn join_ue_generates_an_eots_key_and_seed_per_subnet() {
             .unwrap();
         assert_eq!(vote.pk_eots, pk.serialize());
     }
+    assert!(restarted.signer_of(subnet(95), no_join).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1880,7 +2222,7 @@ async fn a_configured_eots_key_joins_and_votes_as_before() {
     let seed = crate::eots::EotsSeed::from_bytes([0x5e; 32]);
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet, Some(&configured));
-    let keys = data.eots_keys.as_ref().unwrap();
+    let keys = &data.eots_keys;
 
     let txid = join(&data, id, (7, 50)).unwrap();
     let (pk_eots, commitment) = pk_eots_of(&wallet, txid);
@@ -1975,10 +2317,7 @@ async fn joins_at_the_same_time_to_two_subnets_never_share_a_key() {
         &wallet,
         Some(&configured),
     ));
-    let pk_configured = data.eots_keys.as_ref().unwrap().signers()[0]
-        .lock()
-        .unwrap()
-        .pk_eots();
+    let pk_configured = data.eots_keys.signers()[0].lock().unwrap().pk_eots();
     let [a, b] = join_both(&data, first, second);
     let (pk_a, _) = pk_eots_of(&wallet, a.unwrap());
     let (pk_b, _) = pk_eots_of(&wallet, b.unwrap());
@@ -1996,7 +2335,7 @@ async fn the_configured_key_stays_with_the_subnet_it_was_chosen_for_after_a_fail
     let wallet = WalletRpc::default();
     let configured = configured_key(dir.path());
     let data = provider_with_keys(db, dir.path(), &wallet, Some(&configured));
-    let keys = data.eots_keys.as_ref().unwrap();
+    let keys = &data.eots_keys;
     let pk_configured = keys.signers()[0].lock().unwrap().pk_eots();
 
     // The node refuses the commit transaction of the first join
@@ -2077,6 +2416,7 @@ async fn a_stalled_join_leaves_signeotsvote_and_a_read_only_method_answering() {
     let gate = Arc::new(Gate::default());
     wallet.0.lock().unwrap().gate = Some(gate.clone());
     let genesis = data.db.get_subnet_genesis_info(joining).unwrap().unwrap();
+    hold_validator_key(&data, joining, 1);
     let stalled = tokio::spawn(spawn_join_subnet_ue(
         data.clone(),
         genesis,
@@ -2192,6 +2532,7 @@ async fn join_ue_checks_the_validator_key_the_epochs_and_the_nonce_range() {
     txn.commit().unwrap();
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet, None);
+    hold_validator_key(&data, id, 1);
     let request = |join: IpcJoinSubnetMsg, epochs, nonces| {
         refusal(join_subnet_ue(&data, &genesis, join, epochs, nonces).unwrap_err())
     };
@@ -2245,6 +2586,7 @@ async fn join_ue_is_refused_when_the_key_is_not_in_the_whitelist() {
     create(&db, id);
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet, None);
+    hold_validator_key(&data, id, 1);
     let mut genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
     let join_msg = checked(id, 1, 22, 1).msg.join;
     genesis
@@ -2278,6 +2620,7 @@ async fn join_ue_is_refused_with_a_collateral_above_the_maximum_power() {
     create(&db, id);
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet, None);
+    hold_validator_key(&data, id, 1);
     let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
     let mut join_msg = checked(id, 1, 22, 1).msg.join;
     let unit = genesis.create_subnet_msg.power_unit().to_sat();

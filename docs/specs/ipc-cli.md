@@ -20,7 +20,7 @@ ipc-cli wallet import --wallet-type btc --subnet <id> --path <key file>
 ```
 
 - Parameters: `--path` is the file of the validator's secret key for the subnet, 64 hex characters.
-- Action: passes the key file to the running provider for the subnet ([keys of the provider](modules.md#keys-of-the-provider)). The provider checks the file, stores the key for the subnet durably and signs for the subnet at once, without a restart. A missing or unreadable file gives an error and leaves the provider as it was (command **unimplemented**: `wallet import` stores a `btc` key in the local keystore, and the provider loads one validator key at start).
+- Action: passes the absolute path of the key file to the running provider for the subnet ([keys of the provider](modules.md#keys-of-the-provider)). The provider reads and checks the file, stores the key for the subnet durably in its key directory and signs for the subnet at once, without a restart. A second import for the same subnet replaces its key. A missing or unreadable file, or one that holds no valid secret key, gives an error and leaves the provider as it was. Two providers must not share a key directory.
 
 ## Commands that act on Bitcoin L1
 
@@ -276,7 +276,7 @@ These commands need neither the provider nor the subnet.
 ### Generate the EOTS key
 
 - Parameters: the paths of the two files to write.
-- Action: generates a validator's EOTS key and its nonce seed ([EOTS key](slashing.md#eots-key-and-eots-nonce-commitments)), each a random 32-byte secret, and writes each to its file as 64 hex characters: the secret key of the EOTS key to the file that the provider loads from `EOTS_SK_PATH`, and the nonce seed to the file that it loads from `EOTS_SEED_PATH` (command **unimplemented**: the provider generates both at a [join](#join) when it holds no EOTS key for the subnet, into `eots.<txid20>.sk` and `eots.<txid20>.seed` next to the subnet's validator key file, with `txid20` the subnet's, and never replaces an existing file; `EOTS_SK_PATH` and `EOTS_SEED_PATH` name one more key, the key of the subnet whose join carries it).
+- Action: generates a validator's EOTS key and its nonce seed ([EOTS key](slashing.md#eots-key-and-eots-nonce-commitments)), each a random 32-byte secret, and writes each to its file as 64 hex characters: the secret key of the EOTS key to the file that the provider loads from `EOTS_SK_PATH`, and the nonce seed to the file that it loads from `EOTS_SEED_PATH` (command **unimplemented**: the provider generates both at a [join](#join) when it holds no EOTS key for the subnet, into `eots.<txid20>.sk` and `eots.<txid20>.seed` in its key directory with the subnet's validator key, with `txid20` the subnet's, and never replaces an existing file; `EOTS_SK_PATH` and `EOTS_SEED_PATH` name one more key, the key of the subnet whose join carries it).
 - Returns: the EOTS key `pk_eots`, an x-only key, as 64 hex characters.
 
 The other `wallet` commands, `wallet import` without `--subnet`, the `util` commands and `config init` are local.

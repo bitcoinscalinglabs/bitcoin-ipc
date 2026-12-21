@@ -25,11 +25,11 @@ For each subnet, CometBFT, Fendermint and the provider of one validator must hol
 
 ## Keys of the provider
 
-A validator's provider runs on the validator's machine, and one provider serves every subnet of the validator, possibly with a different validator key per subnet (**unimplemented**: the provider loads one validator key at start, from `VALIDATOR_SK_PATH`).
+A validator's provider runs on the validator's machine, and one provider serves every subnet of the validator, possibly with a different validator key per subnet.
 
-- The validator gives the provider the key of a subnet with the command `ipc-cli wallet import --wallet-type btc --subnet <id> --path <key file>` ([import a validator key](ipc-cli.md#import-a-validator-key)), also while the provider runs. The provider checks the key file and stores the key for the subnet durably. It signs for that subnet at once, without a restart. A missing or unreadable key file gives an error and leaves the provider as it was.
+- The validator gives the provider the key of a subnet with the command `ipc-cli wallet import --wallet-type btc --subnet <id> --path <key file>` ([import a validator key](ipc-cli.md#import-a-validator-key)), also while the provider runs. The provider checks the key file and stores the key for the subnet durably in its key directory (`VALIDATOR_KEY_DIR`). It signs for that subnet at once, without a restart. A second import for the same subnet replaces its key. A missing or unreadable file, or one that holds no valid secret key, gives an error and leaves the provider as it was. Two providers must not share a key directory.
 - The provider takes the subnet's validator key for its join transaction and its exit transaction. It signs with it, automatically, the Bitcoin signatures of checkpoints and the slash pre-signatures, and with the subnet's EOTS key the EOTS votes. A request that needs the validator key of a subnet without one gives an error for that subnet only.
-- The provider generates the EOTS key and the nonce seed of a subnet at the subnet's join, next to the subnet's validator key file ([EOTS key](slashing.md#eots-key-and-eots-nonce-commitments)).
+- The provider generates the EOTS key and the nonce seed of a subnet at the subnet's join, in its key directory with the subnet's validator key ([EOTS key](slashing.md#eots-key-and-eots-nonce-commitments)).
 - Fendermint and CometBFT hold the validator key themselves and sign with it on the subnet.
 - The provider's wallet (`WALLET_NAME`) funds the create, join, stake, deposit and fee top-up transactions.
 

@@ -44,6 +44,21 @@ curl -X POST http://localhost:3030/api \
     "id": 1
 }' | jq
 
+# import the validator key of a subnet (path of the key file, valid where the provider runs)
+
+curl -X POST http://localhost:3040/api \
+-H "Content-Type: application/json" \
+-H "Authorization: Bearer asda123123jhaskjdhgbjsjhdj" \
+-d '{
+    "jsonrpc": "2.0",
+    "method": "importvalidatorkey",
+    "params": {
+			"subnet_id": "/b4/t410f7kn2c5qglq6ymzbqczbff2scqm2y6vszeqc2lxy",
+			"path": "/home/user/.ipc/validator1/validator.sk"
+    },
+    "id": 1
+}' | jq
+
 # join new validator
 
 curl -X POST http://localhost:3040/api \

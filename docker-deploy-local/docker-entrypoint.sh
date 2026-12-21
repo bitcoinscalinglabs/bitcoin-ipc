@@ -119,6 +119,7 @@ for n in 1 2 3 4 5 6; do
     [ -f "${dir}/eots-subnet-b.seed" ] || openssl rand -hex 32 > "${dir}/eots-subnet-b.seed"
     sed -e "s|^PROVIDER_PORT=.*|PROVIDER_PORT=$((3129 + n))|" \
         -e "s|^EOTS_SK_PATH=.*|EOTS_SK_PATH=${dir}/eots-subnet-b.sk|" \
+        -e "s|^VALIDATOR_KEY_DIR=.*|VALIDATOR_KEY_DIR=${dir}/subnet-b|" \
         -e "s|^EOTS_SEED_PATH=.*|EOTS_SEED_PATH=${dir}/eots-subnet-b.seed|" \
         "${dir}/.env" > "${dir}/subnet-b.env"
     subnet_b_config.sh "$n"

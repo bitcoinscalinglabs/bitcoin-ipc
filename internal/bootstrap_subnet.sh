@@ -65,6 +65,19 @@ BLOCK_HASH=$(bitcoin-cli getblockhash "$BLOCK_NUM")
 echo "Subnet created in block number ${BLOCK_NUM} (hash: ${BLOCK_HASH})"
 
 # 3. Join the subnet with 4 validators using random collateral amounts
+# The provider signs the joins with the validator key of the subnet, imported from the key file
+curl -s --fail-with-body -X POST "$API_URL" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $BEARER_TOKEN" \
+  -d "{
+      \"jsonrpc\": \"2.0\",
+      \"method\": \"importvalidatorkey\",
+      \"params\": {
+          \"subnet_id\": \"$SUBNET_ID\",
+          \"path\": \"$HOME/.ipc/validator1/validator.sk\"
+      },
+      \"id\": 1
+  }" > /dev/null
 # Validator 1
 COLLATERAL1=$(rand_in_range $MIN_VAL $MAX_VAL)
 curl -s -X POST "$API_URL" \

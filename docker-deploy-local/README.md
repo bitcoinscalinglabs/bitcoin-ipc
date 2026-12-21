@@ -84,14 +84,14 @@ the host firewall.
 
 ## Unilateral exit and EOTS keys
 
-`bootstrap_subnet_{a,b}_from_container.sh` join validators 1-4 with join-ue.
+`bootstrap_subnet_{a,b}_from_container.sh` join validators 1-4 with join-ue, each after importing its key file with `ipc-cli wallet import --wallet-type btc --subnet <subnet id> --path ~/.ipc/validator<n>/validator.sk`.
 
-An EOTS key joins once across all subnets. A provider uses the key of `EOTS_SK_PATH` for one subnet, the one whose join carries it, and a join-ue to any other subnet generates that subnet's key as `eots.<txid20>.sk` next to the validator key. The devnet gives each validator two providers on the same monitor database and Bitcoin wallet, each with its own key in `EOTS_SK_PATH`:
+An EOTS key joins once across all subnets. A provider uses the key of `EOTS_SK_PATH` for one subnet, the one whose join carries it, and a join-ue to any other subnet generates that subnet's key as `eots.<txid20>.sk` in the provider's `VALIDATOR_KEY_DIR`. The devnet gives each validator two providers on the same monitor database and Bitcoin wallet, each with its own key in `EOTS_SK_PATH`:
 
-| Subnet | Provider | Environment | EOTS key | ipc-cli config |
-|---|---|---|---|---|
-| A | port 3030 + n - 1 | `~/.ipc/validator<n>/.env` | `~/.ipc/validator<n>/eots.sk` | `~/.ipc/validator<n>/config.toml` |
-| B | port 3130 + n - 1 | `~/.ipc/validator<n>/subnet-b.env` | `~/.ipc/validator<n>/eots-subnet-b.sk` | `~/.ipc/validator<n>/subnet-b.config.toml` |
+| Subnet | Provider | Environment | Key directory | EOTS key | ipc-cli config |
+|---|---|---|---|---|---|
+| A | port 3030 + n - 1 | `~/.ipc/validator<n>/.env` | `~/.ipc/validator<n>` | `~/.ipc/validator<n>/eots.sk` | `~/.ipc/validator<n>/config.toml` |
+| B | port 3130 + n - 1 | `~/.ipc/validator<n>/subnet-b.env` | `~/.ipc/validator<n>/subnet-b` | `~/.ipc/validator<n>/eots-subnet-b.sk` | `~/.ipc/validator<n>/subnet-b.config.toml` |
 
 `quickstart` creates the keys of subnet A and `docker-entrypoint.sh` those of subnet B, each only when absent, so they survive restarts until `make local-delete-data`. Next to each key, the database `<key file>.votes.db` holds the votes signed with it. A join to subnet B and the nodes of subnet B use the subnet B provider. Everything else works on either provider.
 

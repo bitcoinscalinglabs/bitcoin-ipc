@@ -22,8 +22,8 @@ services:
     image: *client-image
     container_name: bsl-client
     env_file: bsl.env
-    # Starts after key-export so the provider finds /root/.ipc/validator.sk and signs this
-    # validator's share of each checkpoint with it.
+    # Starts after key-export, which writes /root/.ipc/validator.sk; the relayer imports that
+    # key file into the provider, which signs this validator's share of each checkpoint with it.
     depends_on:
       key-export:
         condition: service_completed_successfully
@@ -41,8 +41,14 @@ services:
     network_mode: "service:bsl-client"
     volumes:
       - bsl-client-keys:/root/.ipc
-    entrypoint: ["ipc-cli", "--config-path", "/root/.ipc/config.toml", "checkpoint", "relayer",
-                 "--subnet", "${NODE_SUBNET_ID:?}", "--checkpoint-interval-sec", "15"]
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        ipc-cli --config-path /root/.ipc/config.toml wallet import --wallet-type btc --subnet "$$NODE_SUBNET_ID" --path /root/.ipc/validator.sk
+        exec ipc-cli --config-path /root/.ipc/config.toml checkpoint relayer --subnet "$$NODE_SUBNET_ID" --checkpoint-interval-sec 15
+    environment:
+      NODE_SUBNET_ID: ${NODE_SUBNET_ID:?}
     depends_on:
       - bsl-client
     restart: unless-stopped

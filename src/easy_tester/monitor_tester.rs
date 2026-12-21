@@ -263,7 +263,7 @@ fn write_env(
     path: &std::path::Path,
     provider_port: u16,
     db_url: &str,
-    sk_path: &str,
+    key_dir: &str,
     eots_sk_path: &str,
     eots_seed_path: &str,
     activation_height: Option<u64>,
@@ -276,7 +276,7 @@ fn write_env(
          RPC_PASS={RPC_PASS}\n\
          RPC_URL=http://127.0.0.1:{BITCOIND_RPC_PORT}\n\
          WALLET_NAME={WALLET_NAME}\n\
-         VALIDATOR_SK_PATH={sk_path}\n\
+         VALIDATOR_KEY_DIR={key_dir}\n\
          EOTS_SK_PATH={eots_sk_path}\n\
          EOTS_SEED_PATH={eots_seed_path}\n\
          DATABASE_URL={db_url}\n\
@@ -589,13 +589,6 @@ impl MonitorTester {
                 )?;
                 all_sk_hex.insert(name.clone(), hex::encode(v.secret_key.secret_bytes()));
             }
-            let primary_validator = setup
-                .validators
-                .keys()
-                .min()
-                .cloned()
-                .unwrap_or_else(|| "validator1".to_string());
-            let primary_sk_path = datadir.join(format!("{primary_validator}.sk"));
 
             // 8. Create shared DB dir + monitor .env
             let db_url = datadir.join("db");
@@ -603,15 +596,13 @@ impl MonitorTester {
                 .map_err(|e| EasyTesterError::runtime(format!("failed to create db dir: {e}")))?;
             let db_url_str = db_url.to_str().unwrap_or("/tmp/db");
 
-            // Monitor uses the primary validator SK (only needed for key-based
-            // identity, not for signing transactions).
             let monitor_port = free_port(); // not actually contacted, but .env requires it
             let monitor_env_path = datadir.join("monitor.env");
             write_env(
                 &monitor_env_path,
                 monitor_port,
                 db_url_str,
-                primary_sk_path.to_str().unwrap_or("/tmp/validator1.sk"),
+                "",
                 "",
                 "",
                 activation_height,
@@ -663,7 +654,7 @@ impl MonitorTester {
             let mut provider_children: Vec<Child> = Vec::new();
             for name in &sorted_validators {
                 let port = free_port();
-                let sk_path = datadir.join(format!("{name}.sk"));
+                let key_dir = datadir.join(format!("{name}.keys"));
                 let eots_sk_path = datadir.join(format!("{name}.eots.sk"));
                 let eots_seed_path = datadir.join(format!("{name}.eots.seed"));
                 let env_path = datadir.join(format!("provider-{name}.env"));
@@ -671,7 +662,7 @@ impl MonitorTester {
                     &env_path,
                     port,
                     db_url_str,
-                    sk_path.to_str().unwrap_or("/tmp/validator.sk"),
+                    key_dir.to_str().unwrap_or("/tmp/validator.keys"),
                     eots_sk_path.to_str().unwrap_or("/tmp/validator.eots.sk"),
                     eots_seed_path
                         .to_str()
@@ -877,6 +868,16 @@ impl MonitorTester {
             .ok_or_else(|| {
                 EasyTesterError::runtime(format!("subnet '{subnet_name}' not created yet"))
             })
+    }
+
+    /// Gives each validator's provider its validator key for `subnet_id`.
+    fn import_validator_keys(&self, subnet_id: SubnetId) -> Result<(), EasyTesterError> {
+        for name in self.validator_provider_urls.keys() {
+            let path = self.tmpdir.path().join(format!("{name}.sk"));
+            let params = serde_json::json!({ "subnet_id": subnet_id, "path": path });
+            let _: serde_json::Value = self.rpc_call_as(name, "importvalidatorkey", params)?;
+        }
+        Ok(())
     }
 
     fn resolve_validator(&self, validator_name: &str) -> Result<&ValidatorSpec, EasyTesterError> {
@@ -1339,7 +1340,7 @@ impl Tester for MonitorTester {
             "Created subnet '{}' => {} ({shape})",
             subnet_name, subnet_id
         );
-        Ok(())
+        self.import_validator_keys(subnet_id)
     }
 
     fn exec_join_subnet(

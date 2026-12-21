@@ -12,7 +12,7 @@ See [docs](https://bitcoin-scaling-labs-docs.gitbook.io).
 
 Exposes an HTTP endpoint with a JSON RPC to interact with Bitcoin. It's primarily intented to be used by the IPC Subnet Manager. It listens on the port configurable by `PROVIDER_PORT`, defaulting to 3030. It requires an Authorization header with a bearer token to be set to the value of `PROVIDER_AUTH_TOKEN`.
 
-It signs all Bitcoin multisig transactions using the private key set in the `VALIDATOR_SK_PATH` environment variable, which defines the path to the private key file.
+It signs all Bitcoin multisig transactions using the validator key of each subnet. The validator imports the key of a subnet with `ipc-cli wallet import --wallet-type btc --subnet <subnet id> --path <key file>`, after the subnet exists and before joining it. The provider stores the keys in the directory set in the `VALIDATOR_KEY_DIR` environment variable, which two providers must not share.
 
 ### Monitor
 

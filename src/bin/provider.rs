@@ -69,13 +69,15 @@ async fn main() -> std::io::Result<()> {
 
     eth_utils::set_fvm_network();
 
-    // Load validator secret key
-    let validator = load_validator()?;
-    let eots_keys = eots_keys()?.map(Arc::new);
-    if let Some(keys) = &eots_keys {
-        for signer in keys.signers() {
-            build_nonce_trees(db.clone(), signer);
-        }
+    // The validator key and the EOTS key of each subnet, in the key directory
+    let key_dir = key_dir()?;
+    let validator_keys = provider::validator_keys::ValidatorKeys::load(&key_dir).map_err(|e| {
+        error!("{e}");
+        std::io::Error::other(e.to_string())
+    })?;
+    let eots_keys = eots_keys(key_dir)?;
+    for signer in eots_keys.signers() {
+        build_nonce_trees(db.clone(), signer);
     }
 
     // Start up the actix-web server
@@ -86,8 +88,8 @@ async fn main() -> std::io::Result<()> {
         db,
         btc_rpc,
         btc_watchonly_rpc,
-        validator,
-        eots_keys,
+        validator_keys: Arc::new(validator_keys),
+        eots_keys: Arc::new(eots_keys),
     });
 
     provider::Server::new(token, port, server_data)
@@ -145,51 +147,17 @@ fn build_nonce_trees(
     });
 }
 
-fn load_validator(
-) -> Result<Option<(bitcoin::XOnlyPublicKey, bitcoin::secp256k1::SecretKey)>, std::io::Error> {
-    let Some(validator_sk) = load_secret_key("VALIDATOR_SK_PATH", "validator")? else {
-        warn!("VALIDATOR_SK_PATH is empty, you won't be able to sign transactions!");
-        return Ok(None);
-    };
-    let secp = bitcoin::secp256k1::Secp256k1::new();
-    let (validator_pk, _) = validator_sk.x_only_public_key(&secp);
-    info!("Validator PK: {}", validator_pk);
-    Ok(Some((validator_pk, validator_sk)))
-}
-
-/// The secret key in the hex file named by `var`, `None` when `var` is unset or empty.
-fn load_secret_key(
-    var: &str,
-    what: &str,
-) -> Result<Option<bitcoin::secp256k1::SecretKey>, std::io::Error> {
-    let Some(sk_bytes) = load_hex32(var, &format!("{what} secret key"))? else {
-        return Ok(None);
-    };
-    let sk = bitcoin::secp256k1::SecretKey::from_slice(&sk_bytes).map_err(|e| {
-        error!("Invalid {what} secret key: {}", e);
-        std::io::Error::other(format!("Invalid {what} secret key: {}", e))
-    })?;
-    Ok(Some(sk))
-}
-
-/// The 32 bytes in the hex file named by `var`, `None` when `var` is unset or empty.
-fn load_hex32(var: &str, what: &str) -> Result<Option<[u8; 32]>, std::io::Error> {
-    let Some(path) = env_path(var) else {
-        warn!("{var} is empty: no {what} loaded");
-        return Ok(None);
-    };
-    let bytes = provider::eots_signer::read_hex32(&path).map_err(|e| {
-        error!("Couldn't read {what}: {e}");
-        std::io::Error::other(format!("Couldn't read {what}: {e}"))
-    })?;
-    info!("Loaded {what} from {}.", path.display());
-    Ok(Some(bytes))
+/// The key directory, `VALIDATOR_KEY_DIR`.
+fn key_dir() -> Result<PathBuf, std::io::Error> {
+    env_path("VALIDATOR_KEY_DIR").ok_or_else(|| {
+        error!("VALIDATOR_KEY_DIR is empty");
+        std::io::Error::other("VALIDATOR_KEY_DIR is empty")
+    })
 }
 
 /// The EOTS keys: the key of `EOTS_SK_PATH` and `EOTS_SEED_PATH`, if set, and one per subnet in
-/// the directory of the validator key file, where a join-ue generates them. `None` without a
-/// validator key file and a configured key.
-fn eots_keys() -> Result<Option<provider::eots_keys::EotsKeys>, std::io::Error> {
+/// `dir`, where a join-ue generates them.
+fn eots_keys(dir: PathBuf) -> Result<provider::eots_keys::EotsKeys, std::io::Error> {
     let configured = match (env_path("EOTS_SK_PATH"), env_path("EOTS_SEED_PATH")) {
         (Some(key), Some(seed)) => Some(provider::eots_signer::EotsKeyFiles { key, seed }),
         (Some(_), None) => {
@@ -198,13 +166,6 @@ fn eots_keys() -> Result<Option<provider::eots_keys::EotsKeys>, std::io::Error> 
         }
         (None, _) => None,
     };
-    let key_file =
-        env_path("VALIDATOR_SK_PATH").or_else(|| configured.as_ref().map(|f| f.key.clone()));
-    let Some(key_file) = key_file else {
-        warn!("VALIDATOR_SK_PATH and EOTS_SK_PATH are empty: no EOTS key");
-        return Ok(None);
-    };
-    let dir = provider::eots_keys::key_dir(&key_file);
     let keys =
         provider::eots_keys::EotsKeys::load(dir.clone(), configured.as_ref()).map_err(|e| {
             error!("EOTS keys: {e}");
@@ -215,7 +176,7 @@ fn eots_keys() -> Result<Option<provider::eots_keys::EotsKeys>, std::io::Error> 
         keys.signers().len(),
         dir.display()
     );
-    Ok(Some(keys))
+    Ok(keys)
 }
 
 /// The path in the environment variable `var`, `None` when unset or empty.

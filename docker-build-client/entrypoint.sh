@@ -117,13 +117,13 @@ append_fevm_subnet "$SUBNET_ID2" "$URL2"
 
 # The validator key: a btc key of the ipc-cli wallet, created when the file is missing, exported
 # for the provider, which signs join-ue, stake and unstake with it. The EOTS key and nonce seed
-# of each subnet are generated next to it by the join-ue to the subnet.
+# of each subnet are generated in VALIDATOR_KEY_DIR by the join-ue to the subnet.
 VALIDATOR_SK=/root/.ipc/validator.sk
 if [ ! -s "$VALIDATOR_SK" ]; then
   VALIDATOR_ADDR=$(ipc-cli wallet new --wallet-type btc | sed -n 's/^Created IPC wallet with address: //p')
   ipc-cli wallet export --wallet-type btc --address "$VALIDATOR_ADDR" --hex > "$VALIDATOR_SK"
 fi
-echo "VALIDATOR_SK_PATH=$VALIDATOR_SK" >> /etc/bsl/stack.env
+echo "VALIDATOR_KEY_DIR=/root/.ipc" >> /etc/bsl/stack.env
 # The wallet address of the validator key, for `join-ue --from`.
 VALIDATOR_ADDR=""
 for addr in $(ipc-cli wallet list --wallet-type btc 2>/dev/null | sed -n 's/^Address: //p'); do

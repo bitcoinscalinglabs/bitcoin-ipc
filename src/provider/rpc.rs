@@ -23,6 +23,7 @@ use thiserror::Error;
 #[cfg(feature = "emission_chain")]
 use crate::db::DatabaseRewardExtensions;
 use crate::provider::eots_keys::{EotsKeys, SharedSigner};
+use crate::provider::validator_keys::ValidatorKeys;
 #[cfg(feature = "emission_chain")]
 use crate::rewards::RewardConfig;
 
@@ -86,10 +87,20 @@ pub struct ServerData {
     pub db: Arc<db::HeedDb>,
     pub btc_rpc: Arc<Client>,
     pub btc_watchonly_rpc: Arc<Client>,
-    pub validator: Option<(bitcoin::XOnlyPublicKey, bitcoin::secp256k1::SecretKey)>,
-    /// The EOTS keys, one per subnet, with the seeds of their nonces and the votes signed;
-    /// `None` without a validator key file or a configured EOTS key
-    pub eots_keys: Option<Arc<EotsKeys>>,
+    /// The validator keys, one per subnet
+    pub validator_keys: Arc<ValidatorKeys>,
+    /// The EOTS keys, one per subnet, with the seeds of their nonces and the votes signed
+    pub eots_keys: Arc<EotsKeys>,
+}
+
+/// The validator key of `subnet_id`.
+fn validator_key(
+    data: &ServerData,
+    subnet_id: SubnetId,
+) -> Result<(bitcoin::XOnlyPublicKey, bitcoin::secp256k1::SecretKey), RpcError> {
+    data.validator_keys
+        .of_subnet(subnet_id)
+        .map_err(|e| RpcError::InvalidParams(e.to_string()))
 }
 
 /// The subnet of the accepted join that carries an EOTS key, from the recorded EOTS nonce
@@ -109,10 +120,8 @@ fn eots_signer_of(
     data: &ServerData,
     subnet_id: SubnetId,
 ) -> Result<Option<SharedSigner>, JsonRpcError> {
-    let Some(keys) = &data.eots_keys else {
-        return Ok(None);
-    };
-    keys.signer_of(subnet_id, accepted_subnet_of(&data.db))
+    data.eots_keys
+        .signer_of(subnet_id, accepted_subnet_of(&data.db))
         .map_err(|e| RpcError::InternalError(format!("EOTS key: {e}")).into())
 }
 
@@ -338,14 +347,11 @@ fn join_subnet_ue(
     epochs: u32,
     nonce_range: (u64, u32),
 ) -> Result<bitcoin::Txid, JsonRpcError> {
-    let Some((validator_xpk, validator_sk)) = data.validator else {
-        return Err(RpcError::InternalError("No validator keypair configured.".to_string()).into());
-    };
-    let Some(keys) = &data.eots_keys else {
-        return Err(
-            RpcError::InternalError("No EOTS key: no validator key file".to_string()).into(),
-        );
-    };
+    let (validator_xpk, validator_sk) = data
+        .validator_keys
+        .of_subnet(join.subnet_id)
+        .map_err(|e| refuse_join(e.to_string()))?;
+    let keys = &data.eots_keys;
     let tip = node_tip(data)?;
     check_validator_key(&join, validator_xpk)
         .map_err(refuse("set --from to the address of that key"))?;
@@ -384,7 +390,7 @@ fn eots_key_error(e: crate::provider::eots_keys::EotsKeysError) -> JsonRpcError 
     RpcError::InternalError(format!("EOTS key: {e}")).into()
 }
 
-/// The join carries this provider's validator key, the only key it signs with.
+/// The join carries the validator key held for its subnet, the only key it signs with.
 fn check_validator_key(
     join: &IpcJoinSubnetMsg,
     validator_xpk: bitcoin::XOnlyPublicKey,
@@ -393,8 +399,8 @@ fn check_validator_key(
         return Ok(());
     }
     Err(format!(
-        "join-ue signs with this provider's validator key {validator_xpk}, not {}",
-        join.pubkey
+        "join-ue signs with the validator key {validator_xpk} of subnet {}, not {}",
+        join.subnet_id, join.pubkey
     ))
 }
 
@@ -1075,15 +1081,7 @@ fn gen_multisig_spend_psbt_blocking(
 ) -> Result<GenMultisigSpendPsbtResponse, JsonRpcError> {
     info!("gen_multisig_spend_psbt: {:?}", params);
 
-    let (_, validator_sk) = match data.validator {
-        Some(validator) => validator,
-        None => {
-            error!("No validator keypair configured.");
-            return Err(
-                RpcError::InternalError("No validator keypair configured.".to_string()).into(),
-            );
-        }
-    };
+    let (_, validator_sk) = validator_key(data, params.subnet_id)?;
 
     // Check subnet exists
     let subnet = data
@@ -1219,15 +1217,7 @@ fn gen_checkpoint_psbt_blocking(
         msg, posted
     );
 
-    let (validator_xonly_pubkey, validator_sk) = match data.validator {
-        Some(validator) => validator,
-        None => {
-            error!("No validator keypair configured.");
-            return Err(
-                RpcError::InternalError("No validator keypair configured.".to_string()).into(),
-            );
-        }
-    };
+    let (validator_xonly_pubkey, validator_sk) = validator_key(data, msg.subnet_id)?;
 
     if let Err(err) = msg.validate() {
         error!("Invalid checkpoint message={msg:?}: {err}");
@@ -1479,15 +1469,7 @@ fn dev_gen_checkpoint_psbt_blocking(
 ) -> Result<GenCheckpointPsbtResponse, JsonRpcError> {
     info!("dev_gen_checkpoint_psbt (no balance check): {:?}", msg);
 
-    let (validator_xonly_pubkey, validator_sk) = match data.validator {
-        Some(validator) => validator,
-        None => {
-            error!("No validator keypair configured.");
-            return Err(
-                RpcError::InternalError("No validator keypair configured.".to_string()).into(),
-            );
-        }
-    };
+    let (validator_xonly_pubkey, validator_sk) = validator_key(data, msg.subnet_id)?;
 
     if let Err(err) = msg.validate() {
         error!("Invalid checkpoint message={msg:?}: {err}");
@@ -1911,6 +1893,38 @@ pub async fn stake_collateral(
     Ok(StakeCollateralResponse { txid })
 }
 
+// Import a validator key
+
+#[derive(Serialize, Deserialize)]
+pub struct ImportValidatorKeyParams {
+    pub subnet_id: SubnetId,
+    /// The file of the validator's secret key for the subnet, 64 hex characters
+    pub path: std::path::PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ImportValidatorKeyResponse {
+    pub pubkey: bitcoin::XOnlyPublicKey,
+}
+
+/// `importvalidatorkey`: stores the validator key of a subnet, which signs for it from then on.
+pub async fn import_validator_key(
+    data: Data<Arc<ServerData>>,
+    Params(params): Params<ImportValidatorKeyParams>,
+) -> Result<ImportValidatorKeyResponse, JsonRpcError> {
+    run_blocking(&data, move |data| {
+        let pubkey = data
+            .validator_keys
+            .import(params.subnet_id, &params.path)
+            .map_err(|e| {
+                error!("importvalidatorkey refused: {e}");
+                RpcError::InvalidParams(e.to_string())
+            })?;
+        Ok(ImportValidatorKeyResponse { pubkey })
+    })
+    .await
+}
+
 // Unstake collateral
 
 #[derive(Serialize, Deserialize)]
@@ -1924,15 +1938,7 @@ pub async fn unstake_collateral(
 ) -> Result<UnstakeCollateralResponse, JsonRpcError> {
     info!("unstakecollateral: {} {}", msg.subnet_id, msg.amount);
 
-    let (validator_xpk, validator_sk) = match data.validator {
-        Some(validator) => validator,
-        None => {
-            error!("No validator keypair configured.");
-            return Err(
-                RpcError::InternalError("No validator keypair configured.".to_string()).into(),
-            );
-        }
-    };
+    let (validator_xpk, validator_sk) = validator_key(&data, msg.subnet_id)?;
 
     msg.pubkey = Some(validator_xpk);
 
@@ -2031,10 +2037,7 @@ fn unstake_ue_blocking(
 ) -> Result<UnstakeUeResponse, JsonRpcError> {
     info!("unstakeue: {}", params.subnet_id);
 
-    let Some((validator_xpk, validator_sk)) = data.validator else {
-        error!("No validator keypair configured.");
-        return Err(RpcError::InternalError("No validator keypair configured.".to_string()).into());
-    };
+    let (validator_xpk, validator_sk) = validator_key(data, params.subnet_id)?;
     let invalid = |m: String| -> JsonRpcError {
         error!("unstakeue rejected: {m}");
         RpcError::InvalidParams(m).into()
@@ -2175,15 +2178,7 @@ pub async fn kill_subnet(
 ) -> Result<KillSubnetResponse, JsonRpcError> {
     info!("killsubnet: {}", msg.subnet_id);
 
-    let (validator_xpk, validator_sk) = match data.validator {
-        Some(validator) => validator,
-        None => {
-            error!("No validator keypair configured.");
-            return Err(
-                RpcError::InternalError("No validator keypair configured.".to_string()).into(),
-            );
-        }
-    };
+    let (validator_xpk, validator_sk) = validator_key(&data, msg.subnet_id)?;
 
     msg.pubkey = Some(validator_xpk);
 
@@ -2739,9 +2734,7 @@ pub async fn sign_slash(
     data: Data<Arc<ServerData>>,
     Params(params): Params<SignSlashParams>,
 ) -> Result<SignSlashResponse, JsonRpcError> {
-    let Some((_, validator_sk)) = data.validator else {
-        return Err(RpcError::InternalError("No validator keypair configured.".to_string()).into());
-    };
+    let (_, validator_sk) = validator_key(&data, params.subnet_id)?;
     let outpoint = bitcoin::OutPoint::new(params.txid, params.vout);
     let record = data
         .db
@@ -2787,7 +2780,7 @@ pub struct UnslashableOutput {
     pub threshold: multisig::Power,
     /// The keys of the named configuration in ascending order, with their powers
     pub keys: Vec<(bitcoin::XOnlyPublicKey, multisig::Power)>,
-    /// Whether this provider's validator key is one of them
+    /// Whether the validator key held for the subnet is one of them
     pub signer: bool,
 }
 
@@ -2797,7 +2790,11 @@ pub async fn get_unslashable_outputs(
     data: Data<Arc<ServerData>>,
     Params(params): Params<GetSubnetParams>,
 ) -> Result<Vec<UnslashableOutput>, JsonRpcError> {
-    let validator = data.validator.map(|(k, _)| k);
+    let validator = data
+        .validator_keys
+        .of_subnet(params.subnet_id)
+        .ok()
+        .map(|(k, _)| k);
     let mut outputs = Vec::new();
     let records = data
         .db
@@ -2941,6 +2938,7 @@ pub fn make_rpc_server(server_data: Arc<ServerData>) -> RpcServer {
         .with_method("stakecollateral", stake_collateral)
         .with_method("unstakecollateral", unstake_collateral)
         .with_method("unstakeue", unstake_ue)
+        .with_method("importvalidatorkey", import_validator_key)
         .with_method("geteotskeys", get_eots_keys)
         .with_method("geteotscommitments", get_eots_commitments)
         .with_method("geteotsrecords", get_eots_records)

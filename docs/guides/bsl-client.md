@@ -100,8 +100,11 @@ docker exec bsl-client ipc-cli wallet list --wallet-type btc | grep -v 'Secret k
 ## Join a subnet
 
 ```bash
+docker exec bsl-client ipc-cli wallet import --wallet-type btc --subnet <subnet-id> --path /root/.ipc/validator.sk
 docker exec bsl-client ipc-cli subnet join-ue --from <validator-address> --subnet <subnet-id> --collateral <sats> --ip <ip:port> --backup-address <address> --epochs <n>
 docker exec bsl-client ipc-cli subnet unstake-ue --subnet <subnet-id>
 ```
+
+The `wallet import` gives the running provider the validator key for the subnet. It comes before the join of each subnet.
 
 Each subnet can be joined once per client; a second join of the same subnet is refused before any transaction is sent. `unstake-ue` pays the matured collateral, minus the fee, to the backup address.
