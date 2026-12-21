@@ -233,16 +233,16 @@ where
         self.reward_tracker = Some(RewardTracker::new());
     }
 
-    /// Syncs with the Bitcoin network
+    /// Syncs with the Bitcoin network, from `start_height` when no Bitcoin block is processed
     /// Returns `Ok(true)` if it finished syncing
-    async fn sync(&mut self) -> Result<bool, MonitorError> {
+    async fn sync(&mut self, start_height: u64) -> Result<bool, MonitorError> {
         info!("Syncing...");
 
-        self.next_height = self
+        let last_processed = self
             .db
             .get_last_processed_block()
-            .map_err(MonitorError::CannotGetMonitorInfo)?
-            .map_or(bitcoin_ipc::start_height(), |height| height + 1);
+            .map_err(MonitorError::CannotGetMonitorInfo)?;
+        self.next_height = last_processed.map_or(start_height, |height| height + 1);
 
         loop {
             if self.cancel_token.is_cancelled() {
@@ -255,7 +255,9 @@ where
 
             debug!("Latest confirmed block height: {}", latest_block_height);
 
-            if self.next_height > latest_block_height + 1 {
+            // A monitor with no processed Bitcoin block waits until its start height is final
+            let none_processed = last_processed.is_none() && self.next_height == start_height;
+            if !none_processed && self.next_height > latest_block_height + 1 {
                 error!("Next block height is beyond the latest block height. Aborting.");
                 return Err(MonitorError::BlockHeightAheadOfTip(
                     latest_block_height,
@@ -449,7 +451,7 @@ where
     }
 
     async fn sync_and_listen(&mut self) -> Result<(), MonitorError> {
-        let syncing_completed = match self.sync().await {
+        let syncing_completed = match self.sync(bitcoin_ipc::start_height()).await {
             Err(e) => {
                 error!("Error syncing: {}", e);
                 return Err(e);
@@ -1907,7 +1909,7 @@ mod tests {
             let db = db_at(&dir).await;
             let chain = bitcoin_chain(tip_height);
 
-            assert!(monitor_on_chain(&db, &chain, 1).sync().await.unwrap());
+            assert!(monitor_on_chain(&db, &chain, 1).sync(0).await.unwrap());
 
             assert_eq!(
                 *chain.fetched_heights.lock().unwrap(),
@@ -1927,11 +1929,11 @@ mod tests {
             *chain.unavailable_height.lock().unwrap() = Some(unavailable_height);
             let mut monitor = monitor_on_chain(&db, &chain, 1);
 
-            let _ = monitor.sync().await;
+            let _ = monitor.sync(0).await;
             assert!(db.get_last_processed_block().unwrap() < Some(unavailable_height));
 
             *chain.unavailable_height.lock().unwrap() = None;
-            assert!(monitor.sync().await.unwrap());
+            assert!(monitor.sync(0).await.unwrap());
             assert_eq!(db.get_last_processed_block().unwrap(), Some(4));
         }
     }
@@ -1946,11 +1948,41 @@ mod tests {
 
             for _ in 0..2 {
                 let mut monitor = monitor_on_chain(&db, &chain, batch_size);
-                assert!(monitor.sync().await.unwrap());
+                assert!(monitor.sync(0).await.unwrap());
                 assert_eq!(db.get_last_processed_block().unwrap(), Some(4));
             }
 
             assert_eq!(*chain.fetched_heights.lock().unwrap(), [2, 3, 4]);
         }
+    }
+
+    #[tokio::test]
+    async fn test_fresh_monitor_waits_until_its_start_height_is_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db_at(&dir).await;
+
+        let chain = bitcoin_chain(2);
+        assert!(monitor_on_chain(&db, &chain, 1).sync(5).await.unwrap());
+        assert!(chain.fetched_heights.lock().unwrap().is_empty());
+        assert_eq!(db.get_last_processed_block().unwrap(), None);
+
+        let chain = bitcoin_chain(6);
+        assert!(monitor_on_chain(&db, &chain, 1).sync(5).await.unwrap());
+        assert_eq!(*chain.fetched_heights.lock().unwrap(), [5, 6]);
+        assert_eq!(db.get_last_processed_block().unwrap(), Some(6));
+    }
+
+    #[tokio::test]
+    async fn test_monitor_with_a_processed_bitcoin_block_above_the_final_height_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db_at(&dir).await;
+        set_last_processed_block(&db, 10);
+        let chain = bitcoin_chain(4);
+
+        assert!(matches!(
+            monitor_on_chain(&db, &chain, 1).sync(0).await,
+            Err(MonitorError::BlockHeightAheadOfTip(4, 11))
+        ));
+        assert!(chain.fetched_heights.lock().unwrap().is_empty());
     }
 }
