@@ -34,6 +34,12 @@ pub struct SetupSpec {
     pub subnets: HashMap<String, SubnetSpec>,
 }
 
+impl Default for SetupSpec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SetupSpec {
     pub fn new() -> Self {
         Self {
@@ -58,9 +64,7 @@ pub enum TesterConfig {
     },
     /// Fendermint tester — subnets come from the config file, issuers from
     /// the scenario file.
-    Fendermint {
-        setup: FendermintSetup,
-    },
+    Fendermint { setup: FendermintSetup },
 }
 
 // ── Fendermint-specific setup types ────────────────────────────────────
@@ -356,9 +360,9 @@ pub fn build_slash_entries<D: crate::db::DatabaseCore>(
         .map_err(|e| EasyTesterError::runtime(format!("db read failed: {e}")))?;
     let mut entries: Vec<crate::slash::SlashSignatureEntry> = Vec::new();
     for spec in specs {
-        let owner = validators
-            .get(&spec.owner)
-            .ok_or_else(|| EasyTesterError::runtime(format!("unknown validator '{}'", spec.owner)))?;
+        let owner = validators.get(&spec.owner).ok_or_else(|| {
+            EasyTesterError::runtime(format!("unknown validator '{}'", spec.owner))
+        })?;
         let record = db
             .get_ue_collaterals_txn(&txn, subnet_id)
             .map_err(|e| EasyTesterError::runtime(format!("db read failed: {e}")))?
@@ -390,7 +394,10 @@ pub fn build_slash_entries<D: crate::db::DatabaseCore>(
                 entry.signatures.extend(signatures);
                 entry.signatures.sort_by_key(|(index, _)| *index);
             }
-            None => entries.push(crate::slash::SlashSignatureEntry::new(record.outpoint, signatures)),
+            None => entries.push(crate::slash::SlashSignatureEntry::new(
+                record.outpoint,
+                signatures,
+            )),
         }
     }
     entries.sort_by_key(|e| (e.txid, e.vout));

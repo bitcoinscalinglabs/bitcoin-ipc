@@ -259,6 +259,9 @@ pub fn sign_slash(
     Ok((index, signature_from_bytes(&signature.serialize())))
 }
 
+/// A slash pre-signature with the index of its key in the sorted keys of the configuration.
+pub type SlashPreSignature = (u16, Signature64);
+
 /// Splits the pre-signatures of the output into the valid ones and the indexes of the others,
 /// with the total power of the valid signers in the configuration the output names.
 pub fn check_slash_signatures(
@@ -267,7 +270,7 @@ pub fn check_slash_signatures(
     outpoint: OutPoint,
     value: Amount,
     signatures: &[(u16, Signature64)],
-) -> Result<(Vec<(u16, Signature64)>, Vec<u16>, u64), CollateralError> {
+) -> Result<(Vec<SlashPreSignature>, Vec<u16>, u64), CollateralError> {
     let keys = script.configuration.sorted_keys();
     let digest = slash_sighash(secp, script, outpoint, value)?;
     let mut valid = Vec::new();
@@ -298,7 +301,7 @@ pub fn resolve_slash_signatures(
     outpoint: OutPoint,
     value: Amount,
     signatures: &[Signature64],
-) -> Result<(Vec<(u16, Signature64)>, u64, usize), CollateralError> {
+) -> Result<(Vec<SlashPreSignature>, u64, usize), CollateralError> {
     let keys = script.configuration.sorted_keys();
     let msg = Message::from_digest(slash_sighash(secp, script, outpoint, value)?);
     let mut resolved: Vec<(u16, Signature64)> = Vec::new();

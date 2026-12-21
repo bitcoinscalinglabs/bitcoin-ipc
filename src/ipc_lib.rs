@@ -27,7 +27,7 @@ use crate::eth_utils::ETH_ADDR_LEN;
 use crate::multisig;
 use crate::multisig::create_subnet_multisig_address;
 use crate::network;
-use crate::slash::{PostedSlashSignatures, SlashSignatureEntry};
+use crate::slash::{PostedSlashSignatures, SlashPreSignature, SlashSignatureEntry};
 use crate::wallet;
 
 // Temporary prelude module to re-export the necessary types
@@ -3235,7 +3235,7 @@ impl IpcBatchTransferMsg {
         &self,
         db: &D,
         txn: &RoTxn,
-    ) -> Result<Vec<(db::UeCollateral, Vec<(u16, Signature64)>)>, IpcLibError> {
+    ) -> Result<Vec<(db::UeCollateral, Vec<SlashPreSignature>)>, IpcLibError> {
         let mut newly = Vec::new();
         for entry in &self.slash_signatures {
             let checked = check_slash_entry(db, txn, self.subnet_id, entry)?;

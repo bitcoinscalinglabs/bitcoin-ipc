@@ -141,10 +141,12 @@ fn run_scenario<T: Tester>(
         match cmd {
             ScenarioCommand::Block { height } => {
                 if height < working_height {
-                    return Err(annotate(EasyTesterError::runtime("Scenario blocks cannot be decreasing")));
+                    return Err(annotate(EasyTesterError::runtime(
+                        "Scenario blocks cannot be decreasing",
+                    )));
                 }
                 for h in working_height..height {
-                    tester.exec_mine_block(h).map_err(&annotate)?;
+                    tester.exec_mine_block(h).map_err(annotate)?;
                 }
                 working_height = height;
             }
@@ -159,13 +161,15 @@ fn run_scenario<T: Tester>(
                 collateral_sats,
                 raw,
             } => {
-                tester.exec_join_subnet(
-                    working_height,
-                    &subnet_name,
-                    &validator_name,
-                    collateral_sats,
-                    raw,
-                ).map_err(annotate)?;
+                tester
+                    .exec_join_subnet(
+                        working_height,
+                        &subnet_name,
+                        &validator_name,
+                        collateral_sats,
+                        raw,
+                    )
+                    .map_err(annotate)?;
             }
             ScenarioCommand::JoinUe {
                 subnet_name,
@@ -182,13 +186,15 @@ fn run_scenario<T: Tester>(
                 amount_sats,
                 raw,
             } => {
-                tester.exec_stake_subnet(
-                    working_height,
-                    &subnet_name,
-                    &validator_name,
-                    amount_sats,
-                    raw,
-                ).map_err(annotate)?;
+                tester
+                    .exec_stake_subnet(
+                        working_height,
+                        &subnet_name,
+                        &validator_name,
+                        amount_sats,
+                        raw,
+                    )
+                    .map_err(annotate)?;
             }
             ScenarioCommand::Unstake {
                 subnet_name,
@@ -196,13 +202,15 @@ fn run_scenario<T: Tester>(
                 amount_sats,
                 raw,
             } => {
-                tester.exec_unstake_subnet(
-                    working_height,
-                    &subnet_name,
-                    &validator_name,
-                    amount_sats,
-                    raw,
-                ).map_err(annotate)?;
+                tester
+                    .exec_unstake_subnet(
+                        working_height,
+                        &subnet_name,
+                        &validator_name,
+                        amount_sats,
+                        raw,
+                    )
+                    .map_err(annotate)?;
             }
             ScenarioCommand::UnstakeUe {
                 subnet_name,
@@ -242,27 +250,33 @@ fn run_scenario<T: Tester>(
                 symbol,
                 initial_supply,
             } => {
-                tester.exec_register_token(
-                    working_height,
-                    &subnet_name,
-                    &name,
-                    &symbol,
-                    initial_supply,
-                ).map_err(annotate)?;
+                tester
+                    .exec_register_token(
+                        working_height,
+                        &subnet_name,
+                        &name,
+                        &symbol,
+                        initial_supply,
+                    )
+                    .map_err(annotate)?;
             }
             ScenarioCommand::MintToken {
                 subnet_name,
                 token_name,
                 amount,
             } => {
-                tester.exec_mint_token(working_height, &subnet_name, &token_name, amount).map_err(annotate)?;
+                tester
+                    .exec_mint_token(working_height, &subnet_name, &token_name, amount)
+                    .map_err(annotate)?;
             }
             ScenarioCommand::BurnToken {
                 subnet_name,
                 token_name,
                 amount,
             } => {
-                tester.exec_burn_token(working_height, &subnet_name, &token_name, amount).map_err(annotate)?;
+                tester
+                    .exec_burn_token(working_height, &subnet_name, &token_name, amount)
+                    .map_err(annotate)?;
             }
             ScenarioCommand::Wait { seconds } => {
                 println!("line {line_no}: Waiting {seconds} seconds...");
@@ -292,16 +306,20 @@ fn run_scenario<T: Tester>(
                 token_name,
                 amount,
             } => {
-                tester.exec_erc_transfer(
-                    working_height,
-                    &src_subnet,
-                    &dst_subnet,
-                    &token_name,
-                    amount,
-                ).map_err(annotate)?;
+                tester
+                    .exec_erc_transfer(
+                        working_height,
+                        &src_subnet,
+                        &dst_subnet,
+                        &token_name,
+                        amount,
+                    )
+                    .map_err(annotate)?;
             }
             ScenarioCommand::OutputRead { db, args } => {
-                tester.exec_output_read(working_height, db, &args).map_err(annotate)?;
+                tester
+                    .exec_output_read(working_height, db, &args)
+                    .map_err(annotate)?;
             }
             ScenarioCommand::OutputExpect {
                 target,

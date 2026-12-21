@@ -157,7 +157,6 @@ impl CollateralScript {
             .control_block(&(leaf.clone(), LeafVersion::TapScript))
             .ok_or(CollateralError::TaprootBuilderNotFinalizable)
     }
-
 }
 
 /// The configurations a `join-ue` may name, with their numbers (an error in epoch 0).
@@ -647,9 +646,9 @@ pub fn refuse_excess_power<D: DatabaseCore>(
             continue;
         }
         let value = values.entry(record.pubkey).or_insert(Amount::ZERO);
-        *value = value.checked_add(record.value).ok_or_else(|| {
-            IpcValidateError::InvalidMsg("collateral value overflow".to_string())
-        })?;
+        *value = value
+            .checked_add(record.value)
+            .ok_or_else(|| IpcValidateError::InvalidMsg("collateral value overflow".to_string()))?;
     }
     let mut total: Power = 0;
     for value in values.values() {

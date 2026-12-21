@@ -1,9 +1,4 @@
-use std::{
-    fs::OpenOptions,
-    io::Write,
-    path::PathBuf,
-    process::Command,
-};
+use std::{fs::OpenOptions, io::Write, path::PathBuf, process::Command};
 
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -20,7 +15,11 @@ pub struct ProviderClient {
 
 impl ProviderClient {
     pub fn new(url: String, auth_token: String, log_file: Option<PathBuf>) -> Self {
-        Self { url, auth_token, log_file }
+        Self {
+            url,
+            auth_token,
+            log_file,
+        }
     }
 
     fn log(&self, msg: &str) {
@@ -48,10 +47,14 @@ impl ProviderClient {
         let out = Command::new("curl")
             .args([
                 "-s",
-                "-X", "POST",
-                "-H", &format!("Authorization: Bearer {}", self.auth_token),
-                "-H", "Content-Type: application/json",
-                "-d", &body,
+                "-X",
+                "POST",
+                "-H",
+                &format!("Authorization: Bearer {}", self.auth_token),
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                &body,
                 &self.url,
             ])
             .output()
@@ -70,9 +73,7 @@ impl ProviderClient {
         self.log(&format!("{method} response: {} bytes", text.len()));
 
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-            EasyTesterError::runtime(format!(
-                "invalid JSON from provider: {e}\nBody: {text}"
-            ))
+            EasyTesterError::runtime(format!("invalid JSON from provider: {e}\nBody: {text}"))
         })?;
 
         if let Some(err_obj) = value.get("error") {
@@ -84,9 +85,7 @@ impl ProviderClient {
         }
 
         let result = value.get("result").ok_or_else(|| {
-            EasyTesterError::runtime(format!(
-                "provider response missing 'result' field: {text}"
-            ))
+            EasyTesterError::runtime(format!("provider response missing 'result' field: {text}"))
         })?;
 
         serde_json::from_value(result.clone()).map_err(|e| {

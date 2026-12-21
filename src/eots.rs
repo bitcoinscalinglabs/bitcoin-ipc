@@ -328,7 +328,7 @@ impl NonceTree {
     /// The tree whose lowest layer is `hashes`: leaf hashes, or the roots of aligned subtrees.
     fn from_hashes(hashes: Vec<[u8; 32]>) -> Self {
         let mut layers = vec![hashes];
-        while layers.last().map_or(false, |l| l.len() > 1) {
+        while layers.last().is_some_and(|l| l.len() > 1) {
             let prev = layers.last().unwrap();
             let next = prev
                 .chunks_exact(2)

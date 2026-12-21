@@ -598,33 +598,6 @@ pub fn rotation(f: &EpochZeroFixture, number: u64) -> IpcCheckpointSubnetMsg {
     msg
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::{eth_utils::evm_address_to_delegated_fvm, ipc_lib::L1_DELEGATED_NAMESPACE};
-
-    use super::*;
-
-    #[test]
-    fn generate_keypairs_for_testing() {
-        let keypairs = generate_keypairs(2);
-
-        for keypair in keypairs.iter() {
-            let (x_only, _parity) = keypair.x_only_public_key();
-            let addr = alloy_primitives::Address::from_raw_public_key(
-                &keypair.public_key().serialize_uncompressed()[1..],
-            );
-
-            println!(
-                "SK = {}\nXPK = {}\nADDR = {}\nFIL = {}\n",
-                keypair.secret_key().display_secret(),
-                x_only,
-                addr,
-                evm_address_to_delegated_fvm(&addr, L1_DELEGATED_NAMESPACE),
-            );
-        }
-    }
-}
-
 const ADDRESSES: [&str; 3] = [
     "bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n",
     "bcrt1qgtzpfqlfkz4nhkpvz2enqtucm2pzhdvlssxnss",
@@ -651,4 +624,31 @@ pub fn arb_xonly() -> impl Strategy<Value = XOnlyPublicKey> {
 /// A positive amount of at most the 21 million bitcoin supply
 pub fn arb_amount() -> impl Strategy<Value = Amount> {
     (1u64..21_000_000 * 100_000_000).prop_map(Amount::from_sat)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{eth_utils::evm_address_to_delegated_fvm, ipc_lib::L1_DELEGATED_NAMESPACE};
+
+    use super::*;
+
+    #[test]
+    fn generate_keypairs_for_testing() {
+        let keypairs = generate_keypairs(2);
+
+        for keypair in keypairs.iter() {
+            let (x_only, _parity) = keypair.x_only_public_key();
+            let addr = alloy_primitives::Address::from_raw_public_key(
+                &keypair.public_key().serialize_uncompressed()[1..],
+            );
+
+            println!(
+                "SK = {}\nXPK = {}\nADDR = {}\nFIL = {}\n",
+                keypair.secret_key().display_secret(),
+                x_only,
+                addr,
+                evm_address_to_delegated_fvm(&addr, L1_DELEGATED_NAMESPACE),
+            );
+        }
+    }
 }

@@ -850,8 +850,8 @@ pub fn verify_schnorr_bytes(
     digest: [u8; 32],
     key: &bitcoin::XOnlyPublicKey,
 ) -> Result<(), String> {
-    let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(signature)
-        .map_err(|e| e.to_string())?;
+    let signature =
+        bitcoin::secp256k1::schnorr::Signature::from_slice(signature).map_err(|e| e.to_string())?;
     bitcoin::secp256k1::Secp256k1::verification_only()
         .verify_schnorr(
             &signature,
@@ -1203,14 +1203,17 @@ mod tests {
         reveal_spending.input.push(spend.input[0].clone());
         // The reveal transaction is at height 10. The commit transaction is at height 7 when it
         // is not among the transactions of the reveal transaction's Bitcoin block.
-        let cases: Vec<(
-            &str,
-            &Transaction,
+        // Name, reveal transaction, transactions of its Bitcoin block, transactions of the other
+        // Bitcoin blocks by height, whether the output is spent, Bitcoin heights looked up.
+        type Case<'a> = (
+            &'a str,
+            &'a Transaction,
             Vec<Transaction>,
             Vec<(u64, Vec<Transaction>)>,
             bool,
             Vec<u64>,
-        )> = vec![
+        );
+        let cases: Vec<Case> = vec![
             (
                 "another input of the reveal transaction",
                 &reveal_spending,

@@ -1282,7 +1282,10 @@ fn test_parallel_signing_and_spending() {
     assert_eq!(sigs2.len(), 2, "Second signer should sign both inputs");
 
     let posted = |key: usize, sigs: &Vec<bitcoin::secp256k1::schnorr::Signature>| {
-        (committee_pubkeys[key].0, sigs.iter().copied().map(Some).collect::<Vec<_>>())
+        (
+            committee_pubkeys[key].0,
+            sigs.iter().copied().map(Some).collect::<Vec<_>>(),
+        )
     };
 
     // Create a fresh PSBT and manually add all signatures
@@ -1871,7 +1874,16 @@ fn finalize_from_sigs_counts_valid_signatures_up_to_the_threshold() {
     };
     let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
     let psbt = construct_spend_psbt(
-        &secp, &subnet_id, &keys, 3, &address, &[utxo], false, &[tx_out], &fee_rate, 0,
+        &secp,
+        &subnet_id,
+        &keys,
+        3,
+        &address,
+        &[utxo],
+        false,
+        &[tx_out],
+        &fee_rate,
+        0,
     )
     .unwrap();
     let posted = |i: usize| {
@@ -1891,7 +1903,10 @@ fn finalize_from_sigs_counts_valid_signatures_up_to_the_threshold() {
     ];
     match finalize_spend_psbt_from_sigs(&secp, &psbt, &signatures) {
         Err(MultisigError::SignaturesMissing(missing)) => assert_eq!(missing, vec![(0, 2, 3)]),
-        other => panic!("expected missing signatures, got {:?}", other.map(|tx| tx.compute_txid())),
+        other => panic!(
+            "expected missing signatures, got {:?}",
+            other.map(|tx| tx.compute_txid())
+        ),
     }
 
     // the valid signature of key 3 after its invalid one reaches the threshold

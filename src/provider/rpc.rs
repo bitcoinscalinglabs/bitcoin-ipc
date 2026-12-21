@@ -2417,7 +2417,7 @@ pub async fn get_rewarded_collaterals(
                 RpcError::InternalError(format!(
                 "Error getting boundaries for snapshot {}. Is the server configured correctly?: {}",
                 params.snapshot,
-                e.to_string()
+                e
             ))
             })?;
 

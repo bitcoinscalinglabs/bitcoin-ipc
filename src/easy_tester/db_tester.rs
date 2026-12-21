@@ -13,8 +13,8 @@ use crate::{
     easy_tester::{
         error::EasyTesterError,
         model::{
-            build_create_subnet_msg, create_rand_blockhash, create_rand_txid,
-            JoinUeSpec, OutputDb, OutputExpectTarget, SetupSpec, ValidatorSpec,
+            build_create_subnet_msg, create_rand_blockhash, create_rand_txid, JoinUeSpec, OutputDb,
+            OutputExpectTarget, SetupSpec, ValidatorSpec,
         },
         reveal::{merge_reveals, reshape_reveal, RevealShape},
         tester::Tester,
@@ -23,8 +23,8 @@ use crate::{
     eth_utils,
     ipc_lib::{
         CheckpointSigner, IpcCheckpointSubnetMsg, IpcCreateSubnetMsg, IpcCrossSubnetErcTransfer,
-        IpcErcSupplyAdjustment, IpcErcTokenRegistration, IpcJoinSubnetMsg, IpcLibError,
-        IpcMessage, IpcStakeCollateralMsg, IpcUnstakeCollateralMsg, IpcValidate,
+        IpcErcSupplyAdjustment, IpcErcTokenRegistration, IpcJoinSubnetMsg, IpcLibError, IpcMessage,
+        IpcStakeCollateralMsg, IpcUnstakeCollateralMsg, IpcValidate,
     },
     rewards::{RewardConfig, RewardTracker},
     SubnetId,
@@ -861,8 +861,9 @@ impl DbTester {
             EasyTesterError::runtime(format!("token '{}' not registered", token_name))
         })?;
 
-        let delta = alloy_primitives::I256::try_from(amount)
-            .map_err(|e| EasyTesterError::runtime(format!("mint amount too large for I256: {e}")))?;
+        let delta = alloy_primitives::I256::try_from(amount).map_err(|e| {
+            EasyTesterError::runtime(format!("mint amount too large for I256: {e}"))
+        })?;
 
         let ems = IpcErcSupplyAdjustment {
             home_token_address: reg.home_token_address,
@@ -873,7 +874,10 @@ impl DbTester {
             .or_default()
             .push(ems);
 
-        info!("Queued mint for token '{}' on subnet '{}', amount={}", token_name, subnet_name, amount);
+        info!(
+            "Queued mint for token '{}' on subnet '{}', amount={}",
+            token_name, subnet_name, amount
+        );
         Ok(())
     }
 
@@ -889,10 +893,12 @@ impl DbTester {
             EasyTesterError::runtime(format!("token '{}' not registered", token_name))
         })?;
 
-        let pos = alloy_primitives::I256::try_from(amount)
-            .map_err(|e| EasyTesterError::runtime(format!("burn amount too large for I256: {e}")))?;
-        let delta = pos.checked_neg()
-            .ok_or_else(|| EasyTesterError::runtime("burn amount overflow (I256::MIN)".to_string()))?;
+        let pos = alloy_primitives::I256::try_from(amount).map_err(|e| {
+            EasyTesterError::runtime(format!("burn amount too large for I256: {e}"))
+        })?;
+        let delta = pos.checked_neg().ok_or_else(|| {
+            EasyTesterError::runtime("burn amount overflow (I256::MIN)".to_string())
+        })?;
 
         let ems = IpcErcSupplyAdjustment {
             home_token_address: reg.home_token_address,
@@ -903,7 +909,10 @@ impl DbTester {
             .or_default()
             .push(ems);
 
-        info!("Queued burn for token '{}' on subnet '{}', amount={}", token_name, subnet_name, amount);
+        info!(
+            "Queued burn for token '{}' on subnet '{}', amount={}",
+            token_name, subnet_name, amount
+        );
         Ok(())
     }
 
@@ -1113,7 +1122,10 @@ impl Tester for DbTester {
                 .pending_erc_transfers
                 .remove(subnet_name)
                 .unwrap_or_default();
-            let presigns = self.pending_presigns.remove(subnet_name).unwrap_or_default();
+            let presigns = self
+                .pending_presigns
+                .remove(subnet_name)
+                .unwrap_or_default();
 
             let subnet_id = self.resolve_subnet_id(subnet_name)?;
             let slash_signatures = super::model::build_slash_entries(
@@ -1503,8 +1515,9 @@ impl Tester for DbTester {
             match parts.as_slice() {
                 ["balance"] => {
                     use crate::easy_tester::model::parse_u256_allow_underscores;
-                    let expected = parse_u256_allow_underscores(expected_value)
-                        .map_err(|e| EasyTesterError::runtime(format!("balance must be numeric: {e}")))?;
+                    let expected = parse_u256_allow_underscores(expected_value).map_err(|e| {
+                        EasyTesterError::runtime(format!("balance must be numeric: {e}"))
+                    })?;
                     if balance != expected {
                         return Err(EasyTesterError::runtime(format!(
                             "EXPECT failed (line {}): result.balance expected {}, got {}",
@@ -1598,8 +1611,7 @@ impl Tester for DbTester {
                         last.msgs.len()
                     ))
                 })?;
-                let got =
-                    Self::msg_field_value(msg, field).map_err(|e| EasyTesterError::runtime(e))?;
+                let got = Self::msg_field_value(msg, field).map_err(EasyTesterError::runtime)?;
 
                 let values_match = match (got.parse::<u64>(), expected_value.parse::<u64>()) {
                     (Ok(a), Ok(b)) => a == b,

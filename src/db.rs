@@ -73,7 +73,7 @@ fn subnet_state_key(subnet_id: SubnetId) -> String {
 }
 
 fn all_subnets_prefix() -> String {
-    format!("{SUBNET_STATE_KEY}")
+    SUBNET_STATE_KEY.to_string()
 }
 
 fn subnet_genesis_info_key(subnet_id: SubnetId) -> String {
@@ -228,7 +228,10 @@ fn eots_commitments_prefix(subnet_id: SubnetId, pk_eots: &XOnlyPublicKey) -> Str
 }
 
 fn eots_commitment_key(subnet_id: SubnetId, pk_eots: &XOnlyPublicKey, start: u64) -> String {
-    format!("{EOTS_COMMITMENTS_KEY}:{}:{}:{:020}", subnet_id, pk_eots, start)
+    format!(
+        "{EOTS_COMMITMENTS_KEY}:{}:{}:{:020}",
+        subnet_id, pk_eots, start
+    )
 }
 
 fn eots_commitments_subnet_prefix(subnet_id: SubnetId) -> String {
@@ -1784,7 +1787,7 @@ impl DatabaseCore for HeedDb {
             let previous = match subnet_state.committee_number.checked_sub(1) {
                 Some(number) => self
                     .committee_db
-                    .get(&txn, &committee_key(subnet_state.id, number))?,
+                    .get(txn, &committee_key(subnet_state.id, number))?,
                 None => None,
             };
             if previous.is_some_and(|c| &c.multisig_address == multisig_address) {
@@ -2551,7 +2554,10 @@ impl DatabaseCore for HeedDb {
         Ok(db.get(txn, &key)?)
     }
 
-    fn get_all_slash_presigs(&self, subnet_id: SubnetId) -> Result<Vec<SlashPresigRecord>, DbError> {
+    fn get_all_slash_presigs(
+        &self,
+        subnet_id: SubnetId,
+    ) -> Result<Vec<SlashPresigRecord>, DbError> {
         let txn = self.env.read_txn()?;
         self.get_all_slash_presigs_txn(&txn, subnet_id)
     }

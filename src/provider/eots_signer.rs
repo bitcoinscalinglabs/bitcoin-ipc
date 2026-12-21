@@ -630,7 +630,7 @@ mod tests {
         std::fs::remove_file(&files.seed).unwrap();
         assert!(files.load().is_err(), "a key file without its seed file");
         assert!(files.load_or_create().is_err());
-        assert_eq!(read_hex32(&files.seed).is_ok(), false, "no new seed");
+        assert!(read_hex32(&files.seed).is_err(), "no new seed");
     }
 
     #[test]
@@ -1258,7 +1258,7 @@ mod tests {
                 for _ in 0..3 {
                     s.spawn(move || {
                         barrier.wait();
-                        EotsSigner::hold_tree(&signer, subnet, commitment).unwrap();
+                        EotsSigner::hold_tree(signer, subnet, commitment).unwrap();
                     });
                 }
                 s.spawn(move || {

@@ -201,7 +201,7 @@ mod tests {
             "no-permission.sk",
             &hex::encode(secret(2).secret_bytes()),
         );
-        std::fs::set_permissions(&no_permission, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&no_permission, std::fs::Permissions::from_mode(0o0)).unwrap();
         assert_eq!(
             std::fs::read(&no_permission).unwrap_err().kind(),
             ErrorKind::PermissionDenied

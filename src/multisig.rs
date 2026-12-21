@@ -98,7 +98,9 @@ pub fn parse_multisig_script(script: &bitcoin::Script) -> Option<(Vec<WeightedKe
 
     let (first, rest) = ops.split_first()?;
     let (body, end) = rest.split_at(rest.len().checked_sub(2)?);
-    if num(first) != Some(0) || body.len() % 7 != 0 || !is_op(&end[1], opcodes::all::OP_GREATERTHANOREQUAL)
+    if num(first) != Some(0)
+        || body.len() % 7 != 0
+        || !is_op(&end[1], opcodes::all::OP_GREATERTHANOREQUAL)
     {
         return None;
     }
@@ -116,7 +118,8 @@ pub fn parse_multisig_script(script: &bitcoin::Script) -> Option<(Vec<WeightedKe
         })
         .collect::<Option<Vec<_>>>()?;
     // Only the exact script of these keys and threshold, in ascending key order
-    (create_multisig_script(&keys, threshold).ok()?.as_script() == script).then_some((keys, threshold))
+    (create_multisig_script(&keys, threshold).ok()?.as_script() == script)
+        .then_some((keys, threshold))
 }
 
 /// Creates an unspendable script that includes the subnet id
@@ -821,6 +824,12 @@ pub fn signer_of(
         .map(|(i, _)| i)
 }
 
+/// A key with its signature per input of the spend, `None` where the key has none.
+pub type KeySignatures = (
+    XOnlyPublicKey,
+    Vec<Option<bitcoin::secp256k1::schnorr::Signature>>,
+);
+
 /// The posted signatures grouped by key: each signature goes to the key of its input's leaf
 /// (`tap_scripts`) for which it verifies, at its input's position, the first one per input and
 /// key. One entry per key, `None` where the key has no signature. A signature that verifies for no
@@ -829,13 +838,7 @@ pub fn signers_of_spend_psbt(
     secp: &Secp256k1<All>,
     psbt: &bitcoin::Psbt,
     signatures: &[Vec<Option<bitcoin::secp256k1::schnorr::Signature>>],
-) -> Result<
-    Vec<(
-        XOnlyPublicKey,
-        Vec<Option<bitcoin::secp256k1::schnorr::Signature>>,
-    )>,
-    MultisigError,
-> {
+) -> Result<Vec<KeySignatures>, MultisigError> {
     let leaves = leaf_sighashes(psbt)?;
     let mut signers: Vec<(XOnlyPublicKey, Vec<_>)> = Vec::new();
     for sigs in signatures {
@@ -871,7 +874,10 @@ pub fn signers_of_spend_psbt(
 pub fn finalize_spend_psbt_from_sigs(
     secp: &Secp256k1<All>,
     psbt: &bitcoin::Psbt,
-    signatures: &[(XOnlyPublicKey, Vec<Option<bitcoin::secp256k1::schnorr::Signature>>)],
+    signatures: &[(
+        XOnlyPublicKey,
+        Vec<Option<bitcoin::secp256k1::schnorr::Signature>>,
+    )],
 ) -> Result<Transaction, MultisigError> {
     let leaves = leaf_sighashes(psbt)?;
 
@@ -884,7 +890,8 @@ pub fn finalize_spend_psbt_from_sigs(
             })?;
         let (keys, threshold, msg) = &leaves[input_index];
 
-        let mut counted: Vec<Option<bitcoin::secp256k1::schnorr::Signature>> = vec![None; keys.len()];
+        let mut counted: Vec<Option<bitcoin::secp256k1::schnorr::Signature>> =
+            vec![None; keys.len()];
         for (key, sigs) in signatures {
             let (Some(position), Some(Some(sig))) = (
                 keys.iter().position(|(k, _)| k == key),

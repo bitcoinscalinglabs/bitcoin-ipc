@@ -20,8 +20,8 @@ use crate::{
     easy_tester::{
         error::EasyTesterError,
         model::{
-            build_create_subnet_msg, JoinUeSpec, OutputDb, OutputExpectTarget,
-            parse_u256_allow_underscores, SetupSpec, ValidatorSpec,
+            build_create_subnet_msg, parse_u256_allow_underscores, JoinUeSpec, OutputDb,
+            OutputExpectTarget, SetupSpec, ValidatorSpec,
         },
         provider_client::ProviderClient,
         reveal::{merge_reveals, reshape_reveal, RevealShape},
@@ -31,11 +31,11 @@ use crate::{
     eth_utils::eth_addr_from_x_only_pubkey,
     ipc_lib::{
         IpcCheckpointSubnetMsg, IpcCrossSubnetErcTransfer, IpcErcSupplyAdjustment,
-        IpcErcTokenRegistration, IpcJoinSubnetMsg, IpcStakeCollateralMsg,
-        IpcUnstakeCollateralMsg,
+        IpcErcTokenRegistration, IpcJoinSubnetMsg, IpcStakeCollateralMsg, IpcUnstakeCollateralMsg,
     },
+    network,
     provider::rpc::{DevMultisignPsbtParams, DevMultisignPsbtResponse},
-    SubnetId, network, WATCHONLY_WALLET_SUFFIX,
+    SubnetId, WATCHONLY_WALLET_SUFFIX,
 };
 
 /// A reveal that carries no message, its commit submitted: for the rebuilt reveals
@@ -259,6 +259,7 @@ fn write_hex32(
 
 // ── helper: write .env file ───────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn write_env(
     path: &std::path::Path,
     provider_port: u16,
@@ -548,8 +549,9 @@ impl MonitorTester {
                 "ulimit -n 65536 2>/dev/null; exec bitcoind -datadir={} -daemon=0",
                 datadir.display()
             );
-            let bitcoind_log_stderr = bitcoind_log.try_clone()
-                .map_err(|e| EasyTesterError::runtime(format!("failed to clone bitcoind log fd: {e}")))?;
+            let bitcoind_log_stderr = bitcoind_log.try_clone().map_err(|e| {
+                EasyTesterError::runtime(format!("failed to clone bitcoind log fd: {e}"))
+            })?;
             let bitcoind = Command::new("sh")
                 .args(["-c", &bitcoind_cmd])
                 .stdout(Stdio::from(bitcoind_log))
@@ -717,8 +719,7 @@ impl MonitorTester {
         let mut validator_provider_urls = HashMap::new();
         let mut provider_pids = Vec::new();
         for (name, pid, port) in &started.providers {
-            validator_provider_urls
-                .insert(name.clone(), format!("http://127.0.0.1:{port}/api"));
+            validator_provider_urls.insert(name.clone(), format!("http://127.0.0.1:{port}/api"));
             provider_pids.push(*pid);
         }
         let default_provider_url = validator_provider_urls
@@ -829,7 +830,12 @@ impl MonitorTester {
         committee: &crate::db::SubnetCommittee,
     ) -> Result<String, EasyTesterError> {
         for cv in &committee.validators {
-            if let Some(v) = self.setup.validators.values().find(|v| v.pubkey == cv.pubkey) {
+            if let Some(v) = self
+                .setup
+                .validators
+                .values()
+                .find(|v| v.pubkey == cv.pubkey)
+            {
                 if self.validator_provider_urls.contains_key(&v.name) {
                     return Ok(v.name.clone());
                 }
@@ -906,11 +912,12 @@ impl MonitorTester {
         Req: serde::Serialize,
         Resp: serde::de::DeserializeOwned,
     {
-        let url = self.validator_provider_urls.get(validator_name).ok_or_else(|| {
-            EasyTesterError::runtime(format!(
-                "no provider for validator '{validator_name}'"
-            ))
-        })?;
+        let url = self
+            .validator_provider_urls
+            .get(validator_name)
+            .ok_or_else(|| {
+                EasyTesterError::runtime(format!("no provider for validator '{validator_name}'"))
+            })?;
         self.rpc_call_to(url, method, params)
     }
 
@@ -940,9 +947,12 @@ impl MonitorTester {
         }
         // Suppress logging for high-frequency polling calls to keep rpc_client.log readable.
         let silent = matches!(method, "getconfirmedcount");
-        let log_file = if silent { None } else { Some(self.log_dir.join("rpc_client.log")) };
-        ProviderClient::new(url.to_string(), AUTH_TOKEN.to_string(), log_file)
-            .call(method, params)
+        let log_file = if silent {
+            None
+        } else {
+            Some(self.log_dir.join("rpc_client.log"))
+        };
+        ProviderClient::new(url.to_string(), AUTH_TOKEN.to_string(), log_file).call(method, params)
     }
 
     /// Poll provider's `getconfirmedcount` until it reaches `target_height`.
@@ -997,6 +1007,7 @@ impl MonitorTester {
     ///
     /// With `submit_batch` the provider submits the checkpoint and its batch transfer reveal
     /// together; without it the reveal is returned and the caller submits it.
+    #[allow(clippy::too_many_arguments)]
     fn do_checkpoint_malicious(
         &mut self,
         subnet_name: &str,
@@ -1669,7 +1680,10 @@ impl Tester for MonitorTester {
                 .pending_erc_transfers
                 .remove(subnet_name)
                 .unwrap_or_default();
-            let presigns = self.pending_presigns.remove(subnet_name).unwrap_or_default();
+            let presigns = self
+                .pending_presigns
+                .remove(subnet_name)
+                .unwrap_or_default();
             let slash_signatures = super::model::build_slash_entries(
                 &self.open_db()?,
                 subnet_id,
@@ -1801,10 +1815,12 @@ impl Tester for MonitorTester {
         })?;
         let addr = *addr;
 
-        let pos = alloy_primitives::I256::try_from(amount)
-            .map_err(|e| EasyTesterError::runtime(format!("burn amount too large for I256: {e}")))?;
-        let delta = pos.checked_neg()
-            .ok_or_else(|| EasyTesterError::runtime("burn amount overflow (I256::MIN)".to_string()))?;
+        let pos = alloy_primitives::I256::try_from(amount).map_err(|e| {
+            EasyTesterError::runtime(format!("burn amount too large for I256: {e}"))
+        })?;
+        let delta = pos.checked_neg().ok_or_else(|| {
+            EasyTesterError::runtime("burn amount overflow (I256::MIN)".to_string())
+        })?;
 
         self.pending_supply_adjustments
             .entry(subnet_name.to_string())
@@ -1895,7 +1911,10 @@ impl Tester for MonitorTester {
                 for h in 1..=self.current_block {
                     let batch: Vec<RootnetMsgValue> = self.rpc_call(
                         "getrootnetmessages",
-                        SubnetBlockParam { subnet_id, block_height: h },
+                        SubnetBlockParam {
+                            subnet_id,
+                            block_height: h,
+                        },
                     )?;
                     msgs.extend(batch);
                 }
@@ -2212,10 +2231,14 @@ fn rootnet_msg_field(msg: &RootnetMsgValue, field: &str) -> Result<String, EasyT
         "nonce" => Ok(msg.nonce.to_string()),
         "tokenName" => json_nested_field(msg.registration.as_ref(), "name", "tokenName"),
         "tokenSymbol" => json_nested_field(msg.registration.as_ref(), "symbol", "tokenSymbol"),
-        "tokenDecimals" => json_nested_field(msg.registration.as_ref(), "decimals", "tokenDecimals"),
+        "tokenDecimals" => {
+            json_nested_field(msg.registration.as_ref(), "decimals", "tokenDecimals")
+        }
         "token" => json_nested_field(msg.registration.as_ref(), "home_token_address", "token"),
         "amount" => json_nested_field(msg.msg.as_ref(), "amount", "amount"),
-        other => Err(EasyTesterError::runtime(format!("unknown rootnet_msg field '{other}'"))),
+        other => Err(EasyTesterError::runtime(format!(
+            "unknown rootnet_msg field '{other}'"
+        ))),
     }
 }
 
@@ -2225,11 +2248,11 @@ fn json_nested_field(
     key: &str,
     display_field: &str,
 ) -> Result<String, EasyTesterError> {
-    let val = obj
-        .and_then(|v| v.get(key))
-        .ok_or_else(|| {
-            EasyTesterError::runtime(format!("field '{display_field}' not present in this message"))
-        })?;
+    let val = obj.and_then(|v| v.get(key)).ok_or_else(|| {
+        EasyTesterError::runtime(format!(
+            "field '{display_field}' not present in this message"
+        ))
+    })?;
     Ok(match val {
         serde_json::Value::String(s) => {
             // U256 and similar types serialize as "0x..." hex strings; convert to decimal.

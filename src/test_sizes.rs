@@ -106,7 +106,7 @@ fn calc_checkpoint_size(
     let transfers: Vec<IpcCrossSubnetTransfer> = (0..n_transfers)
         .map(|i| {
             let dest_subnet = &destination_subnets[i % n_destination_subnets];
-            let mut transfer = create_rand_ipc_cross_subnet_transfer(&dest_subnet, None);
+            let mut transfer = create_rand_ipc_cross_subnet_transfer(dest_subnet, None);
             transfer.subnet_multisig_address = Some(dest_subnet.committee.multisig_address.clone());
             transfer
         })

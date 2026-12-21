@@ -39,8 +39,7 @@ fn test_ue_collateral(subnet_id: SubnetId) -> UeCollateral {
         pk_eots: generate_xonly_pubkeys(1)[0],
         committee_number: 0,
         ip: "127.0.0.1:8080".parse().unwrap(),
-        backup_address: Address::from_str("bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n").unwrap(),
         join_txid: create_rand_txid(),
         spent: false,
     }
@@ -537,8 +536,7 @@ fn test_subnet_committee_join_validator() {
         subnet_address: create_rand_eth_addr(),
         power: 10,
         collateral: Amount::from_sat(1_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8000".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -548,8 +546,7 @@ fn test_subnet_committee_join_validator() {
         subnet_address: create_rand_eth_addr(),
         power: 15,
         collateral: Amount::from_sat(2_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8001".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -574,8 +571,7 @@ fn test_subnet_committee_join_validator() {
         subnet_address: create_rand_eth_addr(),
         power: 20,
         collateral: Amount::from_sat(3_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8002".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -621,8 +617,7 @@ fn test_subnet_state_rotation() {
         subnet_address: create_rand_eth_addr(),
         power: 10,
         collateral: Amount::from_sat(1_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8000".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -632,8 +627,7 @@ fn test_subnet_state_rotation() {
         subnet_address: create_rand_eth_addr(),
         power: 15,
         collateral: Amount::from_sat(2_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8001".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -647,8 +641,7 @@ fn test_subnet_state_rotation() {
         subnet_address: create_rand_eth_addr(),
         power: 20,
         collateral: Amount::from_sat(3_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8002".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -750,8 +743,7 @@ fn test_different_power_different_multisig() {
         subnet_address: create_rand_eth_addr(),
         power: 10, // Power of 10 for first set
         collateral: Amount::from_sat(1_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8000".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -761,8 +753,7 @@ fn test_different_power_different_multisig() {
         subnet_address: create_rand_eth_addr(),
         power: 15, // Power of 15 for first set
         collateral: Amount::from_sat(1_500_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8001".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -773,8 +764,7 @@ fn test_different_power_different_multisig() {
         subnet_address: create_rand_eth_addr(),
         power: 20, // Power of 20 for second set
         collateral: Amount::from_sat(1_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8000".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -784,8 +774,7 @@ fn test_different_power_different_multisig() {
         subnet_address: create_rand_eth_addr(),
         power: 25, // Power of 25 for second set
         collateral: Amount::from_sat(2_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8001".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -831,8 +820,7 @@ fn test_committee_modify_validator() {
         subnet_address: create_rand_eth_addr(),
         power: 10,
         collateral: Amount::from_sat(1_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8000".parse().unwrap(),
         join_txid: Txid::all_zeros(),
     };
@@ -843,8 +831,7 @@ fn test_committee_modify_validator() {
         subnet_address: create_rand_eth_addr(),
         power: 15,
         collateral: Amount::from_sat(2_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8001".parse().unwrap(),
         join_txid: Txid::all_zeros(),
     };
@@ -908,8 +895,7 @@ fn test_committee_join_new_validator() {
         subnet_address: create_rand_eth_addr(),
         power: 10,
         collateral: Amount::from_sat(1_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8000".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -931,8 +917,7 @@ fn test_committee_join_new_validator() {
         subnet_address: create_rand_eth_addr(),
         power: 15,
         collateral: Amount::from_sat(2_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8001".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -970,8 +955,7 @@ fn test_stake_change_configuration_number() {
         subnet_address: create_rand_eth_addr(),
         power: 10, // Power of 10 for first set
         collateral: Amount::from_sat(1_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8000".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -981,8 +965,7 @@ fn test_stake_change_configuration_number() {
         subnet_address: create_rand_eth_addr(),
         power: 15,
         collateral: Amount::from_sat(2_000_000),
-        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd")
-            .unwrap(),
+        backup_address: Address::from_str("bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd").unwrap(),
         ip: "127.0.0.1:8001".parse().unwrap(),
         join_txid: create_rand_txid(),
     };
@@ -1481,7 +1464,6 @@ async fn whitelist_configuration_threshold_does_not_grow_with_unused_whitelist_k
     assert!(config.keys.iter().all(|(_, power)| *power == 1));
     assert_eq!(config.threshold, 3); // floor(2 * 4 / 3) + 1
 }
-
 
 fn active_configuration(db: &HeedDb, id: SubnetId) {
     create(db, id);

@@ -1,11 +1,15 @@
-use std::{collections::{HashMap, HashSet}, fs, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::easy_tester::reveal::RevealShape;
 use crate::easy_tester::{
     error::EasyTesterError,
     model::{
         generate_validator, normalize_numeric_literal, parse_u16_allow_underscores,
-        parse_u64_allow_underscores, parse_u256_allow_underscores, FendermintIssuer,
+        parse_u256_allow_underscores, parse_u64_allow_underscores, FendermintIssuer,
         FendermintSetup, FendermintSubnet, JoinUeSpec, OutputDb, OutputExpectTarget,
         ParsedFendermintTest, ParsedTest, ScenarioCommand, SetupSpec, SubnetSpec, TesterConfig,
     },
@@ -42,7 +46,7 @@ impl SetupBuilder {
 
     fn finalize(
         self,
-        path: &PathBuf,
+        path: &Path,
         line_no: usize,
         original_line: &str,
         setup: &mut SetupSpec,
@@ -52,7 +56,7 @@ impl SetupBuilder {
             SetupBuilder::Validator { name } => {
                 if setup.validators.contains_key(&name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         line_no,
                         format!("duplicate validator name '{name}'"),
                         original_line,
@@ -71,7 +75,7 @@ impl SetupBuilder {
             } => {
                 if setup.subnets.contains_key(&name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         line_no,
                         format!("duplicate subnet name '{name}'"),
                         original_line,
@@ -80,7 +84,7 @@ impl SetupBuilder {
 
                 let Some(whitelist_names) = whitelist_names else {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         line_no,
                         format!("subnet '{name}' missing required field 'whitelist'"),
                         original_line,
@@ -88,7 +92,7 @@ impl SetupBuilder {
                 };
                 let Some(min_validators) = min_validators else {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         line_no,
                         format!("subnet '{name}' missing required field 'min'"),
                         original_line,
@@ -97,7 +101,7 @@ impl SetupBuilder {
 
                 if min_validators == 0 {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         line_no,
                         format!("subnet '{name}' min must be at least 1"),
                         original_line,
@@ -106,7 +110,7 @@ impl SetupBuilder {
 
                 if whitelist_names.len() < usize::from(min_validators) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         line_no,
                         format!(
                             "subnet '{name}' whitelist must have at least {min_validators} entries (got {})",
@@ -120,7 +124,7 @@ impl SetupBuilder {
                 for vname in &whitelist_names {
                     if !unique.insert(vname.clone()) {
                         return Err(EasyTesterError::parse(
-                            path.clone(),
+                            path,
                             line_no,
                             format!("subnet '{name}' whitelist contains duplicate '{vname}'"),
                             original_line,
@@ -128,7 +132,7 @@ impl SetupBuilder {
                     }
                     if !setup.validators.contains_key(vname) {
                         return Err(EasyTesterError::parse(
-                            path.clone(),
+                            path,
                             line_no,
                             format!(
                                 "subnet '{name}' whitelist references unknown validator '{vname}' (validators must be declared earlier in setup)"
@@ -140,7 +144,7 @@ impl SetupBuilder {
 
                 if whitelist_names.len() < min_validators as usize {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         line_no,
                         format!(
                             "subnet '{name}' whitelist size ({}) is less than min ({min_validators})",
@@ -667,7 +671,12 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                         ));
                     }
                     let amount = parse_u256_allow_underscores(tokens[3]).map_err(|e| {
-                        EasyTesterError::parse(path.clone(), line_no, format!("invalid amount: {e}"), original_line)
+                        EasyTesterError::parse(
+                            path.clone(),
+                            line_no,
+                            format!("invalid amount: {e}"),
+                            original_line,
+                        )
                     })?;
                     scenario_entries.push(ScenarioEntry {
                         line_no,
@@ -690,7 +699,12 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                         ));
                     }
                     let amount = parse_u256_allow_underscores(tokens[3]).map_err(|e| {
-                        EasyTesterError::parse(path.clone(), line_no, format!("invalid amount: {e}"), original_line)
+                        EasyTesterError::parse(
+                            path.clone(),
+                            line_no,
+                            format!("invalid amount: {e}"),
+                            original_line,
+                        )
                     })?;
                     scenario_entries.push(ScenarioEntry {
                         line_no,
@@ -713,7 +727,12 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                         ));
                     }
                     let amount = parse_u256_allow_underscores(tokens[4]).map_err(|e| {
-                        EasyTesterError::parse(path.clone(), line_no, format!("invalid amount: {e}"), original_line)
+                        EasyTesterError::parse(
+                            path.clone(),
+                            line_no,
+                            format!("invalid amount: {e}"),
+                            original_line,
+                        )
                     })?;
                     scenario_entries.push(ScenarioEntry {
                         line_no,
@@ -817,7 +836,7 @@ struct ScenarioEntry {
 }
 
 fn validate_scenario(
-    path: &PathBuf,
+    path: &Path,
     setup: &SetupSpec,
     scenario: &[ScenarioEntry],
 ) -> Result<(), EasyTesterError> {
@@ -832,7 +851,7 @@ fn validate_scenario(
                 if let Some(prev) = last_block_height {
                     if *height <= prev {
                         return Err(EasyTesterError::parse(
-                            path.clone(),
+                            path,
                             entry.line_no,
                             format!(
                                 "block heights must be strictly increasing (previous {}, got {})",
@@ -848,7 +867,7 @@ fn validate_scenario(
             ScenarioCommand::Create { subnet_name, .. } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -856,7 +875,7 @@ fn validate_scenario(
                 }
                 if !setup.subnets.contains_key(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' was not declared in setup"),
                         &entry.text,
@@ -864,7 +883,7 @@ fn validate_scenario(
                 }
                 if created_subnets.contains(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' is created more than once"),
                         &entry.text,
@@ -880,7 +899,7 @@ fn validate_scenario(
             } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -888,7 +907,7 @@ fn validate_scenario(
                 }
                 if !setup.subnets.contains_key(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' was not declared in setup"),
                         &entry.text,
@@ -896,7 +915,7 @@ fn validate_scenario(
                 }
                 if !setup.validators.contains_key(validator_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("validator '{validator_name}' was not declared in setup"),
                         &entry.text,
@@ -904,7 +923,7 @@ fn validate_scenario(
                 }
                 if !created_subnets.contains(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' must be created before join"),
                         &entry.text,
@@ -912,7 +931,7 @@ fn validate_scenario(
                 }
                 if *collateral_sats == 0 {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "collateral must be greater than 0",
                         &entry.text,
@@ -924,7 +943,7 @@ fn validate_scenario(
             } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -932,7 +951,7 @@ fn validate_scenario(
                 }
                 if !setup.subnets.contains_key(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' was not declared in setup"),
                         &entry.text,
@@ -940,7 +959,7 @@ fn validate_scenario(
                 }
                 if !created_subnets.contains(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' must be created before join-ue"),
                         &entry.text,
@@ -950,7 +969,7 @@ fn validate_scenario(
                     if let Some(subnet_name) = &join.subnet_name {
                         if !created_subnets.contains(subnet_name) {
                             return Err(EasyTesterError::parse(
-                                path.clone(),
+                                path,
                                 entry.line_no,
                                 format!("subnet '{subnet_name}' must be created before join-ue"),
                                 &entry.text,
@@ -960,7 +979,7 @@ fn validate_scenario(
                     let validator_name = &join.validator_name;
                     if !setup.validators.contains_key(validator_name) {
                         return Err(EasyTesterError::parse(
-                            path.clone(),
+                            path,
                             entry.line_no,
                             format!("validator '{validator_name}' was not declared in setup"),
                             &entry.text,
@@ -968,7 +987,7 @@ fn validate_scenario(
                     }
                     if join.collateral_sats == 0 {
                         return Err(EasyTesterError::parse(
-                            path.clone(),
+                            path,
                             entry.line_no,
                             "collateral must be greater than 0",
                             &entry.text,
@@ -976,7 +995,7 @@ fn validate_scenario(
                     }
                     if join.timeout == 0 {
                         return Err(EasyTesterError::parse(
-                            path.clone(),
+                            path,
                             entry.line_no,
                             "timeout must be a block height greater than 0",
                             &entry.text,
@@ -992,7 +1011,7 @@ fn validate_scenario(
             } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1000,7 +1019,7 @@ fn validate_scenario(
                 }
                 if !setup.subnets.contains_key(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' was not declared in setup"),
                         &entry.text,
@@ -1008,7 +1027,7 @@ fn validate_scenario(
                 }
                 if !setup.validators.contains_key(validator_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("validator '{validator_name}' was not declared in setup"),
                         &entry.text,
@@ -1016,7 +1035,7 @@ fn validate_scenario(
                 }
                 if !created_subnets.contains(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' must be created before stake"),
                         &entry.text,
@@ -1024,7 +1043,7 @@ fn validate_scenario(
                 }
                 if *amount_sats == 0 {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "amount must be greater than 0",
                         &entry.text,
@@ -1039,7 +1058,7 @@ fn validate_scenario(
             } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1047,7 +1066,7 @@ fn validate_scenario(
                 }
                 if !setup.subnets.contains_key(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' was not declared in setup"),
                         &entry.text,
@@ -1055,7 +1074,7 @@ fn validate_scenario(
                 }
                 if !setup.validators.contains_key(validator_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("validator '{validator_name}' was not declared in setup"),
                         &entry.text,
@@ -1063,7 +1082,7 @@ fn validate_scenario(
                 }
                 if !created_subnets.contains(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' must be created before unstake"),
                         &entry.text,
@@ -1071,7 +1090,7 @@ fn validate_scenario(
                 }
                 if *amount_sats == 0 {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "amount must be greater than 0",
                         &entry.text,
@@ -1086,7 +1105,7 @@ fn validate_scenario(
             } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1094,7 +1113,7 @@ fn validate_scenario(
                 }
                 if !setup.subnets.contains_key(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' was not declared in setup"),
                         &entry.text,
@@ -1103,7 +1122,7 @@ fn validate_scenario(
                 for name in std::iter::once(owner).chain(signers.iter()) {
                     if !setup.validators.contains_key(name) {
                         return Err(EasyTesterError::parse(
-                            path.clone(),
+                            path,
                             entry.line_no,
                             format!("validator '{name}' was not declared in setup"),
                             &entry.text,
@@ -1117,7 +1136,7 @@ fn validate_scenario(
             } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1125,7 +1144,7 @@ fn validate_scenario(
                 }
                 if !setup.subnets.contains_key(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' was not declared in setup"),
                         &entry.text,
@@ -1133,7 +1152,7 @@ fn validate_scenario(
                 }
                 if !setup.validators.contains_key(validator_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("validator '{validator_name}' was not declared in setup"),
                         &entry.text,
@@ -1141,7 +1160,7 @@ fn validate_scenario(
                 }
                 if !created_subnets.contains(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' must be created before unstake-ue"),
                         &entry.text,
@@ -1152,7 +1171,7 @@ fn validate_scenario(
             ScenarioCommand::Deposit { amount_sats, .. } => {
                 if *amount_sats == 0 {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "deposit amount must be greater than 0",
                         &entry.text,
@@ -1162,7 +1181,7 @@ fn validate_scenario(
             ScenarioCommand::Checkpoint { subnets, .. } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1171,7 +1190,7 @@ fn validate_scenario(
                 for subnet_name in subnets {
                     if !setup.subnets.contains_key(subnet_name) {
                         return Err(EasyTesterError::parse(
-                            path.clone(),
+                            path,
                             entry.line_no,
                             format!("subnet '{subnet_name}' was not declared in setup"),
                             &entry.text,
@@ -1179,7 +1198,7 @@ fn validate_scenario(
                     }
                     if !created_subnets.contains(subnet_name) {
                         return Err(EasyTesterError::parse(
-                            path.clone(),
+                            path,
                             entry.line_no,
                             format!("subnet '{subnet_name}' must be created before checkpoint"),
                             &entry.text,
@@ -1190,7 +1209,7 @@ fn validate_scenario(
             ScenarioCommand::RegisterToken { subnet_name, .. } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1198,7 +1217,7 @@ fn validate_scenario(
                 }
                 if !created_subnets.contains(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' must be created before register_token"),
                         &entry.text,
@@ -1209,7 +1228,7 @@ fn validate_scenario(
             | ScenarioCommand::BurnToken { subnet_name, .. } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1217,7 +1236,7 @@ fn validate_scenario(
                 }
                 if !created_subnets.contains(subnet_name) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{subnet_name}' must be created before mint/burn"),
                         &entry.text,
@@ -1231,7 +1250,7 @@ fn validate_scenario(
             } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1239,7 +1258,7 @@ fn validate_scenario(
                 }
                 if !created_subnets.contains(src_subnet) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{src_subnet}' must be created before erc_transfer"),
                         &entry.text,
@@ -1247,7 +1266,7 @@ fn validate_scenario(
                 }
                 if !created_subnets.contains(dst_subnet) {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         format!("subnet '{dst_subnet}' must be created before erc_transfer"),
                         &entry.text,
@@ -1257,7 +1276,7 @@ fn validate_scenario(
             ScenarioCommand::OutputRead { db, args } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1282,7 +1301,7 @@ fn validate_scenario(
                         };
                         let subnet_name = args.get(subnet_arg_index).ok_or_else(|| {
                             EasyTesterError::parse(
-                                path.clone(),
+                                path,
                                 entry.line_no,
                                 "missing subnet name argument",
                                 &entry.text,
@@ -1291,7 +1310,7 @@ fn validate_scenario(
 
                         if !setup.subnets.contains_key(subnet_name) {
                             return Err(EasyTesterError::parse(
-                                path.clone(),
+                                path,
                                 entry.line_no,
                                 format!("subnet '{subnet_name}' was not declared in setup"),
                                 &entry.text,
@@ -1300,7 +1319,7 @@ fn validate_scenario(
 
                         if !created_subnets.contains(subnet_name) {
                             return Err(EasyTesterError::parse(
-                                path.clone(),
+                                path,
                                 entry.line_no,
                                 format!("subnet '{subnet_name}' must be created before read"),
                                 &entry.text,
@@ -1309,9 +1328,9 @@ fn validate_scenario(
                     }
                     OutputDb::RewardResults => {}
                     OutputDb::RootnetMsgs | OutputDb::TokenBalance => {
-                        let subnet_name = args.get(0).ok_or_else(|| {
+                        let subnet_name = args.first().ok_or_else(|| {
                             EasyTesterError::parse(
-                                path.clone(),
+                                path,
                                 entry.line_no,
                                 "missing subnet name argument",
                                 &entry.text,
@@ -1319,7 +1338,7 @@ fn validate_scenario(
                         })?;
                         if !created_subnets.contains(subnet_name) {
                             return Err(EasyTesterError::parse(
-                                path.clone(),
+                                path,
                                 entry.line_no,
                                 format!("subnet '{subnet_name}' must be created before read"),
                                 &entry.text,
@@ -1338,7 +1357,7 @@ fn validate_scenario(
             } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "must set 'block <height>' before actions",
                         &entry.text,
@@ -1359,7 +1378,7 @@ fn validate_scenario(
                 );
                 if !valid_precursor {
                     return Err(EasyTesterError::parse(
-                        path.clone(),
+                        path,
                         entry.line_no,
                         "expect is only supported after a 'read' command",
                         &entry.text,
@@ -1373,7 +1392,7 @@ fn validate_scenario(
 }
 
 fn parse_output_expect(
-    path: &PathBuf,
+    path: &Path,
     line_no: usize,
     original_line: &str,
     tokens: &[&str],
@@ -1381,7 +1400,7 @@ fn parse_output_expect(
     // Examples:
     // expect result.rewards_list.validator1 = 100_000 sats
     // expect result.total_rewarded_collateral = 1_000 sats
-    let err = |msg: String| EasyTesterError::parse(path.clone(), line_no, msg, original_line);
+    let err = |msg: String| EasyTesterError::parse(path, line_no, msg, original_line);
 
     if tokens.len() < 3 {
         return Err(err("expected: expect <lhs> = <sats> [sats]".to_string()));
@@ -1425,7 +1444,7 @@ fn parse_output_expect(
 
     let rhs_tokens = &flat[(eq_pos + 1)..];
     let rhs_str = rhs_tokens
-        .get(0)
+        .first()
         .ok_or_else(|| err("missing rhs value".to_string()))?
         .to_string();
 
@@ -1501,13 +1520,13 @@ fn parse_output_db(s: &str) -> Result<OutputDb, String> {
 }
 
 fn validate_output_args(
-    path: &PathBuf,
+    path: &Path,
     line_no: usize,
     original_line: &str,
     db: OutputDb,
     args: &[String],
 ) -> Result<(), EasyTesterError> {
-    let err = |msg: &str| EasyTesterError::parse(path.clone(), line_no, msg, original_line);
+    let err = |msg: &str| EasyTesterError::parse(path, line_no, msg, original_line);
 
     match db {
         OutputDb::Subnet | OutputDb::SubnetGenesis => {
@@ -1522,7 +1541,7 @@ fn validate_output_args(
                 ));
             }
             parse_u64_allow_underscores(&args[1])
-                .map_err(|e| EasyTesterError::parse(path.clone(), line_no, e, original_line))?;
+                .map_err(|e| EasyTesterError::parse(path, line_no, e, original_line))?;
         }
         OutputDb::StakeChanges => {
             if args.len() != 2 {
@@ -1531,7 +1550,7 @@ fn validate_output_args(
                 ));
             }
             parse_u64_allow_underscores(&args[1])
-                .map_err(|e| EasyTesterError::parse(path.clone(), line_no, e, original_line))?;
+                .map_err(|e| EasyTesterError::parse(path, line_no, e, original_line))?;
         }
         OutputDb::KillRequests => {
             if args.len() != 2 {
@@ -1540,7 +1559,7 @@ fn validate_output_args(
                 ));
             }
             parse_u64_allow_underscores(&args[1])
-                .map_err(|e| EasyTesterError::parse(path.clone(), line_no, e, original_line))?;
+                .map_err(|e| EasyTesterError::parse(path, line_no, e, original_line))?;
         }
         OutputDb::RewardCandidates => {
             if args.len() != 2 {
@@ -1549,14 +1568,14 @@ fn validate_output_args(
                 ));
             }
             parse_u64_allow_underscores(&args[0])
-                .map_err(|e| EasyTesterError::parse(path.clone(), line_no, e, original_line))?;
+                .map_err(|e| EasyTesterError::parse(path, line_no, e, original_line))?;
         }
         OutputDb::RewardResults => {
             if args.len() != 1 {
                 return Err(err("expected: read reward_results <snapshot>"));
             }
             parse_u64_allow_underscores(&args[0])
-                .map_err(|e| EasyTesterError::parse(path.clone(), line_no, e, original_line))?;
+                .map_err(|e| EasyTesterError::parse(path, line_no, e, original_line))?;
         }
         OutputDb::RootnetMsgs => {
             if args.len() != 1 {
@@ -1570,7 +1589,9 @@ fn validate_output_args(
         }
         OutputDb::TokenMetadata => {
             if args.len() != 2 {
-                return Err(err("expected: read token_metadata <subnetName> <tokenName>"));
+                return Err(err(
+                    "expected: read token_metadata <subnetName> <tokenName>",
+                ));
             }
         }
         OutputDb::Validators => {
@@ -1634,7 +1655,10 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
             "tester" => {
                 if tokens.len() != 2 {
                     return Err(EasyTesterError::parse(
-                        path.clone(), line_no, "tester requires exactly one argument", original_line,
+                        path.clone(),
+                        line_no,
+                        "tester requires exactly one argument",
+                        original_line,
                     ));
                 }
                 tester_type = Some(tokens[1].to_string());
@@ -1643,25 +1667,24 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
             | "provider_log_level" => {
                 if tokens.len() != 2 {
                     return Err(EasyTesterError::parse(
-                        path.clone(), line_no,
+                        path.clone(),
+                        line_no,
                         format!("{} requires exactly one argument", tokens[0]),
                         original_line,
                     ));
                 }
                 match tokens[0] {
                     "activation_height" => {
-                        activation_height = Some(
-                            parse_u64_allow_underscores(tokens[1]).map_err(|e| {
+                        activation_height =
+                            Some(parse_u64_allow_underscores(tokens[1]).map_err(|e| {
                                 EasyTesterError::parse(path.clone(), line_no, e, original_line)
-                            })?,
-                        );
+                            })?);
                     }
                     "snapshot_length" => {
-                        snapshot_length = Some(
-                            parse_u64_allow_underscores(tokens[1]).map_err(|e| {
+                        snapshot_length =
+                            Some(parse_u64_allow_underscores(tokens[1]).map_err(|e| {
                                 EasyTesterError::parse(path.clone(), line_no, e, original_line)
-                            })?,
-                        );
+                            })?);
                     }
                     "monitor_log_level" => monitor_log_level = Some(tokens[1].to_string()),
                     "provider_log_level" => provider_log_level = Some(tokens[1].to_string()),
@@ -1671,8 +1694,10 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
             "docker_container" => {
                 if tokens.len() != 2 {
                     return Err(EasyTesterError::parse(
-                        path.clone(), line_no,
-                        "docker_container requires exactly one argument", original_line,
+                        path.clone(),
+                        line_no,
+                        "docker_container requires exactly one argument",
+                        original_line,
                     ));
                 }
                 fm_docker_container = tokens[1].to_string();
@@ -1680,8 +1705,10 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
             "print_ipc_queries" => {
                 if tokens.len() != 2 {
                     return Err(EasyTesterError::parse(
-                        path.clone(), line_no,
-                        "print_ipc_queries requires exactly one argument (on|off)", original_line,
+                        path.clone(),
+                        line_no,
+                        "print_ipc_queries requires exactly one argument (on|off)",
+                        original_line,
                     ));
                 }
                 fm_print_queries = match tokens[1] {
@@ -1689,7 +1716,8 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
                     "off" => false,
                     other => {
                         return Err(EasyTesterError::parse(
-                            path.clone(), line_no,
+                            path.clone(),
+                            line_no,
                             format!("print_ipc_queries value must be 'on' or 'off', got '{other}'"),
                             original_line,
                         ));
@@ -1700,7 +1728,8 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
                 // subnet1 <subnet_id> <eth_rpc_url> <provider_url>
                 if tokens.len() != 4 {
                     return Err(EasyTesterError::parse(
-                        path.clone(), line_no,
+                        path.clone(),
+                        line_no,
                         "subnet syntax: <name> <subnet_id> <eth_rpc_url> <provider_url>",
                         original_line,
                     ));
@@ -1708,17 +1737,22 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
                 let sname = tokens[0].to_string();
                 if fm_subnets.contains_key(&sname) {
                     return Err(EasyTesterError::parse(
-                        path.clone(), line_no,
-                        format!("duplicate subnet '{sname}'"), original_line,
+                        path.clone(),
+                        line_no,
+                        format!("duplicate subnet '{sname}'"),
+                        original_line,
                     ));
                 }
                 fm_subnet_order.push(sname.clone());
-                fm_subnets.insert(sname.clone(), FendermintSubnet {
-                    name: sname,
-                    subnet_id: tokens[1].to_string(),
-                    eth_rpc_url: tokens[2].to_string(),
-                    provider_url: tokens[3].to_string(),
-                });
+                fm_subnets.insert(
+                    sname.clone(),
+                    FendermintSubnet {
+                        name: sname,
+                        subnet_id: tokens[1].to_string(),
+                        eth_rpc_url: tokens[2].to_string(),
+                        provider_url: tokens[3].to_string(),
+                    },
+                );
             }
             other => {
                 return Err(EasyTesterError::parse(
@@ -1933,14 +1967,13 @@ pub fn parse_fendermint_test_file(
 }
 
 fn parse_fendermint_scenario_command(
-    path: &PathBuf,
+    path: &Path,
     line_no: usize,
     original_line: &str,
     tokens: &[&str],
     setup: &FendermintSetup,
 ) -> Result<ScenarioCommand, EasyTesterError> {
-    let err =
-        |msg: &str| EasyTesterError::parse(path.clone(), line_no, msg, original_line);
+    let err = |msg: &str| EasyTesterError::parse(path, line_no, msg, original_line);
 
     match tokens[0] {
         // NOPs: block, checkpoint, create, join, stake, unstake
@@ -1971,7 +2004,7 @@ fn parse_fendermint_scenario_command(
             }
             let initial_supply = parse_u256_allow_underscores(tokens[5]).map_err(|e| {
                 EasyTesterError::parse(
-                    path.clone(),
+                    path,
                     line_no,
                     format!("invalid initial_supply: {e}"),
                     original_line,
@@ -1989,15 +2022,12 @@ fn parse_fendermint_scenario_command(
         // mint_token <subnet> <token_name> <amount>
         "mint_token" => {
             if tokens.len() != 4 {
-                return Err(err("mint_token syntax: mint_token <subnet> <token_name> <amount>"));
+                return Err(err(
+                    "mint_token syntax: mint_token <subnet> <token_name> <amount>",
+                ));
             }
             let amount = parse_u256_allow_underscores(tokens[3]).map_err(|e| {
-                EasyTesterError::parse(
-                    path.clone(),
-                    line_no,
-                    format!("invalid amount: {e}"),
-                    original_line,
-                )
+                EasyTesterError::parse(path, line_no, format!("invalid amount: {e}"), original_line)
             })?;
             Ok(ScenarioCommand::MintToken {
                 subnet_name: tokens[1].to_string(),
@@ -2009,15 +2039,12 @@ fn parse_fendermint_scenario_command(
         // burn_token <subnet> <token_name> <amount>
         "burn_token" => {
             if tokens.len() != 4 {
-                return Err(err("burn_token syntax: burn_token <subnet> <token_name> <amount>"));
+                return Err(err(
+                    "burn_token syntax: burn_token <subnet> <token_name> <amount>",
+                ));
             }
             let amount = parse_u256_allow_underscores(tokens[3]).map_err(|e| {
-                EasyTesterError::parse(
-                    path.clone(),
-                    line_no,
-                    format!("invalid amount: {e}"),
-                    original_line,
-                )
+                EasyTesterError::parse(path, line_no, format!("invalid amount: {e}"), original_line)
             })?;
             Ok(ScenarioCommand::BurnToken {
                 subnet_name: tokens[1].to_string(),
@@ -2032,7 +2059,12 @@ fn parse_fendermint_scenario_command(
                 return Err(err("wait syntax: wait <seconds>"));
             }
             let seconds = parse_u64_allow_underscores(tokens[1]).map_err(|e| {
-                EasyTesterError::parse(path.clone(), line_no, format!("invalid seconds: {e}"), original_line)
+                EasyTesterError::parse(
+                    path,
+                    line_no,
+                    format!("invalid seconds: {e}"),
+                    original_line,
+                )
             })?;
             Ok(ScenarioCommand::Wait { seconds })
         }
@@ -2040,18 +2072,24 @@ fn parse_fendermint_scenario_command(
         // deposit <subnet> <address_name> <amount_sats>
         "deposit" => {
             if tokens.len() != 4 {
-                return Err(err("deposit syntax: deposit <subnet> <address_name> <amount_sats>"));
+                return Err(err(
+                    "deposit syntax: deposit <subnet> <address_name> <amount_sats>",
+                ));
             }
             let subnet_name = tokens[1].to_string();
             if !setup.subnets.contains_key(&subnet_name) {
-                return Err(err(&format!("subnet '{subnet_name}' not declared in setup")));
+                return Err(err(&format!(
+                    "subnet '{subnet_name}' not declared in setup"
+                )));
             }
             let address_name = tokens[2].to_string();
             if !setup.issuers.contains_key(&address_name) {
-                return Err(err(&format!("address '{address_name}' not declared as issuer in setup")));
+                return Err(err(&format!(
+                    "address '{address_name}' not declared as issuer in setup"
+                )));
             }
             let amount_sats = parse_u64_allow_underscores(tokens[3]).map_err(|e| {
-                EasyTesterError::parse(path.clone(), line_no, format!("invalid amount: {e}"), original_line)
+                EasyTesterError::parse(path, line_no, format!("invalid amount: {e}"), original_line)
             })?;
             Ok(ScenarioCommand::Deposit {
                 subnet_name,
@@ -2079,18 +2117,17 @@ fn parse_fendermint_scenario_command(
             let src_actor = tokens[2].to_string();
             let dst_actor = tokens[4].to_string();
             if !setup.issuers.contains_key(&src_actor) {
-                return Err(err(&format!("actor '{src_actor}' not declared as issuer in setup")));
+                return Err(err(&format!(
+                    "actor '{src_actor}' not declared as issuer in setup"
+                )));
             }
             if !setup.issuers.contains_key(&dst_actor) {
-                return Err(err(&format!("actor '{dst_actor}' not declared as issuer in setup")));
+                return Err(err(&format!(
+                    "actor '{dst_actor}' not declared as issuer in setup"
+                )));
             }
             let amount = parse_u256_allow_underscores(tokens[6]).map_err(|e| {
-                EasyTesterError::parse(
-                    path.clone(),
-                    line_no,
-                    format!("invalid amount: {e}"),
-                    original_line,
-                )
+                EasyTesterError::parse(path, line_no, format!("invalid amount: {e}"), original_line)
             })?;
             Ok(ScenarioCommand::ErcTransfer {
                 src_subnet,
@@ -2122,7 +2159,9 @@ fn parse_fendermint_scenario_command(
                     }
                     let actor = tokens[3].to_string();
                     if !setup.issuers.contains_key(&actor) {
-                        return Err(err(&format!("actor '{actor}' not declared as issuer in setup")));
+                        return Err(err(&format!(
+                            "actor '{actor}' not declared as issuer in setup"
+                        )));
                     }
                     Ok(ScenarioCommand::OutputRead {
                         db: OutputDb::TokenBalance,
@@ -2169,7 +2208,7 @@ fn parse_fendermint_scenario_command(
 
             // Standard expect: reuse existing parser
             let (target, expected_value) =
-                parse_output_expect(&path, line_no, original_line, &tokens[1..])?;
+                parse_output_expect(path, line_no, original_line, &tokens[1..])?;
             Ok(ScenarioCommand::OutputExpect {
                 target,
                 expected_value: normalize_numeric_literal(&expected_value),

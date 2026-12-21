@@ -270,6 +270,12 @@ pub struct RewardTracker {
     config: RewardConfig,
 }
 
+impl Default for RewardTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RewardTracker {
     pub fn new() -> Self {
         let config = RewardConfig::new_from_env()

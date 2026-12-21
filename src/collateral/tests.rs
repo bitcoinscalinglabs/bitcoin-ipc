@@ -2632,7 +2632,7 @@ proptest! {
         prop_assert!(IpcJoinUeMsg::from_bytes(&mutated).is_err());
         let mut resized = data.clone();
         if growth >= 0 {
-            resized.extend(std::iter::repeat(0u8).take(growth as usize + 1));
+            resized.extend(std::iter::repeat_n(0u8, growth as usize + 1));
         } else {
             resized.truncate(resized.len() - (-growth) as usize);
         }

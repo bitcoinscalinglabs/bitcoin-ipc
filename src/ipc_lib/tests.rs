@@ -707,8 +707,8 @@ fn a_batch_to_a_destination_bootstrapped_by_an_earlier_input_is_not_credited() {
         let scratch = test_utils::create_test_db();
         save_genesis(&scratch);
         let txn = scratch.read_txn().unwrap();
-        let context = collateral::join_context(&scratch, &txn, destination_id).unwrap();
-        context
+
+        collateral::join_context(&scratch, &txn, destination_id).unwrap()
     };
     let join_ue = IpcJoinUeMsg::new_signed(
         &secp,
@@ -950,7 +950,9 @@ fn create_msg_validity_conditions() {
     assert_eq!(valid.power_of(&Amount::from_sat(2500)).unwrap(), 2);
     assert_eq!(valid.cutoff_height(1000, 3), 1432);
 
-    let rejected: Vec<(&str, Box<dyn Fn(&mut IpcCreateSubnetMsg)>)> = vec![
+    // A change of one field of the message.
+    type FieldChange<'a> = Box<dyn Fn(&mut IpcCreateSubnetMsg) + 'a>;
+    let rejected: Vec<(&str, FieldChange)> = vec![
         (
             "power_unit_exponent",
             Box::new(|m| m.power_unit_exponent = 16),
@@ -4152,13 +4154,13 @@ fn test_i256_supply_adjustment() {
 
     // Mint: balance + positive delta
     let balance_i = I256::try_from(balance).unwrap();
-    let after_mint: U256 = (balance_i + mint_delta).into_raw().into();
+    let after_mint: U256 = (balance_i + mint_delta).into_raw();
     assert_eq!(after_mint, U256::from(1500u64));
 
     // Burn: balance + negative delta
     let after_burn_i = I256::try_from(after_mint).unwrap() + burn_delta;
     assert!(after_burn_i >= I256::ZERO);
-    let after_burn: U256 = after_burn_i.into_raw().into();
+    let after_burn: U256 = after_burn_i.into_raw();
     assert_eq!(after_burn, U256::from(1200u64));
 }
 
@@ -5003,10 +5005,9 @@ fn a_checkpoint_has_at_most_255_destination_subnets() {
     let mut msg = checkpoint_msg(&source, 1, vec![], to_destinations(255));
     msg.validate()
         .expect("255 destination subnets must be valid");
-    let (_, batch_count, _, _) = IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(
-        &msg.make_metadata_tx_out(),
-    )
-    .unwrap();
+    let (_, batch_count, _, _) =
+        IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&msg.make_metadata_tx_out())
+            .unwrap();
     assert_eq!(batch_count, 255);
 
     msg.transfers = to_destinations(256);

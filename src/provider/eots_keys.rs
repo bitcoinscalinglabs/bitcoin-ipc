@@ -386,8 +386,7 @@ mod tests {
             let files = EotsKeyFiles::of_subnet(dir.path(), subnet(n));
             assert_eq!(
                 files.key,
-                dir.path()
-                    .join(format!("eots.{}.sk", hex::encode([n as u8; 20])))
+                dir.path().join(format!("eots.{}.sk", hex::encode([n; 20])))
             );
             assert_eq!(signer.lock().unwrap().key_path(), files.key);
             assert!(files.seed.exists());
@@ -520,7 +519,9 @@ mod tests {
         );
 
         // A new record replaces the earlier one, through a temporary file
-        let later = JoinRecord { pk_eots: pubkey(40) };
+        let later = JoinRecord {
+            pk_eots: pubkey(40),
+        };
         restarted.record_join(subnet(1), &later).unwrap();
         assert_eq!(restarted.join_record(subnet(1)).unwrap(), Some(later));
         assert!(!subnet_file(dir.path(), subnet(1), "join.tmp").exists());

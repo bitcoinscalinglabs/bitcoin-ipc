@@ -200,7 +200,7 @@ impl FendermintTester {
                         &symbol,
                         initial_supply,
                     )
-                    .map_err(&annotate)?;
+                    .map_err(annotate)?;
                 }
                 ScenarioCommand::MintToken {
                     subnet_name,
@@ -208,7 +208,7 @@ impl FendermintTester {
                     amount,
                 } => {
                     self.exec_mint_token(&subnet_name, &token_name, amount)
-                        .map_err(&annotate)?;
+                        .map_err(annotate)?;
                 }
                 ScenarioCommand::BurnToken {
                     subnet_name,
@@ -216,7 +216,7 @@ impl FendermintTester {
                     amount,
                 } => {
                     self.exec_burn_token(&subnet_name, &token_name, amount)
-                        .map_err(&annotate)?;
+                        .map_err(annotate)?;
                 }
                 ScenarioCommand::Deposit {
                     subnet_name,
@@ -225,7 +225,7 @@ impl FendermintTester {
                     ..
                 } => {
                     self.exec_deposit(line_no, &subnet_name, &address_name, amount_sats)
-                        .map_err(&annotate)?;
+                        .map_err(annotate)?;
                 }
                 ScenarioCommand::ErcTransfer {
                     src_subnet,
@@ -253,11 +253,11 @@ impl FendermintTester {
                         &token_name,
                         amount,
                     )
-                    .map_err(&annotate)?;
+                    .map_err(annotate)?;
                 }
                 ScenarioCommand::OutputRead { db, args } => {
                     self.exec_output_read(line_no, db, &args)
-                        .map_err(&annotate)?;
+                        .map_err(annotate)?;
                 }
                 ScenarioCommand::OutputExpect {
                     target,
@@ -272,10 +272,12 @@ impl FendermintTester {
                             }
                             Err(e) if Instant::now() < deadline => {
                                 if let Some((db, ref args)) = self.last_read_args.clone() {
-                                    debug!("expect mismatch, retrying read+expect in {}s... ({})", POLL_INTERVAL_SECS, e);
+                                    debug!(
+                                        "expect mismatch, retrying read+expect in {}s... ({})",
+                                        POLL_INTERVAL_SECS, e
+                                    );
                                     thread::sleep(Duration::from_secs(POLL_INTERVAL_SECS));
-                                    self.exec_output_read(line_no, db, &args)
-                                        .map_err(&annotate)?;
+                                    self.exec_output_read(line_no, db, args).map_err(annotate)?;
                                     continue;
                                 }
                                 return Err(EasyTesterError::runtime(format!(
@@ -302,7 +304,11 @@ impl FendermintTester {
     // related queries that the user wants to observe.
     fn docker_exec_with_print(&self, args: &[&str]) -> Result<String, EasyTesterError> {
         if self.print_queries {
-            println!("IPC query: docker exec {} {}", self.docker_container, args.join(" "));
+            println!(
+                "IPC query: docker exec {} {}",
+                self.docker_container,
+                args.join(" ")
+            );
         }
         docker_exec(&self.docker_container, args)
     }
@@ -343,27 +349,25 @@ impl FendermintTester {
             line_no, token_name, deploy_script
         );
 
-        let output = self.docker_exec_with_print(
-            &[
-                "bash",
-                deploy_script,
-                "--name",
-                token_name,
-                "--symbol",
-                symbol,
-                "--decimals",
-                &DECIMALS.to_string(),
-                "--initial-supply",
-                &raw_supply.to_string(),
-                "--rpc-url",
-                &ds.eth_rpc_url,
-                "--private-key",
-                private_key,
-                "--gateway",
-                &ds.gateway_address,
-                "--broadcast",
-            ],
-        )?;
+        let output = self.docker_exec_with_print(&[
+            "bash",
+            deploy_script,
+            "--name",
+            token_name,
+            "--symbol",
+            symbol,
+            "--decimals",
+            &DECIMALS.to_string(),
+            "--initial-supply",
+            &raw_supply.to_string(),
+            "--rpc-url",
+            &ds.eth_rpc_url,
+            "--private-key",
+            private_key,
+            "--gateway",
+            &ds.gateway_address,
+            "--broadcast",
+        ])?;
 
         let token_address = parse_token_address_from_deploy_output(&output).map_err(|e| {
             EasyTesterError::runtime(format!(
@@ -502,9 +506,7 @@ impl FendermintTester {
             .setup
             .issuers
             .get(address_name)
-            .ok_or_else(|| {
-                EasyTesterError::runtime(format!("address '{address_name}' not found"))
-            })?
+            .ok_or_else(|| EasyTesterError::runtime(format!("address '{address_name}' not found")))?
             .ipc_address;
 
         println!(
@@ -583,26 +585,24 @@ impl FendermintTester {
             amount, token_name, src_actor, src_subnet, dst_actor, dst_subnet, raw_amount
         );
 
-        self.docker_exec_with_print(
-            &[
-                "ipc-cli",
-                "--config-path",
-                IPC_CLI_CONFIG,
-                "cross-msg",
-                "transfer-erc",
-                "--source-subnet",
-                &src_ds.subnet_id,
-                "--destination-subnet",
-                &dst_ds.subnet_id,
-                "--source-address",
-                src_addr,
-                "--destination-address",
-                dst_addr,
-                "--token",
-                &token_addr_on_src,
-                &raw_amount.to_string(),
-            ],
-        )?;
+        self.docker_exec_with_print(&[
+            "ipc-cli",
+            "--config-path",
+            IPC_CLI_CONFIG,
+            "cross-msg",
+            "transfer-erc",
+            "--source-subnet",
+            &src_ds.subnet_id,
+            "--destination-subnet",
+            &dst_ds.subnet_id,
+            "--source-address",
+            src_addr,
+            "--destination-address",
+            dst_addr,
+            "--token",
+            &token_addr_on_src,
+            &raw_amount.to_string(),
+        ])?;
 
         // Eagerly try to cache the wrapped address on dst_subnet
         if dst_subnet != reg.home_subnet {
@@ -669,17 +669,15 @@ impl FendermintTester {
                     }
                 };
 
-                let output = self.docker_exec_with_print(
-                    &[
-                        "cast",
-                        "call",
-                        &token_addr,
-                        "balanceOf(address)(uint256)",
-                        &actor_addr,
-                        "--rpc-url",
-                        &ds.eth_rpc_url,
-                    ],
-                )?;
+                let output = self.docker_exec_with_print(&[
+                    "cast",
+                    "call",
+                    &token_addr,
+                    "balanceOf(address)(uint256)",
+                    actor_addr,
+                    "--rpc-url",
+                    &ds.eth_rpc_url,
+                ])?;
 
                 let balance = parse_u256_from_cast_output(&output).map_err(|e| {
                     EasyTesterError::runtime(format!(
@@ -882,21 +880,19 @@ impl FendermintTester {
             .get(subnet_name)
             .ok_or_else(|| EasyTesterError::runtime(format!("subnet '{subnet_name}' not found")))?;
 
-        let output = self.docker_exec_with_print(
-            &[
-                "ipc-cli",
-                "--config-path",
-                IPC_CLI_CONFIG,
-                "cross-msg",
-                "query-token-metadata",
-                "--subnet",
-                &query_ds.subnet_id,
-                "--home-subnet",
-                &home_ds.subnet_id,
-                "--home-token",
-                &token_reg.home_address,
-            ],
-        )?;
+        let output = self.docker_exec_with_print(&[
+            "ipc-cli",
+            "--config-path",
+            IPC_CLI_CONFIG,
+            "cross-msg",
+            "query-token-metadata",
+            "--subnet",
+            &query_ds.subnet_id,
+            "--home-subnet",
+            &home_ds.subnet_id,
+            "--home-token",
+            &token_reg.home_address,
+        ])?;
 
         parse_metadata_output(&output)
     }

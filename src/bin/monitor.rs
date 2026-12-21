@@ -681,6 +681,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_ipc_msg(
         &mut self,
         txn: &mut RwTxn<'_>,
@@ -1179,8 +1180,11 @@ mod tests {
         }
     }
 
+    /// The key and value of each record of a database, as raw bytes.
+    type RawRecords = Vec<(Vec<u8>, Vec<u8>)>;
+
     /// Every record of every database in `dir`, as raw bytes, by database name
-    fn db_records(dir: &TempDir) -> Vec<(String, Vec<(Vec<u8>, Vec<u8>)>)> {
+    fn db_records(dir: &TempDir) -> Vec<(String, RawRecords)> {
         let env = raw_env(dir);
         let rtxn = env.read_txn().unwrap();
         let main: heed::Database<Str, Bytes> = env.open_database(&rtxn, None).unwrap().unwrap();
