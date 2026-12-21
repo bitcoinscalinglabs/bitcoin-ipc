@@ -51,7 +51,7 @@ The validator, through its provider:
 
 1. A monitor finds the message in output 0, an OP_RETURN with 62 data bytes starting with `IPCSUE`, or in a reveal transaction: an input at any index whose executed leaf holds data that starts with `IPCSUE`. For a reveal transaction, the monitor reads the commit transaction spent by that input and requires join rules 2.1 and 2.3, that output 1 is unspent, that the message decodes, that `signature` verifies under `pubkey` and `nonce_commitment_signature` under the `pk_eots` of the validator's join transaction, and `start ≥ 1`, `count ≥ 1` and `start ≥ start' + count'` for every accepted EOTS nonce commitment `(start', count', root')` of that `pk_eots`. Input 0 and output 1 are then those of the commit transaction.
 2. The monitor requires, in order:
-   1. The subnet exists, and its status is active or to be killed or, for a stake transaction with an EOTS nonce commitment, bootstrapped (epoch 0, with the collateral UTXO naming `C_wlist`). The Bitcoin block is at or above the activation height of the [switch](join.md#activation-of-the-join).
+   1. The subnet exists, and its status is active or to be killed or, for a stake transaction with an EOTS nonce commitment, bootstrapped (epoch 0, with the collateral UTXO naming `C_wlist`).
    2. `pk` is the key of an accepted join transaction of the subnet.
    3. Output 1 is locked under the collateral script of `pk`, the `pk_eots` of that join transaction, `T`, and the current or previous configuration.
    4. The value of the collateral UTXO is `≥ min_validator_stake`, `T < 500,000,000`, and `T` satisfies join rule 2.6.

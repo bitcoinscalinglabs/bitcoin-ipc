@@ -8,7 +8,7 @@ pub const ETH_ADDR_LEN: usize = alloy_primitives::Address::len_bytes();
 // ipc will not be able to parse it back
 pub fn set_fvm_network() {
     use fvm_shared::address::{set_current_network, Network as FvmNetwork};
-    let network = if crate::NETWORK == bitcoin::Network::Bitcoin {
+    let network = if crate::network() == bitcoin::Network::Bitcoin {
         FvmNetwork::Mainnet
     } else {
         FvmNetwork::Testnet

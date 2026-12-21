@@ -21,7 +21,6 @@ Space-separated `key value` lines (no `=`). Stored in `src/easy_tester/testers/`
 | `tester` | `db` \| `monitor` | required |
 | `activation_height` | integer | required for reward commands |
 | `snapshot_length` | integer | required for reward commands |
-| `ue_activation_height` | integer | unilateral exit (`join-ue`) active from this height; omitted = off |
 | `monitor_log_level` | e.g. `debug`, `info` | monitor tester only; defaults to `info` |
 | `provider_log_level` | e.g. `debug`, `info` | monitor tester only; defaults to `info` |
 
@@ -78,7 +77,7 @@ minimum deposit 330 sat).
 | `create <subnet> [@<shape>]` | Create a subnet (uses setup whitelist). With a shape the reveal is rebuilt (see "Reveal shapes"); the name still resolves to the subnet id the reveal names, so `read subnet_genesis` can check whether the monitor accepted it. |
 | `checkpoint <subnet> [<subnet>...] [@<shape>]` | Submit a checkpoint message to Bitcoin (containing all queued join/stake/unstake and token-related requests for that subnet). Several subnets: one checkpoint each, their batch transfers in one reveal transaction; a shape rebuilds that reveal. |
 | `join <subnet> <validator> <collateral_sats> [@raw]` | Queue a join command. `@raw` as for `stake`. |
-| `join-ue <subnet> <[subnet:]validator> <collateral_sats> <timeout_height> [<[subnet:]validator> <collateral_sats> <timeout_height>]... [@<shape>] [@collateral-spent]` | Join with the collateral under the unilateral-exit script, maturing at `timeout_height`, which must satisfy rule 2.6 of the join (its epoch, counted from `H_0` or from the join's block before activation, is `e + 4` to `e + 1003`). Several triples: all the joins in one reveal transaction, in that order, each read from its own input; a triple's `subnet:validator` targets another subnet than the line's. A rejected join is logged, not fatal, so the scenario can check it. Needs `ue_activation_height`. `@collateral-spent` (monitor tester only): a transaction spends each collateral UTXO through the cooperative-exit leaf, signed by the validator and every member of the configuration; it and the commit transactions are mined in block `n`, the reveal transaction goes into block `n + 1`. |
+| `join-ue <subnet> <[subnet:]validator> <collateral_sats> <timeout_height> [<[subnet:]validator> <collateral_sats> <timeout_height>]... [@<shape>] [@collateral-spent]` | Join with the collateral under the unilateral-exit script, maturing at `timeout_height`, which must satisfy rule 2.6 of the join (its epoch, counted from `H_0` or from the join's block before activation, is `e + 4` to `e + 1003`). Several triples: all the joins in one reveal transaction, in that order, each read from its own input; a triple's `subnet:validator` targets another subnet than the line's. A rejected join is logged, not fatal, so the scenario can check it. `@collateral-spent` (monitor tester only): a transaction spends each collateral UTXO through the cooperative-exit leaf, signed by the validator and every member of the configuration; it and the commit transactions are mined in block `n`, the reveal transaction goes into block `n + 1`. |
 | `stake <subnet> <validator> <amount_sats> [@raw]` | Queue a stake-increase command. `@raw` (monitor tester): the transaction is built with the library and the tester's wallet, not by the provider, so that the monitor's own rules decide; a refusal is logged, not fatal. The db tester's joins, stakes and unstakes are always hand-built; with `@raw` a refusal is logged, not fatal. |
 | `unstake <subnet> <validator> <amount_sats> [@raw]` | Queue a stake-decrease command; `@raw` as for `stake`. |
 | `unstake-ue <subnet> <validator>` | The validator's provider spends its matured unilateral-exit collaterals to its backup address (`unstakeue`). A refusal is logged, not fatal. Monitor tester only. |
@@ -88,6 +87,7 @@ minimum deposit 330 sat).
 | `burn_token <subnet> <token> <amount>` | Queue a supply decrease (ETS). |
 | `erc_transfer <src_subnet> <dst_subnet> <token> <amount>` | Queue a cross-subnet ERC20 transfer (ETX). |
 | `wait <seconds>` | Pause execution for a fixed duration. |
+| `deposit <subnet> <validator> <amount_sats> [@other-output]` | Deposit BTC into the subnet for the validator's subnet address (`fundsubnet`). `@other-output` (monitor tester): the deposit transaction is built with the library and the tester's wallet, output 1 paying the wallet's own address. The db tester ignores deposits. |
 | `read rootnet_msgs <subnet>` | Read rootnet messages for the subnet (from all Bitcoin blocks). |
 | `read token_balance <subnet> <token>` | Read and cache the token balance on the subnet. |
 | `read reward_results <snapshot>` | Read reward results for the given snapshot. |
@@ -108,9 +108,8 @@ The monitor tester reads `validators`, `ue_collaterals`, `withdrawals` and `subn
 
 | Scenarios | Tester configs |
 |-----------|----------------|
-| `test_erc_*.txt`, `test_reveal_shapes_batch.txt`, `test_reveal_shapes_create.txt`, `test_rewards.txt`, `test_ue_off.txt` | `testers/db.txt` or `testers/monitor.txt` |
-| `test_ue_activation.txt` | `testers/db-ue-activation-110.txt` or `testers/monitor-ue-activation-110.txt` |
-| `test_ue_exit.txt`, `test_epoch_zero_deposit_release.txt`, `test_ue_collateral_spent_before_reveal.txt` | `testers/monitor-ue.txt` only (the db tester's `deposit` does nothing, and `unstake-ue` and `@collateral-spent` spend real outputs) |
+| `test_erc_*.txt`, `test_reveal_shapes_batch.txt`, `test_reveal_shapes_create.txt`, `test_rewards.txt` | `testers/db.txt` or `testers/monitor.txt` |
+| `test_ue_exit.txt`, `test_epoch_zero_deposit_release.txt`, `test_deposit_output_1.txt`, `test_ue_collateral_spent_before_reveal.txt` | `testers/monitor-ue.txt` only (the db tester's `deposit` does nothing, and `unstake-ue` and `@collateral-spent` spend real outputs) |
 | `test_multisig_join_stake_unstake.txt` | `testers/db-ue.txt` only (collaterals above the regtest supply) |
 | every other `test_*.txt` except `test_fendermint_transfers.txt` | `testers/db-ue.txt` or `testers/monitor-ue.txt` |
 

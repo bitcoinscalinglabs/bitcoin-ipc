@@ -95,21 +95,14 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                 TesterConfig::Db {
                     activation_height,
                     snapshot_length,
-                    ue_activation_height,
                 } => {
-                    let mut tester = DbTester::new(
-                        parsed.setup,
-                        activation_height,
-                        snapshot_length,
-                        ue_activation_height,
-                    )
-                    .await?;
+                    let mut tester =
+                        DbTester::new(parsed.setup, activation_height, snapshot_length).await?;
                     run_scenario(&mut tester, scenario, 1)?;
                 }
                 TesterConfig::Monitor {
                     activation_height,
                     snapshot_length,
-                    ue_activation_height,
                     monitor_log_level,
                     provider_log_level,
                 } => {
@@ -117,7 +110,6 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                         parsed.setup,
                         activation_height,
                         snapshot_length,
-                        ue_activation_height,
                         monitor_log_level,
                         provider_log_level,
                     )
@@ -280,9 +272,16 @@ fn run_scenario<T: Tester>(
                 subnet_name,
                 address_name,
                 amount_sats,
+                other_output,
             } => {
                 tester
-                    .exec_deposit(working_height, &subnet_name, &address_name, amount_sats)
+                    .exec_deposit(
+                        working_height,
+                        &subnet_name,
+                        &address_name,
+                        amount_sats,
+                        other_output,
+                    )
                     .map_err(annotate)?;
             }
             ScenarioCommand::ErcTransfer {

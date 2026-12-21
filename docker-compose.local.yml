@@ -60,8 +60,6 @@ services:
       - FM_DB__MAX_WRITE_BUFFER_SIZE_TO_MAINTAIN
       - FM_DB__DB_WRITE_BUFFER_SIZE
       - FM_DB__MAX_TOTAL_WAL_SIZE
-      # Unilateral exit (join-ue) is on from this Bitcoin block height; the subnet bootstrap scripts need it
-      - UE_ACTIVATION_HEIGHT=${UE_ACTIVATION_HEIGHT:-1}
       # IPC addresses and whitelist (default values, can be overridden from host)
       - IPC_ADDRESS_OF_VALIDATOR_1=${IPC_ADDRESS_OF_VALIDATOR_1:-0x27b60d9f71d6806cca7d5a92b391093fe100f8e8}
       - IPC_ADDRESS_OF_VALIDATOR_2=${IPC_ADDRESS_OF_VALIDATOR_2:-0xd9c4c92ca843a53bff146c79b5d32ca4b9321414}

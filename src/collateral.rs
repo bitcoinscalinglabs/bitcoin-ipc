@@ -30,9 +30,6 @@ pub const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 /// Index of the collateral output in the `join-ue` commit transaction.
 pub const UE_COLLATERAL_VOUT: u32 = 1;
 
-/// Name of the environment variable holding the UE activation height.
-pub const UE_ACTIVATION_HEIGHT_VAR: &str = "UE_ACTIVATION_HEIGHT";
-
 #[derive(Debug, Error)]
 pub enum CollateralError {
     #[error("taproot builder is not finalizable")]
@@ -323,18 +320,6 @@ pub fn join_block_height<D: DatabaseCore>(
         .iter()
         .find(|c| c.txid == record.join_txid)
         .map_or(0, |c| c.block_height))
-}
-
-/// The UE activation height from the environment, `None` when unset or empty.
-pub fn ue_activation_height() -> Option<u64> {
-    std::env::var(UE_ACTIVATION_HEIGHT_VAR)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(|v| {
-            v.parse()
-                .unwrap_or_else(|_| panic!("{UE_ACTIVATION_HEIGHT_VAR} must be a valid u64"))
-        })
 }
 
 /// A checked `join-ue` with `join.collateral` taken from the commit transaction.
@@ -846,29 +831,6 @@ pub fn refuse_ue_member<D: DatabaseCore>(
              not in the multisig and is returned by unstakeue after it matures."
         ))
         .into());
-    }
-    Ok(())
-}
-
-/// Checks the configured activation height against the stored one at startup and stores it.
-pub fn check_ue_activation<D: DatabaseCore>(db: &D, configured: Option<u64>) -> Result<(), String> {
-    let stored = db.get_ue_activation_height().map_err(|e| e.to_string())?;
-    let last = db.get_last_processed_block().map_err(|e| e.to_string())?;
-    if stored != configured && last > 0 {
-        let earliest = stored
-            .into_iter()
-            .chain(configured)
-            .min()
-            .expect("one is set");
-        if last.saturating_add(1) >= earliest {
-            return Err(format!(
-                "{UE_ACTIVATION_HEIGHT_VAR} is {configured:?} but the database was processed up to block {last} with {stored:?}; the switch can change only above the processed blocks and the one after them"
-            ));
-        }
-    }
-    if stored != configured {
-        db.set_ue_activation_height(configured)
-            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

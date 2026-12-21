@@ -4,7 +4,7 @@ This directory specifies the Bitcoin-IPC protocol, implemented by bitcoin-ipc an
 
 ## Scope
 
-Validators join with their collateral in their own output, exit unilaterally after the collateral UTXO's timeout or earlier with the subnet's consent (cooperative exit), lose their collateral to a slash transaction if they equivocate, and refresh their collateral UTXO once per epoch. The configuration changes only at an epoch cutoff, and the rotation checkpoint of the new epoch moves the subnet's funds to it. A checkpoint spends only outputs of final transactions, except the change output of the previous checkpoint.
+Validators join with their collateral in their own output, exit unilaterally after the collateral UTXO's timeout or earlier with the subnet's consent (cooperative exit), lose their collateral to a slash transaction if they equivocate, and refresh their collateral UTXO once per epoch. The configuration changes only at an epoch cutoff, and the rotation checkpoint of the new epoch moves the subnet's funds to it. A checkpoint spends only outputs of final transactions, except the change output of the previous checkpoint. Validators may also join, stake and unstake with their collateral under the subnet's multisig ([multisig join, stake and unstake](transactions/join.md#multisig-join-stake-and-unstake)).
 
 ## Conventions
 
@@ -15,13 +15,13 @@ Validators join with their collateral in their own output, exit unilaterally aft
 
 ## Documents
 
-- [lifecycle.md](lifecycle.md): actors, parameters, the lifecycle of a subnet with its configurations (`C_wlist`, `C_gen`, `C_1`, `C_e`), subnet status, the monitor's state and processing, and the conditions on the parameter values.
+- [lifecycle.md](lifecycle.md): actors, parameters, the lifecycle of a subnet with its configurations (`C_wlist`, `C_gen`, `C_1`, `C_e`), the kinds of signatures of the validators, reward minting, subnet status, the monitor's state and processing, and the conditions on the parameter values.
 - [modules.md](modules.md): the programs and the contract that implement the protocol, the IPC-aware node, what each module holds and trusts.
 - [slashing.md](slashing.md): EOTS keys, EOTS nonce commitments and EOTS votes, final subnet blocks and the subnet final height, slash pre-signatures and the checkpoints that carry them, and the slashing of a validator that equivocated.
 - [encoding.md](encoding.md): fee rate and dust, subnet ids, postcard encoding, OP_RETURN outputs, commit-reveal pairs, configuration multisigs, the collateral and unbonding scripts, EOTS nonce commitments and EOTS votes.
 - Transactions, in lifecycle order:
   - [create-subnet.md](transactions/create-subnet.md): create a subnet (`IPCCRT`).
-  - [join.md](transactions/join.md): join with the collateral in the validator's own output (`IPCJUE`).
+  - [join.md](transactions/join.md): join with the collateral in the validator's own output (`IPCJUE`), and the multisig join, stake and unstake.
   - [stake.md](transactions/stake.md): add or renew a collateral UTXO of a validator that has joined (`IPCSUE`).
   - [deposit.md](transactions/deposit.md): deposit and fee top-up (`IPCFND`).
   - [checkpoint.md](transactions/checkpoint.md): the checkpoint, including the checkpoints of epoch 0 and the kill checkpoint (`IPCCPT`).

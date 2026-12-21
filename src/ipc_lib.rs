@@ -21,13 +21,14 @@ use crate::bitcoin_utils::get_fee_rate;
 use crate::bitcoin_utils::{self, submit_to_mempool, tagged_sha256, verify_schnorr_bytes};
 use crate::db;
 use crate::eots::{signature_from_bytes, signature_to_bytes, EotsNonceCommitment, Signature64};
+use crate::epochs::{epoch_committee_number, WHITELIST_COMMITTEE_NUMBER};
 use crate::eth_utils::eth_addr_from_x_only_pubkey;
 use crate::eth_utils::ETH_ADDR_LEN;
 use crate::multisig;
 use crate::multisig::create_subnet_multisig_address;
+use crate::network;
 use crate::slash::{PostedSlashSignatures, SlashSignatureEntry};
 use crate::wallet;
-use crate::NETWORK;
 
 // Temporary prelude module to re-export the necessary types
 pub mod prelude {
@@ -531,7 +532,7 @@ impl IpcCreateSubnetMsg {
             subnet_id,
             &configuration.keys,
             configuration.threshold,
-            NETWORK,
+            network(),
         )?)
     }
 
@@ -889,10 +890,10 @@ impl IpcValidate for IpcJoinSubnetMsg {
         }
 
         // Check backup address
-        if !self.backup_address.is_valid_for_network(NETWORK) {
+        if !self.backup_address.is_valid_for_network(network()) {
             return Err(IpcValidateError::InvalidField(
                 "backup_address",
-                format!("Bitcoin address must be for {}", NETWORK),
+                format!("Bitcoin address must be for {}", network()),
             ));
         }
 
@@ -1210,10 +1211,12 @@ impl IpcFundSubnetMsg {
         }
     }
 
+    /// Records the fund rootnet message of a deposit transaction whose output 1 has `script_pubkey`.
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
         txn: &mut RwTxn,
+        script_pubkey: &bitcoin::Script,
         block_height: u64,
         block_hash: bitcoin::BlockHash,
         txid: Txid,
@@ -1229,6 +1232,26 @@ impl IpcFundSubnetMsg {
                 )))?;
 
         self.validate_for_subnet(&genesis_info, &subnet_state)?;
+
+        // The current configuration or the previous one; the K/2 window is not implemented
+        let mut paid = false;
+        for epoch in subnet_state.epoch.saturating_sub(1)..=subnet_state.epoch {
+            let multisig = match epoch_committee_number(db, txn, self.subnet_id, epoch)? {
+                Some(WHITELIST_COMMITTEE_NUMBER) => Some(genesis_info.multisig_address()),
+                Some(number) => db
+                    .get_committee_txn(txn, self.subnet_id, number)?
+                    .map(|c| c.address_checked()),
+                None => None,
+            };
+            paid |= multisig.is_some_and(|m| m.script_pubkey() == *script_pubkey);
+        }
+        if !paid {
+            return Err(IpcValidateError::InvalidMsg(format!(
+                "Output 1 does not pay the multisig of the current or the previous configuration of subnet {}",
+                self.subnet_id
+            ))
+            .into());
+        }
 
         trace!("Processing {self:?}, adding new rootnet message");
 
@@ -1256,8 +1279,6 @@ impl IpcFundSubnetMsg {
     ///
     /// Returns an error if any expected data is missing or malformed.
     pub fn from_tx(tx: &Transaction) -> Result<Self, IpcLibError> {
-        use bitcoin::blockdata::script::Instruction;
-
         // Helper closure for error creation
         let err = |msg: String| IpcLibError::MsgParseError(IPC_FUND_SUBNET_TAG, msg);
 
@@ -1266,14 +1287,8 @@ impl IpcFundSubnetMsg {
             return Err(err("Transaction must have at least 2 outputs".into()));
         }
         // Get OP_RETURN data from first output
-        let op_return_data = tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(Instruction::PushBytes(data)) => Some(data.as_bytes()),
-                _ => None,
-            })
-            .ok_or_else(|| err("First output must be OP_RETURN with pushdata".into()))?;
+        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
+            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
 
         // Check total length matches our expected format
         if op_return_data.len() != Self::DATA_LEN {
@@ -1557,7 +1572,7 @@ impl CheckpointSigner {
             subnet_id,
             &configuration.keys,
             configuration.threshold,
-            NETWORK,
+            network(),
         )?;
         Ok(Self {
             keys: configuration.keys.clone(),
@@ -1639,7 +1654,7 @@ impl IpcValidate for IpcCheckpointSubnetMsg {
                     "Unstake amount must be greater than zero".to_string(),
                 ));
             }
-            if !unstake.address.is_valid_for_network(NETWORK) {
+            if !unstake.address.is_valid_for_network(network()) {
                 return Err(IpcValidateError::InvalidField(
                     "unstake.address",
                     format!(
@@ -1667,7 +1682,7 @@ impl IpcValidate for IpcCheckpointSubnetMsg {
                     "Withdrawal amount must be greater than zero".to_string(),
                 ));
             }
-            if !withdrawal.address.is_valid_for_network(NETWORK) {
+            if !withdrawal.address.is_valid_for_network(network()) {
                 return Err(IpcValidateError::InvalidField(
                     "withdrawal.address",
                     format!(
@@ -1703,7 +1718,7 @@ impl IpcValidate for IpcCheckpointSubnetMsg {
 
         // Check if the change address is valid
         if let Some(change_address) = &self.change_address {
-            if !change_address.is_valid_for_network(NETWORK) {
+            if !change_address.is_valid_for_network(network()) {
                 return Err(IpcValidateError::InvalidField(
                     "change_address",
                     format!(
@@ -1878,16 +1893,8 @@ impl IpcCheckpointSubnetMsg {
         let err = |msg: String| IpcLibError::MsgParseError(IPC_CHECKPOINT_TAG, msg);
 
         // Get OP_RETURN data from first output
-        let op_return_data = tx_out
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(bitcoin::blockdata::script::Instruction::PushBytes(data)) => {
-                    Some(data.as_bytes())
-                }
-                _ => None,
-            })
-            .ok_or_else(|| err("First output must be OP_RETURN with pushdata".to_string()))?;
+        let op_return_data = bitcoin_utils::op_return_data(&tx_out.script_pubkey)
+            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".to_string()))?;
 
         // Check if the data length is correct
         if op_return_data.len() != Self::DATA_LEN {
@@ -2238,7 +2245,7 @@ impl IpcCheckpointSubnetMsg {
                     .clone()
                     // safe to assume it's checked and panic otherwise
                     // because of the validation beforehand
-                    .require_network(NETWORK)
+                    .require_network(network())
                     .expect("Address must be valid for network")
                     .script_pubkey(),
             });
@@ -2265,7 +2272,7 @@ impl IpcCheckpointSubnetMsg {
                 tx_outs.push(bitcoin::TxOut {
                     value: total_amount,
                     script_pubkey: multisig_addr
-                        .require_network(NETWORK)
+                        .require_network(network())
                         .expect("Address must be valid for network")
                         .script_pubkey(),
                 });
@@ -2283,7 +2290,7 @@ impl IpcCheckpointSubnetMsg {
                     .clone()
                     // safe to assume it's checked and panic otherwise
                     // because of the validation beforehand
-                    .require_network(NETWORK)
+                    .require_network(network())
                     .expect("Address must be valid for network")
                     .script_pubkey(),
             });
@@ -2417,8 +2424,6 @@ impl IpcCheckpointSubnetMsg {
         txn: &RoTxn,
         tx: &Transaction,
     ) -> Result<Self, IpcLibError> {
-        use bitcoin::blockdata::script::Instruction;
-
         // Helper closure for error creation
         let err = |msg: String| IpcLibError::MsgParseError(IPC_CHECKPOINT_TAG, msg);
 
@@ -2428,14 +2433,8 @@ impl IpcCheckpointSubnetMsg {
         }
 
         // Get OP_RETURN data from first output
-        let op_return_data = tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(Instruction::PushBytes(data)) => Some(data.as_bytes()),
-                _ => None,
-            })
-            .ok_or_else(|| err("First output must be OP_RETURN with pushdata".into()))?;
+        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
+            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
 
         // Check total length matches our expected format
         if op_return_data.len() != Self::DATA_LEN {
@@ -2519,7 +2518,7 @@ impl IpcCheckpointSubnetMsg {
             let txout = &tx.output[outputs.withdrawal(i)];
             let amount = txout.value;
             let address =
-                bitcoin::Address::from_script(&txout.script_pubkey, NETWORK).map_err(|_| {
+                bitcoin::Address::from_script(&txout.script_pubkey, network()).map_err(|_| {
                     err(format!(
                         "Could not parse address from withdrawal output {}",
                         outputs.withdrawal(i)
@@ -2536,7 +2535,7 @@ impl IpcCheckpointSubnetMsg {
             let txout = &tx.output[outputs.unstake(i)];
             let amount = txout.value;
             let address =
-                bitcoin::Address::from_script(&txout.script_pubkey, NETWORK).map_err(|_| {
+                bitcoin::Address::from_script(&txout.script_pubkey, network()).map_err(|_| {
                     err(format!(
                         "Could not parse address from unstake output {}",
                         outputs.unstake(i)
@@ -2573,12 +2572,14 @@ impl IpcCheckpointSubnetMsg {
                 // For transfers, we can only extract the multisig address from the output
                 // The subnet_id and user_address would need to be provided by the batch reveal transaction
                 let subnet_multisig_address =
-                    bitcoin::Address::from_script(&txout.script_pubkey, NETWORK).map_err(|_| {
-                        err(format!(
-                            "Could not parse address from transfer output {}",
-                            transfer_output_index
-                        ))
-                    })?;
+                    bitcoin::Address::from_script(&txout.script_pubkey, network()).map_err(
+                        |_| {
+                            err(format!(
+                                "Could not parse address from transfer output {}",
+                                transfer_output_index
+                            ))
+                        },
+                    )?;
                 let subnet_multisig_address = subnet_multisig_address.into_unchecked();
 
                 match db.get_subnet_by_multisig_address_txn(txn, &subnet_multisig_address) {
@@ -2605,7 +2606,7 @@ impl IpcCheckpointSubnetMsg {
         // Extract the change address if present (should be the last output)
         let change_address = if tx.output.len() > expected_outputs {
             let change_output = &tx.output[outputs.change()];
-            let addr = bitcoin::Address::from_script(&change_output.script_pubkey, NETWORK)
+            let addr = bitcoin::Address::from_script(&change_output.script_pubkey, network())
                 .map_err(|_| err("Could not parse change address from last output".to_string()))?;
             let addr = addr.into_unchecked();
             Some(addr)
@@ -3903,8 +3904,6 @@ impl IpcStakeCollateralMsg {
         txn: &RoTxn,
         tx: &Transaction,
     ) -> Result<Self, IpcLibError> {
-        use bitcoin::blockdata::script::Instruction;
-
         // Helper closure for error creation
         let err = |msg: String| IpcLibError::MsgParseError(IPC_STAKE_TAG, msg);
 
@@ -3919,14 +3918,8 @@ impl IpcStakeCollateralMsg {
         }
 
         // Get OP_RETURN data from first output
-        let op_return_data = tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(Instruction::PushBytes(data)) => Some(data.as_bytes()),
-                _ => None,
-            })
-            .ok_or_else(|| err("First output must be OP_RETURN with pushdata".into()))?;
+        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
+            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
 
         // Check data length
         if op_return_data.len() != Self::DATA_LEN {
@@ -3955,9 +3948,10 @@ impl IpcStakeCollateralMsg {
         // Extract stake amount from the second output
         let amount = tx.output[1].value;
 
-        let multisig_address = bitcoin::Address::from_script(&tx.output[1].script_pubkey, NETWORK)
-            .map_err(|_| err("Could not parse address from output 1".to_string()))?
-            .into_unchecked();
+        let multisig_address =
+            bitcoin::Address::from_script(&tx.output[1].script_pubkey, network())
+                .map_err(|_| err("Could not parse address from output 1".to_string()))?
+                .into_unchecked();
 
         let subnet_id = match db.get_subnet_by_multisig_address_txn(txn, &multisig_address) {
             Ok(Some(subnet)) => subnet.id,
@@ -4310,8 +4304,6 @@ impl IpcUnstakeCollateralMsg {
         txn: &RoTxn,
         tx: &Transaction,
     ) -> Result<Self, IpcLibError> {
-        use bitcoin::blockdata::script::Instruction;
-
         // Helper closure for error creation
         let err = |msg: String| IpcLibError::MsgParseError(Self::TAG, msg);
 
@@ -4326,14 +4318,8 @@ impl IpcUnstakeCollateralMsg {
         }
 
         // Get OP_RETURN data from first output
-        let op_return_data = tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(Instruction::PushBytes(data)) => Some(data.as_bytes()),
-                _ => None,
-            })
-            .ok_or_else(|| err("First output must be OP_RETURN with pushdata".into()))?;
+        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
+            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
 
         // Check data length
         if op_return_data.len() != Self::DATA_LEN {
@@ -4368,9 +4354,10 @@ impl IpcUnstakeCollateralMsg {
         );
         let amount = Amount::from_sat(amount_sat);
 
-        let multisig_address = bitcoin::Address::from_script(&tx.output[1].script_pubkey, NETWORK)
-            .map_err(|_| err("Could not parse address from output 1".to_string()))?
-            .into_unchecked();
+        let multisig_address =
+            bitcoin::Address::from_script(&tx.output[1].script_pubkey, network())
+                .map_err(|_| err("Could not parse address from output 1".to_string()))?
+                .into_unchecked();
 
         let subnet = match db.get_subnet_by_multisig_address_txn(txn, &multisig_address) {
             Ok(Some(subnet)) => subnet,
@@ -4741,8 +4728,6 @@ impl IpcKillSubnetMsg {
         txn: &RoTxn,
         tx: &Transaction,
     ) -> Result<Self, IpcLibError> {
-        use bitcoin::blockdata::script::Instruction;
-
         // Helper closure for error creation
         let err = |msg: String| IpcLibError::MsgParseError(Self::TAG, msg);
 
@@ -4757,14 +4742,8 @@ impl IpcKillSubnetMsg {
         }
 
         // Get OP_RETURN data from first output
-        let op_return_data = tx.output[0]
-            .script_pubkey
-            .instructions_minimal()
-            .find_map(|ins| match ins {
-                Ok(Instruction::PushBytes(data)) => Some(data.as_bytes()),
-                _ => None,
-            })
-            .ok_or_else(|| err("First output must be OP_RETURN with pushdata".into()))?;
+        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
+            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
 
         // Check data length
         if op_return_data.len() != Self::DATA_LEN {
@@ -4790,9 +4769,10 @@ impl IpcKillSubnetMsg {
         let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(sig_bytes)
             .map_err(|e| err(format!("Invalid schnorr signature: {}", e)))?;
 
-        let multisig_address = bitcoin::Address::from_script(&tx.output[1].script_pubkey, NETWORK)
-            .map_err(|_| err("Could not parse address from output 1".to_string()))?
-            .into_unchecked();
+        let multisig_address =
+            bitcoin::Address::from_script(&tx.output[1].script_pubkey, network())
+                .map_err(|_| err("Could not parse address from output 1".to_string()))?
+                .into_unchecked();
 
         let subnet = match db.get_subnet_by_multisig_address_txn(txn, &multisig_address) {
             Ok(Some(subnet)) => subnet,
@@ -5332,13 +5312,19 @@ impl FromStr for SubnetId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // check if it starts with /
         if !s.starts_with('/') {
-            return Err(SubnetIdError::InvalidFormat(crate::L1_NAME, s.to_string()));
+            return Err(SubnetIdError::InvalidFormat(
+                crate::l1_name(),
+                s.to_string(),
+            ));
         }
         let s = &s[1..];
 
         let parts: Vec<&str> = s.split('/').collect();
-        if parts.len() != 2 || parts[0] != &crate::L1_NAME[1..] {
-            return Err(SubnetIdError::InvalidFormat(crate::L1_NAME, s.to_string()));
+        if parts.len() != 2 || parts[0] != &crate::l1_name()[1..] {
+            return Err(SubnetIdError::InvalidFormat(
+                crate::l1_name(),
+                s.to_string(),
+            ));
         }
 
         let addr = FvmAddress::from_str(parts[1])?;
@@ -5348,13 +5334,13 @@ impl FromStr for SubnetId {
 
 impl std::fmt::Display for SubnetId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", crate::L1_NAME, self.0)
+        write!(f, "{}/{}", crate::l1_name(), self.0)
     }
 }
 
 impl std::fmt::Debug for SubnetId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SubnetId({}/{})", crate::L1_NAME, self.0)
+        write!(f, "SubnetId({}/{})", crate::l1_name(), self.0)
     }
 }
 
@@ -5363,7 +5349,7 @@ impl serde::Serialize for SubnetId {
     where
         S: serde::Serializer,
     {
-        // Serialize as string in the format "L1_NAME/txid"
+        // Serialize as string in the format "l1_name()/txid"
         self.to_string().serialize(serializer)
     }
 }

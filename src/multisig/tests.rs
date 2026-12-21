@@ -1,6 +1,5 @@
 use super::*;
 use crate::test_utils::{generate_equal_weighted_keys, generate_keypairs, generate_subnet_id};
-use crate::NETWORK;
 use bitcoin::consensus::encode;
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::Message;
@@ -866,7 +865,7 @@ fn test_sign_psbt() {
         &subnet_id,
         &committee_pubkeys,
         required_sigs,
-        NETWORK,
+        crate::network(),
     )
     .unwrap();
 
@@ -1000,7 +999,7 @@ fn test_signing_and_spending() {
         &subnet_id,
         &committee_pubkeys,
         required_sigs.into(),
-        NETWORK,
+        crate::network(),
     )
     .unwrap();
 
@@ -1147,9 +1146,14 @@ fn test_parallel_signing_and_spending() {
     let threshold = 2_u32;
 
     // Create multisig address
-    let multisig_address =
-        create_subnet_multisig_address(&secp, &subnet_id, &committee_pubkeys, threshold, NETWORK)
-            .unwrap();
+    let multisig_address = create_subnet_multisig_address(
+        &secp,
+        &subnet_id,
+        &committee_pubkeys,
+        threshold,
+        crate::network(),
+    )
+    .unwrap();
 
     println!("Multisig address: {}", multisig_address);
 
@@ -1830,7 +1834,8 @@ fn finalize_from_sigs_counts_valid_signatures_up_to_the_threshold() {
         .map(|kp| (kp.x_only_public_key().0, 1))
         .collect();
     let subnet_id = generate_subnet_id();
-    let address = create_subnet_multisig_address(&secp, &subnet_id, &keys, 3, NETWORK).unwrap();
+    let address =
+        create_subnet_multisig_address(&secp, &subnet_id, &keys, 3, crate::network()).unwrap();
     let funding = Transaction {
         version: transaction::Version::TWO,
         lock_time: LockTime::ZERO,
@@ -1909,7 +1914,8 @@ fn signers_of_spend_psbt_takes_the_keys_from_the_leaf() {
         .map(|kp| (kp.x_only_public_key().0, 1))
         .collect();
     let subnet_id = generate_subnet_id();
-    let address = create_subnet_multisig_address(&secp, &subnet_id, &keys, 3, NETWORK).unwrap();
+    let address =
+        create_subnet_multisig_address(&secp, &subnet_id, &keys, 3, crate::network()).unwrap();
     let funding = Transaction {
         version: transaction::Version::TWO,
         lock_time: LockTime::ZERO,
@@ -1997,7 +2003,8 @@ fn spend_of_configurations(
         .enumerate()
         .map(|(n, keys)| {
             let address =
-                create_subnet_multisig_address(secp, &subnet_id, keys, 3, NETWORK).unwrap();
+                create_subnet_multisig_address(secp, &subnet_id, keys, 3, crate::network())
+                    .unwrap();
             let utxo = ListUnspentResultEntry {
                 script_pub_key: address.script_pubkey(),
                 ..create_test_utxo(70_000, &format!("{:064x}", n + 1), 0)

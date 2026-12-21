@@ -554,11 +554,15 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                     });
                 }
                 "deposit" => {
+                    let (tokens, other_output) = match tokens.last() {
+                        Some(&"@other-output") => (&tokens[..tokens.len() - 1], true),
+                        _ => (&tokens[..], false),
+                    };
                     if tokens.len() != 4 {
                         return Err(EasyTesterError::parse(
                             path.clone(),
                             line_no,
-                            "deposit syntax: deposit <subnet> <address_name> <amount_sats>",
+                            "deposit syntax: deposit <subnet> <address_name> <amount_sats> [@other-output]",
                             original_line,
                         ));
                     }
@@ -572,6 +576,7 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                             subnet_name: tokens[1].to_string(),
                             address_name: tokens[2].to_string(),
                             amount_sats,
+                            other_output,
                         },
                     });
                 }
@@ -1601,7 +1606,6 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
     let mut tester_type: Option<String> = None;
     let mut activation_height: Option<u64> = None;
     let mut snapshot_length: Option<u64> = None;
-    let mut ue_activation_height: Option<u64> = None;
     let mut monitor_log_level: Option<String> = None;
     let mut provider_log_level: Option<String> = None;
 
@@ -1635,10 +1639,7 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
                 }
                 tester_type = Some(tokens[1].to_string());
             }
-            "activation_height"
-            | "snapshot_length"
-            | "ue_activation_height"
-            | "monitor_log_level"
+            "activation_height" | "snapshot_length" | "monitor_log_level"
             | "provider_log_level" => {
                 if tokens.len() != 2 {
                     return Err(EasyTesterError::parse(
@@ -1661,12 +1662,6 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
                                 EasyTesterError::parse(path.clone(), line_no, e, original_line)
                             })?,
                         );
-                    }
-                    "ue_activation_height" => {
-                        ue_activation_height =
-                            Some(parse_u64_allow_underscores(tokens[1]).map_err(|e| {
-                                EasyTesterError::parse(path.clone(), line_no, e, original_line)
-                            })?);
                     }
                     "monitor_log_level" => monitor_log_level = Some(tokens[1].to_string()),
                     "provider_log_level" => provider_log_level = Some(tokens[1].to_string()),
@@ -1746,12 +1741,10 @@ pub fn parse_config_file(path: impl Into<PathBuf>) -> Result<TesterConfig, EasyT
         "db" => Ok(TesterConfig::Db {
             activation_height,
             snapshot_length,
-            ue_activation_height,
         }),
         "monitor" => Ok(TesterConfig::Monitor {
             activation_height,
             snapshot_length,
-            ue_activation_height,
             monitor_log_level,
             provider_log_level,
         }),
@@ -2064,6 +2057,7 @@ fn parse_fendermint_scenario_command(
                 subnet_name,
                 address_name,
                 amount_sats,
+                other_output: false,
             })
         }
 

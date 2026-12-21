@@ -222,6 +222,7 @@ impl FendermintTester {
                     subnet_name,
                     address_name,
                     amount_sats,
+                    ..
                 } => {
                     self.exec_deposit(line_no, &subnet_name, &address_name, amount_sats)
                         .map_err(&annotate)?;

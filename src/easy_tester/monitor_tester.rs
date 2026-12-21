@@ -35,7 +35,7 @@ use crate::{
         IpcUnstakeCollateralMsg,
     },
     provider::rpc::{DevMultisignPsbtParams, DevMultisignPsbtResponse},
-    SubnetId, NETWORK, WATCHONLY_WALLET_SUFFIX,
+    SubnetId, network, WATCHONLY_WALLET_SUFFIX,
 };
 
 /// A reveal that carries no message, its commit submitted: for the rebuilt reveals
@@ -268,7 +268,6 @@ fn write_env(
     eots_seed_path: &str,
     activation_height: Option<u64>,
     snapshot_length: Option<u64>,
-    ue_activation_height: Option<u64>,
     log_level: Option<&str>,
 ) -> Result<(), EasyTesterError> {
     let rust_log = log_level.unwrap_or("info");
@@ -291,9 +290,6 @@ fn write_env(
     }
     if let Some(sl) = snapshot_length {
         content.push_str(&format!("SNAPSHOT_LENGTH={sl}\n"));
-    }
-    if let Some(h) = ue_activation_height {
-        content.push_str(&format!("UE_ACTIVATION_HEIGHT={h}\n"));
     }
     std::fs::write(path, content)
         .map_err(|e| EasyTesterError::runtime(format!("failed to write .env: {e}")))?;
@@ -490,7 +486,6 @@ impl MonitorTester {
         setup: SetupSpec,
         activation_height: Option<u64>,
         snapshot_length: Option<u64>,
-        ue_activation_height: Option<u64>,
         monitor_log_level: Option<String>,
         provider_log_level: Option<String>,
     ) -> Result<Self, EasyTesterError> {
@@ -505,7 +500,7 @@ impl MonitorTester {
             db_url: String,
         }
 
-        // Set FVM network to match NETWORK (Regtest → Testnet prefix for addresses).
+        // Set FVM network to match network() (Regtest → Testnet prefix for addresses).
         crate::eth_utils::set_fvm_network();
 
         // Prepare log directory and files (each run overwrites the previous ones).
@@ -621,7 +616,6 @@ impl MonitorTester {
                 "",
                 activation_height,
                 snapshot_length,
-                ue_activation_height,
                 monitor_log_level.as_deref(),
             )?;
 
@@ -630,7 +624,6 @@ impl MonitorTester {
             // dotenv keeps variables already in the environment: the scenario config must win
             let monitor = Command::new(&monitor_bin)
                 .args(["--env", monitor_env_path.to_str().unwrap()])
-                .env_remove("UE_ACTIVATION_HEIGHT")
                 .env_remove("ACTIVATION_HEIGHT")
                 .env_remove("SNAPSHOT_LENGTH")
                 .stdout(Stdio::null())
@@ -685,13 +678,11 @@ impl MonitorTester {
                         .unwrap_or("/tmp/validator.eots.seed"),
                     activation_height,
                     snapshot_length,
-                    ue_activation_height,
                     provider_log_level.as_deref(),
                 )?;
                 let prov_log = open_log(&format!("provider-{name}.log"))?;
                 let child = Command::new(&provider_bin)
                     .args(["--env", env_path.to_str().unwrap()])
-                    .env_remove("UE_ACTIVATION_HEIGHT")
                     .env_remove("ACTIVATION_HEIGHT")
                     .env_remove("SNAPSHOT_LENGTH")
                     .stdout(Stdio::null())
@@ -1112,7 +1103,7 @@ impl MonitorTester {
         state
             .committee
             .multisig_address
-            .require_network(NETWORK)
+            .require_network(network())
             .map_err(|e| EasyTesterError::runtime(format!("multisig address: {e}")))
     }
 }
@@ -1499,12 +1490,15 @@ impl Tester for MonitorTester {
         Ok(())
     }
 
+    /// `other_output`: the deposit transaction is built with the library and the tester's wallet,
+    /// output 1 paying the wallet's own address
     fn exec_deposit(
         &mut self,
         _height: u64,
         subnet_name: &str,
         address_name: &str,
         amount_sats: u64,
+        other_output: bool,
     ) -> Result<(), EasyTesterError> {
         let subnet_id = self.resolve_subnet_id(subnet_name)?;
         let v = self.resolve_validator(address_name)?.clone();
@@ -1515,6 +1509,19 @@ impl Tester for MonitorTester {
             amount: bitcoin::Amount::from_sat(amount_sats),
             address: eth_address,
         };
+        if other_output {
+            let err = |e: &dyn std::fmt::Display| {
+                EasyTesterError::runtime(format!("deposit to another output: {e}"))
+            };
+            let rpc = self.wallet_client()?;
+            let address = crate::wallet::get_new_address(&rpc).map_err(|e| err(&e))?;
+            let txid = msg.submit_to_bitcoin(&rpc, &address).map_err(|e| err(&e))?;
+            info!(
+                "Submitted a deposit of {} sats to '{}' on subnet '{}' whose output 1 pays {}: {}",
+                amount_sats, address_name, subnet_name, address, txid
+            );
+            return Ok(());
+        }
         let _: serde_json::Value = self.rpc_call_as(address_name, "fundsubnet", msg)?;
 
         info!(

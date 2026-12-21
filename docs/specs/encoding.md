@@ -8,7 +8,7 @@ Building blocks shared by the transaction documents in `transactions/`. [lifecyc
 |---|---|
 | `‖` | byte concatenation |
 | `tagged_sha256(tag, m)` | `sha256(sha256(tag) ‖ sha256(tag) ‖ m)`, with `tag` an ASCII string |
-| `r` | the fee rate of a transaction, in sat/vB (see [Fee rate](#fee-rate)) |
+| `r` | the fee rate of a transaction, in sat/vB (see [Fee rate](#fee-rate)). `r_h` is the fee rate of the checkpoint of subnet height `h` |
 | `fee_r(w)` | `⌈250 · r · w / 1000⌉` sat, the fee of weight `w` at rate `r` |
 | `dust_r(spk)` | `⌊(75 + len(ser(spk))) · r⌋` sat for a witness-program scriptPubKey `spk`, where `ser(spk)` is the script with its compact-size length prefix: `110 · r` for P2TR and P2WSH, `98 · r` for P2WPKH, and 0 for an OP_RETURN |
 | `dust(spk)` | Bitcoin Core's default dust threshold of `spk` (rate 3 sat/vB): 330 sat for P2TR and P2WSH, 294 sat for P2WPKH, 0 for an OP_RETURN |
@@ -22,7 +22,11 @@ Integers in OP_RETURN layouts are little-endian unless the layout says otherwise
 
 ## Fee rate
 
-Whoever builds a transaction chooses its fee rate `r`, in whole sat/vB, from its Bitcoin L1 node's fee estimate. A transaction paid by a wallet (the create subnet, join, stake, deposit and fee top-up transactions) may use any fee its wallet chooses (fee top-up transaction **unimplemented**). `r` fixes the values that the protocol computes itself: commitment outputs, the outputs of reveal transactions, configuration multisig spends and the exit transaction. Each provider uses its own estimate for a checkpoint ([checkpoint](transactions/checkpoint.md#creating-the-transaction)).
+A fee rate `r` is a whole number of sat/vB. `r` fixes the values that the protocol computes itself: commitment outputs, the outputs of reveal transactions, configuration multisig spends and the exit transaction.
+
+- **Checkpoint.** The checkpoint of subnet height `h` and its batch-transfer transaction have the rate `r_h = max(2, ⌈4F/W⌉)`, where `F` is the total fee and `W` the total weight of the transactions of the Bitcoin block at `P_h` ([parent finality](lifecycle.md#applying-configuration-updates-in-the-subnet)), without its coinbase transaction: `totalfee` and `total_weight` of Bitcoin Core's `getblockstats` for that Bitcoin block. The provider computes `r_h` in integers. A Bitcoin block with only its coinbase transaction (`W = 0`) gives `r_h = 2`. Every provider gets the same `r_h` (**unimplemented**: each provider takes its Bitcoin L1 node's fee estimate).
+- **Wallet-paid transactions.** A transaction paid by a wallet (the create subnet, join, stake, deposit and fee top-up transactions) has the rate that its sender gives ([`--fee-rate`](ipc-cli.md#common-behaviour)), otherwise its Bitcoin L1 node's fee estimate, otherwise the fallback rate of the provider's configuration: 2 sat/vB by default on signet, no default on mainnet, where the operator must set it. The provider rounds the rate up to whole sat/vB, and the rate is at least the node's minimum relay fee rate. A rate above 100 sat/vB gives an error: the provider never lowers a rate. It fixes the rate before it computes any output of the protocol, and the wallet funds the transaction at that rate (**unimplemented**).
+- **Exit transaction.** Its rate follows the rule of the wallet-paid transactions, except that no wallet funds it: its inputs pay the fee (**unimplemented**: the provider takes its Bitcoin L1 node's fee estimate, otherwise a built-in default rate).
 
 ## Identifiers
 
@@ -76,12 +80,12 @@ Types with their own encoding:
 
 ### OP_RETURN output
 
-The OP_RETURN output of a message is `OP_RETURN` (`0x6a`) followed by one minimal push of its data (`OP_PUSHBYTES_n` for `n ≤ 75` bytes, `OP_PUSHDATA1 n` for `76 ≤ n ≤ 255`). Its value is 0, except output 0 of the kill checkpoint, which burns its value. A message in an OP_RETURN must be in output 0 and must be the only push of that script (single-push check **unimplemented**).
+The OP_RETURN output of a message is `OP_RETURN` (`0x6a`) followed by one minimal push of its data (`OP_PUSHBYTES_n` for `n ≤ 75` bytes, `OP_PUSHDATA1 n` for `76 ≤ n ≤ 255`). Its value is 0, except output 0 of the kill checkpoint, which burns its value. A message in an OP_RETURN must be in output 0 and must be the only push of that script.
 
 | Data length (bytes) | Script | Used by |
 |---|---|---|
-| 26 | `6a 1a ‖ data` | fee top-up transaction (**unimplemented**) |
 | 46 | `6a 2e ‖ data` | deposit transaction |
+| 58 | `6a 3a ‖ data` | fee top-up transaction (**unimplemented**) |
 | 62 | `6a 3e ‖ data` | stake transaction |
 | 77 | `6a 4c 4d ‖ data` | checkpoint |
 
@@ -98,7 +102,7 @@ A message `D` too large for an OP_RETURN travels in a commit-reveal pair.
 - The **commitment output** is output 0 of the commit transaction (in a checkpoint, output `p + W + 1`, [checkpoint](transactions/checkpoint.md#outputs)): a P2TR output with internal key `K_NUMS` and a single leaf (leaf version `0xc0`), the data leaf script `S` of `D`.
 - The **reveal transaction** spends the commitment output through `S`. Its input witness is `[S, cb]`, where `cb` = `(0xc0 | parity)` ‖ `K_NUMS` (33 bytes), and `parity` is 1 if the y coordinate of the output key is odd and 0 otherwise (BIP341). Every control block in this specification starts with this byte. The input needs no signature.
 - The commitment output's value covers the reveal transaction's output and its fee: `v + fee_r(weight(reveal))`, where `v ≥ max(dust_r(P), dust(P), dust(destination))` is the value of the reveal transaction's output and `P` the commitment scriptPubKey.
-- Both transactions have version 2 and nLockTime 0. The input of the reveal transaction has nSequence `0xffffffff`.
+- Both transactions have version 2 and nLockTime 0. The input of the reveal transaction has nSequence `0xffffffff`. The inputs of the commit transaction signal no replacement (BIP125) (**unimplemented**).
 
 The monitor finds a message in the reveal transaction: the data is the concatenation of the chunks that the pushes followed by `OP_DROP` push, in the leaf script executed by the input that spends the commitment output. Anyone who sees the commit transaction can build a reveal transaction of the same data with other inputs, another input order and other outputs, so the protocol takes only the data from the reveal transaction.
 

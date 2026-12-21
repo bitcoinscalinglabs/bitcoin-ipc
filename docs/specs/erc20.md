@@ -6,8 +6,9 @@ A token issued on one subnet can move to other subnets. A token is identified by
 
 The owner of an ERC20 contract registers it on its subnet through the subnet's gateway contract. The gateway reads the token's name, symbol, decimals and total supply. The total supply at registration is the token's *initial supply*. A token is registered once on its home subnet. Only the owner of the token contract can register it.
 
-The registration enters the next checkpoint of the home subnet and its batch-transfer transaction (`token_registrations`). The monitor then:
+The registration enters the next checkpoint of the home subnet and its batch-transfer transaction (`token_registrations`). The monitor accepts it if the token has no registration record yet and its initial supply is at most `2²⁵⁵ − 1` ([ERC20 rules](transactions/batch-transfer.md#verifying-the-transaction)). It then:
 
+- records the registration, which it never removes,
 - sets the home subnet's balance of the token to the initial supply,
 - records an ERC20 registration rootnet message for every other subnet.
 
@@ -35,7 +36,8 @@ The home subnet's total supply of a token can change after registration by a min
 The monitor keeps, per token and subnet, the *token balance*: the amount the subnet holds ([state kept by the monitor](lifecycle.md#state-kept-by-the-monitor)). The balances of a token sum to its total supply on the home subnet.
 
 - A registration sets the home subnet's balance to the initial supply.
+- The balances of a token sum to at most `2²⁵⁵ − 1`: the monitor rejects a registration or a reported mint that would exceed it.
 - A reported mint raises, and a reported burn lowers, the home subnet's balance.
 - An ERC20 transfer moves its amount from the source subnet's balance to the destination's.
 
-A subnet must never send more of a token than its balance. The monitor rejects a batch-transfer transaction that breaks this ([ERC20 rules](transactions/batch-transfer.md#verifying-the-transaction)). The monitor does not hold token metadata. It only appears in the ERC20 registration rootnet messages.
+A subnet must never send more of a token than its balance. The monitor rejects an ERC20 record that breaks this, and only that record ([ERC20 rules](transactions/batch-transfer.md#verifying-the-transaction)). The sender of a rejected ERC20 transfer loses its tokens. The monitor does not hold token metadata. It only appears in the ERC20 registration rootnet messages.

@@ -445,7 +445,7 @@ fn a_reveal_from_a_withdrawal_output_is_rejected() {
         commitment_of(&forged.make_batched_transfer_data().unwrap());
     let withdrawal = IpcWithdrawal {
         amount: Amount::from_sat(5_000),
-        address: bitcoin::Address::from_script(&commitment.script_pubkey, NETWORK)
+        address: bitcoin::Address::from_script(&commitment.script_pubkey, network())
             .unwrap()
             .into_unchecked(),
     };
@@ -1387,7 +1387,7 @@ impl JoinTranscript {
                 subnet_id: SubnetId::from_txid20(&std::array::from_fn(|i| i as u8)),
                 collateral: Amount::from_sat(200_000),
                 ip: "192.0.2.7:16384".parse().unwrap(),
-                backup_address: bitcoin::Address::p2tr(&secp, pubkey, None, crate::NETWORK)
+                backup_address: bitcoin::Address::p2tr(&secp, pubkey, None, crate::network())
                     .into_unchecked(),
                 pubkey,
             },
@@ -1652,7 +1652,7 @@ fn test_subnet_id_from_str() {
     set_test_fvm_network();
     let subnet_id_str = format!(
         "{}/t410fhor637l2pmjle6whfq7go5upmf74qg6dbr4uzei",
-        crate::L1_NAME
+        crate::l1_name()
     );
     let subnet_id = SubnetId::from_str(&subnet_id_str).unwrap();
 
@@ -1673,7 +1673,7 @@ fn test_subnet_id_display() {
         subnet_id.to_string(),
         format!(
             "{}/t410fhor637l2pmjle6whfq7go5upmf74qg6dbr4uzei",
-            crate::L1_NAME
+            crate::l1_name()
         )
     );
 }
@@ -1683,7 +1683,7 @@ fn test_invalid_subnet_id() {
     set_test_fvm_network();
 
     // Test invalid txid
-    let result = SubnetId::from_str(&format!("{}/invalid-txid", crate::L1_NAME));
+    let result = SubnetId::from_str(&format!("{}/invalid-txid", crate::l1_name()));
     assert!(matches!(result, Err(SubnetIdError::InvalidFvmAddress(_))));
 
     // Test missing prefix
@@ -1715,7 +1715,7 @@ fn test_subnet_id_serde() {
     let serialized = serde_json::to_string(&subnet_id).unwrap();
     let expected = format!(
         "\"{}/t410fhor637l2pmjle6whfq7go5upmf74qg6dbr4uzei\"",
-        crate::L1_NAME
+        crate::l1_name()
     );
     assert_eq!(serialized, expected);
 
@@ -3566,7 +3566,7 @@ fn test_kill_checkpoint_change_distribution() {
     let extra_change = Amount::from_sat(100_000); // This should be distributed among unstakes
     let script_pub_key = committee_address
         .clone()
-        .require_network(NETWORK)
+        .require_network(network())
         .unwrap()
         .script_pubkey();
     let unspent = vec![bitcoincore_rpc::json::ListUnspentResultEntry {
@@ -3607,7 +3607,7 @@ fn test_kill_checkpoint_change_distribution() {
 
     // Check that there's no change output in the transaction
     let committee_script = committee_address
-        .require_network(NETWORK)
+        .require_network(network())
         .unwrap()
         .script_pubkey();
     let change_outputs: Vec<_> = psbt
@@ -5204,4 +5204,203 @@ fn reveals_after_a_later_checkpoint_update_their_own_checkpoint_records() {
     apply_reveal(&db, &r0, 102);
     apply_reveal(&db, &r1, 102);
     assert_checkpoint_records(&db, source.id, &[(&c0, &r0, 102), (&c1, &r1, 102)]);
+}
+
+/// `tx` with output 0 changed: its data followed by a second push, its data without `OP_RETURN`,
+/// its data in a non-minimal push, and output 0 moved after the last output
+fn with_malformed_output_0(tx: &Transaction) -> [Transaction; 4] {
+    use bitcoin::blockdata::script::{Builder, Instruction};
+    let data = tx.output[0]
+        .script_pubkey
+        .instructions()
+        .find_map(|ins| match ins {
+            Ok(Instruction::PushBytes(data)) => Some(data.as_bytes().to_vec()),
+            _ => None,
+        })
+        .expect("a push in output 0");
+    let mut nonminimal = match data.len() {
+        0..=75 => vec![0x6a, 0x4c, data.len() as u8],
+        _ => [&[0x6a, 0x4d][..], &(data.len() as u16).to_le_bytes()].concat(),
+    };
+    nonminimal.extend_from_slice(&data);
+    let data: &bitcoin::script::PushBytes = data.as_slice().try_into().unwrap();
+    let scripts = [
+        Builder::new()
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+            .push_slice(data)
+            .push_slice([0xab, 0xcd])
+            .into_script(),
+        Builder::new().push_slice(data).into_script(),
+        bitcoin::ScriptBuf::from_bytes(nonminimal),
+    ];
+    let mut outside_output_0 = tx.clone();
+    let message = std::mem::replace(
+        &mut outside_output_0.output[0],
+        bitcoin::TxOut {
+            value: Amount::ZERO,
+            script_pubkey: bitcoin::ScriptBuf::new(),
+        },
+    );
+    outside_output_0.output.push(message);
+    let [second_push, no_op_return, nonminimal] = scripts.map(|script_pubkey| {
+        let mut tx = tx.clone();
+        tx.output[0].script_pubkey = script_pubkey;
+        tx
+    });
+    [second_push, no_op_return, nonminimal, outside_output_0]
+}
+
+/// A saved subnet whose first validator has the key of the returned keypair
+fn saved_subnet_with_validator_key(db: &db::HeedDb) -> (db::SubnetState, Keypair) {
+    use crate::db::SubnetValidators;
+    set_test_fvm_network();
+    let mut subnet = test_utils::generate_subnet(4);
+    let keypair = test_utils::generate_keypairs(1)[0];
+    subnet.committee.validators[0].pubkey = keypair.x_only_public_key().0;
+    subnet.committee.multisig_address = subnet.committee.validators.multisig_address(&subnet.id);
+    save_subnets(db, &[&subnet]);
+    (subnet, keypair)
+}
+
+fn with_one_input(mut tx: Transaction) -> Transaction {
+    tx.input = vec![bitcoin::TxIn {
+        previous_output: bitcoin::OutPoint::new(Txid::all_zeros(), 0),
+        ..Default::default()
+    }];
+    tx
+}
+
+#[test]
+fn a_fund_message_needs_op_return_and_one_minimal_push_in_output_0() {
+    set_test_fvm_network();
+    let msg = IpcFundSubnetMsg {
+        subnet_id: test_utils::generate_subnet_id(),
+        amount: Amount::from_sat(10_000),
+        address: alloy_primitives::Address::repeat_byte(7),
+    };
+    let multisig = test_utils::generate_subnet(2).committee.address_checked();
+    let tx = msg.to_tx(DEFAULT_BTC_FEE_RATE, &multisig).unwrap();
+
+    assert!(IpcFundSubnetMsg::from_tx(&tx).is_ok());
+    for malformed in with_malformed_output_0(&tx) {
+        assert!(IpcFundSubnetMsg::from_tx(&malformed).is_err());
+    }
+}
+
+#[test]
+fn a_checkpoint_needs_op_return_and_one_minimal_push_in_output_0() {
+    set_test_fvm_network();
+    let db = create_test_db();
+    let source = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source]);
+    let tx = checkpoint_tx(&checkpoint_msg(&source, 7, vec![], vec![]), &source);
+    let txn = db.read_txn().unwrap();
+
+    assert!(IpcCheckpointSubnetMsg::from_checkpoint_tx(&db, &txn, &tx).is_ok());
+    assert!(IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&tx.output[0]).is_ok());
+    for malformed in with_malformed_output_0(&tx) {
+        assert!(IpcCheckpointSubnetMsg::from_checkpoint_tx(&db, &txn, &malformed).is_err());
+        assert!(
+            IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&malformed.output[0])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_stake_message_needs_op_return_and_one_minimal_push_in_output_0() {
+    let db = create_test_db();
+    let (subnet, keypair) = saved_subnet_with_validator_key(&db);
+    let msg = IpcStakeCollateralMsg {
+        subnet_id: subnet.id,
+        amount: Amount::from_sat(5_500_000),
+        pubkey: keypair.x_only_public_key().0,
+    };
+    let tx = msg
+        .to_tx(DEFAULT_BTC_FEE_RATE, &subnet.committee.address_checked())
+        .unwrap();
+    let txn = db.read_txn().unwrap();
+
+    assert!(IpcStakeCollateralMsg::from_tx(&db, &txn, &tx).is_ok());
+    for malformed in with_malformed_output_0(&tx) {
+        assert!(IpcStakeCollateralMsg::from_tx(&db, &txn, &malformed).is_err());
+    }
+}
+
+#[test]
+fn an_unstake_message_needs_op_return_and_one_minimal_push_in_output_0() {
+    let db = create_test_db();
+    let (subnet, keypair) = saved_subnet_with_validator_key(&db);
+    let msg = IpcUnstakeCollateralMsg {
+        subnet_id: subnet.id,
+        amount: Amount::from_sat(5_500_000),
+        pubkey: Some(keypair.x_only_public_key().0),
+    };
+    let signature = msg.make_signature(&Txid::all_zeros(), keypair.secret_key());
+    let tx = with_one_input(
+        msg.to_tx(
+            DEFAULT_BTC_FEE_RATE,
+            &subnet.committee.address_checked(),
+            signature,
+        )
+        .unwrap(),
+    );
+    let txn = db.read_txn().unwrap();
+
+    assert!(IpcUnstakeCollateralMsg::from_tx(&db, &txn, &tx).is_ok());
+    for malformed in with_malformed_output_0(&tx) {
+        assert!(IpcUnstakeCollateralMsg::from_tx(&db, &txn, &malformed).is_err());
+    }
+}
+
+#[test]
+fn a_kill_message_needs_op_return_and_one_minimal_push_in_output_0() {
+    let db = create_test_db();
+    let (subnet, keypair) = saved_subnet_with_validator_key(&db);
+    let msg = IpcKillSubnetMsg {
+        subnet_id: subnet.id,
+        pubkey: Some(keypair.x_only_public_key().0),
+    };
+    let signature = msg.make_signature(&Txid::all_zeros(), keypair.secret_key());
+    let tx = with_one_input(
+        msg.to_tx(
+            DEFAULT_BTC_FEE_RATE,
+            &subnet.committee.address_checked(),
+            signature,
+        )
+        .unwrap(),
+    );
+    let txn = db.read_txn().unwrap();
+
+    assert!(IpcKillSubnetMsg::from_tx(&db, &txn, &tx).is_ok());
+    for malformed in with_malformed_output_0(&tx) {
+        assert!(IpcKillSubnetMsg::from_tx(&db, &txn, &malformed).is_err());
+    }
+}
+
+#[test]
+fn a_batch_transfer_needs_op_return_and_one_minimal_push_in_output_0_of_its_checkpoint() {
+    set_test_fvm_network();
+    let db = create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let destination = test_utils::generate_subnet(2);
+    save_subnets(&db, &[&source, &destination]);
+    let msg = checkpoint_msg(&source, 7, vec![], vec![transfer(&destination, 5_000)]);
+    let tx = checkpoint_tx(&msg, &source);
+    let IpcMessage::BatchTransfer(mut batch) =
+        IpcMessage::from_reveal_inputs(&reveal_of(&msg, &tx))
+            .swap_remove(0)
+            .1
+    else {
+        panic!("a batch transfer in input 0")
+    };
+    let txn = db.read_txn().unwrap();
+
+    assert!(batch.validate_for_checkpoint(&db, &txn, &tx).is_ok());
+    for malformed in with_malformed_output_0(&tx) {
+        batch.checkpoint_txid = malformed.compute_txid();
+        assert!(batch
+            .validate_for_checkpoint(&db, &txn, &malformed)
+            .is_err());
+    }
 }

@@ -6,17 +6,28 @@ The `ipc-cli` commands for subnets whose parent is Bitcoin L1. Commands that act
 
 - **Configuration.** `ipc-cli` reads `~/.ipc/config.toml`, or the file given with `--config-path`. The entry of the parent subnet names its provider (URL and bearer token).
 - **Default key.** An optional `--from` or `--to` defaults to the default key of the EVM keystore.
-- **Bitcoin L1 transactions.** The provider funds and signs them with its wallet, at its Bitcoin L1 node's fee estimate, and with the validator key for a validator.
+- **Bitcoin L1 transactions.** The provider funds and signs them with its wallet, and with its validator key of the subnet for a validator ([keys of the provider](modules.md#keys-of-the-provider)), except the exit transaction: the provider signs it with the validator key only, and its inputs pay the fee. A command that submits a transaction paid by the wallet or an exit transaction takes an optional `--fee-rate <sat/vB>`, which sets the transaction's [fee rate](encoding.md#fee-rate) (`--fee-rate` **unimplemented**).
 - **Heights.** "submitted at height `<n>`" gives the last Bitcoin block that the monitor has processed at submission, not the Bitcoin block that includes the transaction.
 - **Output.** Lines go to stdout. A line marked "logs" is a log line, with timestamp and level, shown at log level `info`.
 - **Errors.** Any error ends the command with exit code 1 and `main process failed: <error>`. A subnet missing from the configuration gives `subnet not found: <id>; known subnets: [<ids>]`. A provider error gives `JSON-RPC error: code=<code>, message=<message>, details=<details>`.
+
+## Commands that configure the provider
+
+### Import a validator key
+
+```
+ipc-cli wallet import --wallet-type btc --subnet <id> --path <key file>
+```
+
+- Parameters: `--path` is the file of the validator's secret key for the subnet, 64 hex characters.
+- Action: passes the key file to the running provider for the subnet ([keys of the provider](modules.md#keys-of-the-provider)). The provider checks the file, stores the key for the subnet durably and signs for the subnet at once, without a restart. A missing or unreadable file gives an error and leaves the provider as it was (command **unimplemented**: `wallet import` stores a `btc` key in the local keystore, and the provider loads one validator key at start).
 
 ## Commands that act on Bitcoin L1
 
 ### Create a subnet
 
 ```
-ipc-cli subnet create --parent <prefix> --min-validators <n> --bottomup-check-period <n> [--active-validators-limit <n>] btc --min-validator-stake <sats> --power-unit-exponent <p> [--min-cross-msg-fee <sats>] --validator-whitelist <keys> --epoch-length <n> --min-timeout <n> --max-timeout <n> --min-deposit <sats> --kill-vote-period <n> --kill-delay-period <n>
+ipc-cli subnet create --parent <prefix> --min-validators <n> --bottomup-check-period <n> [--active-validators-limit <n>] btc --min-validator-stake <sats> --power-unit-exponent <p> [--min-cross-msg-fee <sats>] --validator-whitelist <keys> --epoch-length <n> --min-timeout <n> --max-timeout <n> --min-deposit <sats> --kill-vote-period <n> --kill-delay-period <n> [--fee-rate <sat/vB>]
 ```
 
 - Parameters: `--parent` is the prefix of the Bitcoin L1 network ([network parameters](lifecycle.md#network-parameters)). `--validator-whitelist` is a comma-separated list of x-only keys in hex. `--epoch-length` sets `K`. Every other flag sets the [subnet parameter](lifecycle.md#subnet-parameters) of the same name. Defaults: `--active-validators-limit` 100, `--min-cross-msg-fee` 1.
@@ -26,17 +37,28 @@ ipc-cli subnet create --parent <prefix> --min-validators <n> --bottomup-check-pe
 ### Join
 
 ```
-ipc-cli subnet join-ue [--from <address>] --subnet <id> --collateral <sats> --ip <ip:port> --backup-address <address> --epochs <n>
+ipc-cli subnet join-ue [--from <address>] --subnet <id> --collateral <sats> --ip <ip:port> --backup-address <address> --epochs <n> [--fee-rate <sat/vB>]
 ```
 
-- Parameters: `--from` is the validator's EVM key, whose x-only key is `pk` and must be the provider's validator key. `--ip` is the validator's network address. `--backup-address` is the Bitcoin L1 address to which the exit transaction pays the collateral. `--epochs` is the number of epochs for which the collateral UTXO seats the validator, from `min_timeout` to `max_timeout`.
+- Parameters: `--from` is the validator's EVM key, whose x-only key is `pk` and must be the provider's validator key of the subnet. `--ip` is the validator's network address. `--backup-address` is the Bitcoin L1 address to which the exit transaction pays the collateral. `--epochs` is the number of epochs for which the collateral UTXO seats the validator, from `min_timeout` to `max_timeout`.
 - Action: submits a [join transaction](transactions/join.md) that names the current configuration, with the timeout `T` set from `--epochs`. The provider does not wait for its monitor. It refuses the join, without any transaction, when a check of [creating the transaction](transactions/join.md#creating-the-transaction) fails, for example when its validator key or its EOTS key joined before or when the total power would exceed its maximum. Otherwise, a provider that holds no [EOTS key](slashing.md#eots-key-and-eots-nonce-commitments) for the subnet generates one and its nonce seed, and keeps both for the subnet's EOTS votes.
 - Returns: `join-ue transaction submitted at height: <n>`.
+
+### Multisig join, stake and unstake
+
+```
+ipc-cli subnet join [--from <address>] --subnet <id> btc --collateral <sats> --ip <ip:port> --backup-address <address> [--fee-rate <sat/vB>]
+ipc-cli subnet stake --subnet <id> btc [--validator-address <address>] --collateral <sats> [--fee-rate <sat/vB>]
+ipc-cli subnet unstake --subnet <id> btc --collateral <sats>
+```
+
+- Action: submits a [multisig join, stake or unstake](transactions/join.md#multisig-join-stake-and-unstake). The multisig join and the stake pay `--collateral` to the subnet's multisig, and the unstake withdraws it.
+- Returns: for the join, `join transaction submitted at height: <n>`.
 
 ### Stake
 
 ```
-ipc-cli subnet stake-ue [--from <address>] --subnet <id> --collateral <sats> --epochs <n> [--renew <txid:vout>]
+ipc-cli subnet stake-ue [--from <address>] --subnet <id> --collateral <sats> --epochs <n> [--renew <txid:vout>] [--fee-rate <sat/vB>]
 ```
 
 - Parameters: `--epochs` as for the join. `--renew` is a matured collateral UTXO of the validator that the stake transaction spends.
@@ -46,7 +68,7 @@ ipc-cli subnet stake-ue [--from <address>] --subnet <id> --collateral <sats> --e
 ### Exit with the matured collateral UTXOs
 
 ```
-ipc-cli subnet unstake-ue --subnet <id>
+ipc-cli subnet unstake-ue --subnet <id> [--fee-rate <sat/vB>]
 ```
 
 - Action: submits an [exit transaction](transactions/exit.md).
@@ -82,7 +104,7 @@ ipc-cli subnet kill --subnet <id> btc
 ### Deposit into the subnet
 
 ```
-ipc-cli cross-msg fund --subnet <id> btc [--to <address>] <sats>
+ipc-cli cross-msg fund --subnet <id> btc [--to <address>] [--fee-rate <sat/vB>] <sats>
 ```
 
 - Parameters: `--to` is the EVM address to credit.
@@ -92,10 +114,11 @@ ipc-cli cross-msg fund --subnet <id> btc [--to <address>] <sats>
 ### Top up the fee reserve
 
 ```
-ipc-cli cross-msg fee-top-up --subnet <id> btc <sats>
+ipc-cli cross-msg fee-top-up --subnet <id> btc --validator <key> [--fee-rate <sat/vB>] <sats>
 ```
 
-- Action: submits a fee top-up transaction ([deposit](transactions/deposit.md)) (command **unimplemented**).
+- Parameters: `--validator` is the x-only key, in hex, of the validator that the fee top-up pays for. Anyone may pay for a validator.
+- Action: submits a fee top-up transaction ([deposit](transactions/deposit.md)) that names the validator (command **unimplemented**). A validator's provider also pays the validator's share of the [fee reserve](lifecycle.md#fee-reserve) on its own.
 - Returns: `fee top-up submitted at height: <n>`.
 
 ### Run the checkpoint relayer
@@ -105,8 +128,8 @@ ipc-cli checkpoint relayer --subnet <id> [--checkpoint-interval-sec <s>] [--fina
 ```
 
 - Parameters: defaults `--checkpoint-interval-sec` 15, `--finalization-blocks` 0, `--max-parallelism` 4. Metrics are served only with `--metrics-address`.
-- Action: every interval, reads the next [checkpoint](transactions/checkpoint.md) and its Bitcoin signatures from the subnet, has its provider combine them, and submits the checkpoint with its batch-transfer transaction once the signatures reach the threshold ([creating the checkpoint](transactions/checkpoint.md#creating-the-transaction)). Every validator runs it.
-- Returns: runs until stopped. Logs `checkpoint submitted on btc at height: <n>` for each checkpoint and `cannot submit checkpoint due to: <error>` on a failure.
+- Action: every interval, reads the [checkpoints](transactions/checkpoint.md) and their Bitcoin signatures from the subnet, has its provider combine them, and, once the signatures reach the threshold, submits each checkpoint and then its batch-transfer transaction, again until the monitor has recorded both ([creating the checkpoint](transactions/checkpoint.md#creating-the-transaction)). Every validator runs it.
+- Returns: runs until stopped. Logs `checkpoint submitted on btc at height: <n>` for each checkpoint and `cannot submit checkpoint due to: <error>` on a failure. It logs at level info a submitted transaction, a transaction that the Bitcoin L1 node already holds, and a wait for signatures, finality, the fee reserve or the next checkpoint. It logs at level error an RPC failure, an invalid transaction, and an input that another transaction spent, with the txid of that transaction (log levels **unimplemented**).
 
 ## Queries of the monitor's state
 
@@ -171,7 +194,7 @@ ipc-cli cross-msg release [--from <address>] --subnet <id> btc --to <address> <s
 ```
 
 - Parameters: `--to` is the Bitcoin L1 address to pay.
-- Action: a withdrawal on the subnet, which a later [checkpoint](transactions/checkpoint.md) pays.
+- Action: a withdrawal on the subnet, which a later [checkpoint](transactions/checkpoint.md) pays. The gateway refuses a withdrawal below 546 sat or that is not a whole number of satoshis, and does not check the address (**unimplemented**). A withdrawal to an address that is not a Bitcoin L1 address of the network is lost ([creating the checkpoint](transactions/checkpoint.md#creating-the-transaction)).
 - Returns: `release performed in epoch: <subnet height>`.
 
 ### Transfer BTC to another subnet
@@ -253,7 +276,7 @@ These commands need neither the provider nor the subnet.
 ### Generate the EOTS key
 
 - Parameters: the paths of the two files to write.
-- Action: generates a validator's EOTS key and its nonce seed ([EOTS key](slashing.md#eots-key-and-eots-nonce-commitments)), each a random 32-byte secret, and writes each to its file as 64 hex characters: the secret key of the EOTS key to the file that the provider loads from `EOTS_SK_PATH`, and the nonce seed to the file that it loads from `EOTS_SEED_PATH` (command **unimplemented**: the provider generates both at a [join](#join) when it holds no EOTS key for the subnet, into `eots.<txid20>.sk` and `eots.<txid20>.seed` next to the validator key file, with `txid20` the subnet's, and never replaces an existing file; `EOTS_SK_PATH` and `EOTS_SEED_PATH` name one more key, the key of the subnet whose join carries it).
+- Action: generates a validator's EOTS key and its nonce seed ([EOTS key](slashing.md#eots-key-and-eots-nonce-commitments)), each a random 32-byte secret, and writes each to its file as 64 hex characters: the secret key of the EOTS key to the file that the provider loads from `EOTS_SK_PATH`, and the nonce seed to the file that it loads from `EOTS_SEED_PATH` (command **unimplemented**: the provider generates both at a [join](#join) when it holds no EOTS key for the subnet, into `eots.<txid20>.sk` and `eots.<txid20>.seed` next to the subnet's validator key file, with `txid20` the subnet's, and never replaces an existing file; `EOTS_SK_PATH` and `EOTS_SEED_PATH` name one more key, the key of the subnet whose join carries it).
 - Returns: the EOTS key `pk_eots`, an x-only key, as 64 hex characters.
 
-The other `wallet` commands, the `util` commands and `config init` are local.
+The other `wallet` commands, `wallet import` without `--subnet`, the `util` commands and `config init` are local.

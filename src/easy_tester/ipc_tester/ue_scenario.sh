@@ -647,7 +647,6 @@ EOF
 
 step_create() {
   say "1. create the subnet (validator1), validators 1-6 whitelisted"
-  [ -n "${UE_ACTIVATION_HEIGHT:-}" ] || fail "UE_ACTIVATION_HEIGHT is not set in the container (start with UE_ACTIVATION_HEIGHT=1 make local-up)"
   local whitelist out
   whitelist=$(for n in 1 2 3 4 5 6; do xonly "$n"; done | paste -sd,)
   out=$(cli 1 subnet create --parent "$PARENT" --min-validators "$MIN_VALIDATORS" \

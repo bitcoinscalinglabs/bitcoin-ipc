@@ -5,10 +5,10 @@ This document follows a subnet from creation to end: who submits which transacti
 ## Actors
 
 - The **creator** chooses the subnet's parameters and submits the create transaction.
-- A **validator** holds a validator key, an x-only key with even Y. Through its provider, it joins with a *collateral*, locked in its own collateral UTXO ([join](transactions/join.md)), signs checkpoints and slash transactions, submits checkpoints to Bitcoin L1 and exits after its collateral UTXO matures. It runs a subnet node.
+- A **validator** holds a validator key, an x-only key with even Y. Through its provider, it joins with a *collateral*, locked in its own collateral UTXO ([join](transactions/join.md)), signs checkpoints and slash transactions ([signatures of the validators](#signatures-of-the-validators)), submits checkpoints to Bitcoin L1 and exits after its collateral UTXO matures. It runs a subnet node.
 - A **user** deposits BTC into a subnet, transfers within and between subnets, and withdraws to Bitcoin L1.
 - The **subnet** is the validators of its current configuration running its consensus. It produces subnet blocks, decides the content of each checkpoint and collects the validators' signatures.
-- A **provider** serves one validator or user. It builds, signs and submits their Bitcoin L1 transactions with its wallet and the validator key, and answers queries from its monitor's state.
+- A **provider** serves one validator or user. It builds, signs and submits their Bitcoin L1 transactions with its wallet and the validator key, and answers queries from its monitor's state. A validator's provider runs on the validator's machine and serves every subnet of the validator, with one validator key per subnet ([keys of the provider](modules.md#keys-of-the-provider)).
 - A **monitor** reads final Bitcoin L1 blocks and derives the state of every subnet from them alone. All honest monitors hold the same state.
 
 [modules.md](modules.md) gives the programs that implement these roles.
@@ -17,7 +17,7 @@ This document follows a subnet from creation to end: who submits which transacti
 
 ### Network parameters
 
-A Bitcoin L1 block is final once at least `CONFIRMATIONS` Bitcoin blocks are on top of it. A deployment sets `CONFIRMATIONS` once, for all its monitors. The prefix of every subnet id names the Bitcoin L1 network:
+A Bitcoin L1 block is final once at least `CONFIRMATIONS` Bitcoin blocks are on top of it. A deployment sets the network, `CONFIRMATIONS` and a start height once, for all its monitors and providers. A monitor with no processed Bitcoin block starts at the start height, which must be at most the height of the create transaction of every subnet that the deployment runs. The prefix of every subnet id names the Bitcoin L1 network:
 
 | Network | Prefix |
 |---|---|
@@ -50,6 +50,7 @@ The creator sets every subnet parameter in the [create transaction](transactions
 | `K` | the length of an epoch, in Bitcoin L1 blocks |
 | `min_timeout`, `max_timeout` | the minimum and maximum number of epochs for which a collateral UTXO seats its owner |
 | `min_deposit` | the minimum value of a deposit or fee top-up transaction that the monitor credits, in satoshis (fee top-up transaction **unimplemented**) |
+| `Q` | the fee reserve, in satoshis, below which the validators pay fee top-up transactions ([fee reserve](#fee-reserve)) |
 | `kill_vote_period` | the number of subnet blocks for which a kill proposal stays open |
 | `kill_delay_period` | the number of epochs for which a subnet marked to be killed stays fully operational before its kill checkpoint |
 
@@ -63,7 +64,7 @@ A configuration of total power `P` has threshold `⌊2P / 3⌋ + 1`, except `C_w
 
 ## Configurations
 
-A configuration (`SubnetCommittee` in the code) is a set of validators, each with a key and a power, with its own multisig address on Bitcoin L1. A subnet's configurations are `C_wlist` (the whitelist configuration), `C_gen` (the genesis configuration), then `C_1`, `C_2`, …, where `C_e` is the configuration of epoch `e`. The *current configuration* is the configuration of the current epoch as the monitor sees it. The *next configuration* is the one that the monitor computes at the next cutoff ([epochs](#epochs)). In epoch 0, `C_gen` runs the subnet and `C_wlist` holds the funds and signs the checkpoints, so `C_wlist` is the previous configuration of epoch 1.
+A configuration (`SubnetCommittee` in the code) is a set of validators, each with a key and a power, with its own multisig address on Bitcoin L1. A subnet's configurations are `C_wlist` (the whitelist configuration), `C_gen` (the genesis configuration), then `C_1`, `C_2`, …, where `C_e` is the configuration of epoch `e`. The *current configuration* is the configuration of the current epoch as the monitor sees it. The *next configuration* is the one that the monitor computes at the next cutoff ([epochs](#epochs)). In epoch 0, `C_gen` runs the subnet and `C_wlist` holds the funds and signs the checkpoint inputs, so `C_wlist` is the previous configuration of epoch 1.
 
 ## Lifecycle
 
@@ -75,7 +76,7 @@ The creator submits the [create transaction](transactions/create-subnet.md). The
 
 - **Slashing.** On for every subnet whose parent is Bitcoin L1. No parameter or setting turns it off.
 - **EOTS finality.** On for a subnet whose parent is Bitcoin L1 and whose nodes have top-down finality on, the `[ipc.topdown]` section of the node's configuration file. This is a node setting, not a subnet parameter, so every node of the subnet must have it on. It is decided when the node starts and has no activation height. A node without EOTS finality takes a subnet block as final when CometBFT commits it.
-- **Reward minting.** On for a subnet whose genesis has reward parameters (an activation height and a snapshot length). They are not in the create transaction. The process that creates the genesis sets them, and every monitor must use the same values.
+- **Reward minting.** On for a subnet whose genesis has reward parameters ([reward minting](#reward-minting)).
 
 ### Configuration C_wlist
 
@@ -94,7 +95,7 @@ The subnet bootstraps at the `boot_validators`-th accepted join transaction, in 
 From `H_boot` on, the subnet produces subnet blocks with `C_gen` as its validator set. Epoch 0 prepares activation:
 
 1. The members of `C_wlist` sign the slash transaction of the join collateral UTXO of every member of `C_gen`. The subnet collects these slash pre-signatures ([slashing](slashing.md#before-bootstrap-and-in-epoch-0)).
-2. Every validator with a whitelisted key may submit a [join transaction](transactions/join.md), whose collateral UTXO names `C_wlist`. The members of `C_wlist` pre-sign its slash transaction ([slashing](slashing.md#before-bootstrap-and-in-epoch-0)). Users submit deposit transactions and validators fee top-up transactions (fee top-up **unimplemented**) to `MS(C_wlist)`, and each is a fund UTXO of `C_wlist`. A validator needs a balance on its subnet account to submit its signatures ([join](transactions/join.md#creating-the-transaction)).
+2. Every validator with a whitelisted key may submit a [join transaction](transactions/join.md), whose collateral UTXO names `C_wlist`. The members of `C_wlist` pre-sign its slash transaction ([slashing](slashing.md#before-bootstrap-and-in-epoch-0)). Users submit deposit transactions to `MS(C_wlist)`, and the validators that are to be seated in `C_1` pay their share of the [fee reserve](#fee-reserve) with fee top-up transactions to `MS(C_wlist)` (fee top-up **unimplemented**). Each is a fund UTXO of `C_wlist`. A validator needs a balance on its subnet account to submit its signatures ([join](transactions/join.md#creating-the-transaction)).
 3. Epoch 0 has as many regular checkpoints of `C_wlist` as needed, one per checkpoint height, until `H_0` ([checkpoints of epoch 0](transactions/checkpoint.md#checkpoints-of-epoch-0)). Their batch-transfer transactions carry the slash pre-signatures of the collateral UTXOs accepted before activation. Those of the join collateral UTXOs of `C_gen` may take several of these checkpoints ([slash pre-signatures](slashing.md#slash-pre-signatures)). The next checkpoint is the rotation checkpoint of epoch 1.
 4. The first *cutoff height* `H_0` is the first Bitcoin L1 height at which the join collateral UTXO of every member of `C_gen` is spent or [slashable](slashing.md#slashable-outputs). After the transactions of the Bitcoin block at `H_0`, the monitor sets `H_0`, computes `C_1` and activates the subnet. Epochs count from `H_0`.
 
@@ -108,11 +109,11 @@ Activation ends epoch 0, when the monitor sets `H_0`. The subnet becomes *active
 
 ### Computing configuration C_1
 
-The monitor computes `C_1` at `H_0`. `C_1` holds every validator whose join collateral UTXO is unspent and [slashable](slashing.md#slashable-outputs) at `H_0`, with a timeout `T > H_0 + 3K`: members of `C_gen` and validators that joined in epoch 0. A validator's power is that of the total value of its join collateral UTXO and of its stake collateral UTXOs of epoch 0 that meet the same conditions. A validator that joined in epoch 0 and is not in `C_1` can get a seat at a later cutoff under the rules of [C_e](#computing-configuration-c_e-for-e--2): its collateral UTXO names `C_wlist`, the previous configuration of epoch 1. `C_1` may be smaller than `C_gen` and than `boot_validators`, or empty. If `C_1` has fewer than `MIN_CONFIGURATION_SIZE` members, the subnet may not make progress.
+The monitor computes `C_1` at `H_0`. `C_1` holds every validator that has paid its share of the [fee reserve](#fee-reserve) in epoch 0 and whose join collateral UTXO is unspent and [slashable](slashing.md#slashable-outputs) at `H_0`, with a timeout `T > H_0 + 3K`: members of `C_gen` and validators that joined in epoch 0. A validator's power is that of the total value of its join collateral UTXO and of its stake collateral UTXOs of epoch 0 that meet the same conditions. Members of `C_gen` that joined with a multisig join: [multisig join, stake and unstake](transactions/join.md#multisig-join-stake-and-unstake). A validator that joined in epoch 0 and is not in `C_1` can get a seat at a later cutoff under the rules of [C_e](#computing-configuration-c_e-for-e--2): its collateral UTXO names `C_wlist`, the previous configuration of epoch 1. `C_1` may be smaller than `C_gen` and than `boot_validators`, or empty. If `C_1` has fewer than `MIN_CONFIGURATION_SIZE` members, the subnet may not make progress.
 
 ### After activation
 
-From activation until the subnet is killed, new validators submit [join transactions](transactions/join.md), and validators that have joined add or renew collateral with [stake transactions](transactions/stake.md) (stake transaction **unimplemented**). A collateral UTXO stops seating its owner before it [matures](#maturity-of-a-collateral-utxo). The owner then spends it with the [exit transaction](transactions/exit.md), or leaves earlier with a [cooperative exit](#cooperative-exit). Users submit [deposit transactions](transactions/deposit.md), and validators supply the fee reserve with fee top-up transactions (fee reserve and fee top-up transactions **unimplemented**). The subnet creates [checkpoints](#checkpoints). Anyone who learns the EOTS secret key of a validator that equivocated submits the [slash transaction](transactions/slash.md) of its collateral UTXO. The validators may vote to [kill the subnet](#the-end-of-a-subnet).
+From activation until the subnet is killed, new validators submit [join transactions](transactions/join.md), and validators that have joined add or renew collateral with [stake transactions](transactions/stake.md) (stake transaction **unimplemented**). A collateral UTXO stops seating its owner before it [matures](#maturity-of-a-collateral-utxo). The owner then spends it with the [exit transaction](transactions/exit.md), or leaves earlier with a [cooperative exit](#cooperative-exit). Users submit [deposit transactions](transactions/deposit.md), and validators supply the [fee reserve](#fee-reserve) with fee top-up transactions. The subnet creates [checkpoints](#checkpoints). Anyone who learns the EOTS secret key of a validator that equivocated submits the [slash transaction](transactions/slash.md) of its collateral UTXO. The validators may vote to [kill the subnet](#the-end-of-a-subnet).
 
 ### Epochs
 
@@ -126,9 +127,9 @@ When the monitor processes the cutoff block `H_{e−1}`, it computes `C_e`: ever
 
 1. is locked under the collateral script that names `C_{e−1}` (condition 1 **unimplemented**: the code seats a collateral UTXO whatever configuration its script names, because collateral refresh is not implemented),
 2. has a timeout `T > H_{e+2}`, and
-3. is slashable by the slash pre-signatures of checkpoints that the monitor has processed.
+3. is slashable by the slash pre-signatures of checkpoints that the monitor has processed,
 
-Each such validator has the power of the total value of those collateral UTXOs. `C_e` may be empty. If `C_e` has fewer than `MIN_CONFIGURATION_SIZE` members, the subnet may not make progress.
+and that has paid its share of the [fee reserve](#fee-reserve) in epoch `e − 1` if the fee reserve was below `Q` at `H_{e−2}`. Each such validator has the power of the total value of those collateral UTXOs. `C_e` may be empty. If `C_e` has fewer than `MIN_CONFIGURATION_SIZE` members, the subnet may not make progress.
 
 From the cutoff on, `C_e` is the current configuration: new deposit and join transactions name it. The subnet's validator set becomes `C_e` once the subnet [applies its configuration updates](#applying-configuration-updates-in-the-subnet). `C_{e−1}` then finalizes no further subnet block.
 
@@ -136,13 +137,13 @@ From the cutoff on, `C_e` is the current configuration: new deposit and join tra
 
 Every `bottomup_check_period` subnet blocks, the subnet creates a [checkpoint](transactions/checkpoint.md). A *checkpoint height* is the height of a subnet block at which the subnet creates a checkpoint.
 
-A checkpoint pays, from the subnet's fund UTXOs, the withdrawals and outgoing transfers that the subnet has recorded up to its subnet block, and carries slash pre-signatures. It also carries the configuration updates that the monitor has released up to that point. The monitor releases the [configuration updates](#configuration-updates) of `C_e` when the last Bitcoin block it has parsed is the cutoff `H_{e−1}`, which puts it in epoch `e`, and only then.
+A checkpoint pays, from the subnet's fund UTXOs, the withdrawals and outgoing transfers that the subnet has recorded up to its subnet block and given to no earlier checkpoint, within the [limits of one checkpoint](transactions/checkpoint.md#creating-the-transaction), and carries slash pre-signatures. It also carries the configuration updates that the monitor has released up to that point. The monitor releases the [configuration updates](#configuration-updates) of `C_e` when the last Bitcoin block it has parsed is the cutoff `H_{e−1}`, which puts it in epoch `e`, and only then.
 
 ### Regular and rotation checkpoints
 
-The **rotation checkpoint** of epoch `e ≥ 1` is the first checkpoint that the subnet creates after the monitor parses the cutoff block `H_{e−1}`. Each provider decides it from its own monitor and marks it with the flag bit `0x04` ([OP_RETURN data](transactions/checkpoint.md#op_return-data)). Every epoch has one, also when `C_e` equals `C_{e−1}`. When `MS(C_e)` differs from `MS(C_{e−1})`, the rotation checkpoint spends every fund UTXO under `MS(C_{e−1})` and pays its change to `MS(C_e)`. Otherwise it moves no funds. The rotation checkpoint of epoch 1 always spends the fund UTXOs under `MS(C_wlist)` and pays its change to `MS(C_1)`, also when `C_1` equals `C_gen`. The next checkpoints move the funds that do not fit. Every other checkpoint is a **regular checkpoint**, which pays its change to the multisig of its own configuration. A checkpoint belongs to the epoch of the latest rotation checkpoint at or before it, and to epoch 0 if there is none.
+The **rotation checkpoint** of epoch `e ≥ 1` is the first checkpoint of a subnet height `h` with `P_h ≥ H_{e−1}` ([parent finality](#applying-configuration-updates-in-the-subnet)). Each provider decides it from its monitor's state at `P_h` (**unimplemented**: the provider decides it from its monitor's latest state) and marks it with the flag bit `0x04` ([OP_RETURN data](transactions/checkpoint.md#op_return-data)). Every epoch has one, also when `C_e` equals `C_{e−1}`. When `MS(C_e)` differs from `MS(C_{e−1})`, the rotation checkpoint spends every fund UTXO under `MS(C_{e−1})` and pays its change to `MS(C_e)`. Otherwise it moves no funds. The rotation checkpoint of epoch 1 always spends the fund UTXOs under `MS(C_wlist)` and pays its change to `MS(C_1)`, also when `C_1` equals `C_gen`. The next checkpoints move the funds that do not fit. Every other checkpoint is a **regular checkpoint**, which pays its change to the multisig of its own configuration. A checkpoint belongs to the epoch of the latest rotation checkpoint at or before it, and to epoch 0 if there is none.
 
-**Assumption.** A Bitcoin block at height at most `H_e` includes the rotation checkpoint of epoch `e`. The validators must recreate it until a Bitcoin block includes it. If none up to `H_e` does, the monitor still computes `C_{e+1}` at `H_e`, and the subnet's funds stay under the configuration that the last rotation checkpoint adopted until the next rotation checkpoint moves them to the configuration of its own epoch. The monitor also accepts a rotation checkpoint in a Bitcoin block above `H_e` ([verifying the checkpoint](transactions/checkpoint.md#verifying-the-transaction)).
+**Assumption.** A Bitcoin block at height at most `H_e` includes the rotation checkpoint of epoch `e`. The validators must recreate it until a Bitcoin block includes it (recreation of a checkpoint whose input another transaction spent **unimplemented**). If none up to `H_e` does, the monitor still computes `C_{e+1}` at `H_e`, and the subnet's funds stay under the configuration that the last rotation checkpoint adopted until the next rotation checkpoint moves them to the configuration of its own epoch. The monitor also accepts a rotation checkpoint in a Bitcoin block above `H_e` ([verifying the checkpoint](transactions/checkpoint.md#verifying-the-transaction)).
 
 ### Configuration updates
 
@@ -163,18 +164,39 @@ The last change number of `C_2` is 7. At the cutoff `H_2`, one validator enters 
 
 ### Applying configuration updates in the subnet
 
-The subnet's *parent finality* is the latest Bitcoin L1 height that the subnet has committed. With each commit, the subnet stores in its gateway the configuration updates up to that height. Every node reads them from its own monitor, through its provider, and must wait while its monitor has not processed that height or is unreachable. When the subnet creates a checkpoint at the end of subnet block `h`, it applies every configuration update that it has stored and not yet applied. Each part of the subnet switches from the previous configuration to the resulting one at its own subnet block:
+The subnet's *parent finality* is the latest Bitcoin L1 height that the subnet has committed. `P_h` is the parent finality committed in subnet block `h`, the latest one at that subnet block. With each commit, the subnet stores in its gateway the configuration updates up to that height. Every node reads them from its own monitor, through its provider, and must wait while its monitor has not processed that height or is unreachable. When the subnet creates a checkpoint at the end of subnet block `h`, it applies every configuration update that it has stored and not yet applied. Each part of the subnet switches from the previous configuration to the resulting one at its own subnet block:
 
 - The consensus engine, which picks the proposer of each subnet block, and [EOTS votes](slashing.md#casting-an-eots-vote): from `h + 2`.
 - The gateway and the validators' votes on the parent finality: from `h + 1`.
 - Fendermint's lookup of the proposer of a subnet block: the previous and the resulting configuration, from `h + 1` until the subnet applies the next configuration updates.
-- Checkpoint signing: the previous configuration signs the checkpoint of `h`, the resulting one the checkpoints from `h + 2` on.
+- [Checkpoint signatures](#signatures-of-the-validators): the previous configuration signs the checkpoint of `h`, the resulting configuration every later checkpoint (**unimplemented**: a validator signs a checkpoint only if it is in the [validator set](slashing.md#casting-an-eots-vote) at the checkpoint height, which at `h + 1` is still the previous configuration).
+
+### Signatures of the validators
+
+A validator provides four kinds of signatures, all with its validator key except the EOTS vote:
+
+- **Checkpoint signature**: on the subnet's [checkpoint data](transactions/checkpoint.md#creating-the-transaction), by the subnet's configuration at that checkpoint ([applying configuration updates](#applying-configuration-updates-in-the-subnet)).
+- **Bitcoin signatures**: one per input of the checkpoint transaction, by the configuration that locks or names that input ([inputs](transactions/checkpoint.md#inputs)). Each input names its keys, so Bitcoin L1 needs no list of signers.
+- **Slash pre-signature**: on the slash transaction of a collateral UTXO or unbonding output, by the configuration that its slash leaf names ([slash pre-signatures](slashing.md#slash-pre-signatures)).
+- **EOTS vote**: on a subnet block, with the EOTS key, by the [validator set](slashing.md#casting-an-eots-vote) at its height.
+
+### Fee reserve
+
+Checkpoints pay their fees from the subnet's *fee reserve*, a part of its fund UTXOs ([fee reserve](transactions/checkpoint.md#fund-utxos)). The validators keep it filled with [fee top-up transactions](transactions/deposit.md) (fee reserve and fee top-up transactions **unimplemented**):
+
+- The monitor reads the fee reserve at the cutoff that starts an epoch: `H_{e−1}` for epoch `e ≥ 1`, after the transactions of its Bitcoin block. If it is below `Q`, every validator that is to be seated in `C_{e+1}` must pay its share during epoch `e`, with fee top-up transactions that name it. Otherwise nobody pays in epoch `e`.
+- The fee reserve starts at 0, so every validator that is to be seated in `C_1` pays its share during epoch 0, up to `H_0`.
+- A validator's share is `Q` times its stake divided by the total stake of the current configuration, rounded up to whole satoshis and at least `min_deposit`. Its stake is the total value of its collateral UTXOs that seat it in the current configuration. A validator that is not in the current configuration, such as one that joins, pays by the same formula with the total value of its own collateral UTXOs as its stake.
+- In epoch 0, each whitelisted validator pays `Q` divided by the number of keys of `whitelist`, rounded up to whole satoshis and at least `min_deposit`.
+- The monitor credits a fee top-up transaction to the validator key that it names, also when that key is not a validator of the subnet: a validator that joins pays before it is seated.
+- The monitor seats no validator that has not paid its share ([C_1](#computing-configuration-c_1), [C_e](#computing-configuration-c_e-for-e--2)). No validator can opt out.
+- Anyone may pay for a validator. The provider of a validator pays the validator's share automatically from its wallet.
 
 ### Collateral refresh
 
 Every collateral UTXO must move once per epoch to the newest configuration, so that no seated collateral UTXO stays locked under a configuration whose validators have exited (collateral refresh **unimplemented**). A checkpoint moves a collateral UTXO with a *refresh pair*: an input that spends the collateral UTXO and the output at the same index that recreates it ([checkpoint format](transactions/checkpoint.md#transaction-format)).
 
-- From the rotation checkpoint of epoch `e` on, checkpoints refresh each collateral UTXO locked under `C_{e−1}`, regular checkpoints included: the refresh pairs of many validators do not fit in one transaction, and an owner can sign only once `C_e` is known. The refresh pair recreates the collateral UTXO with the same value, keys and timeout and a slash leaf that names `C_e`. It needs the owner's signature and signatures of validators of `C_{e−1}` that reach its threshold.
+- From the rotation checkpoint of epoch `e` on, checkpoints refresh each collateral UTXO locked under `C_{e−1}`, regular checkpoints included: the refresh pairs of many validators do not fit in one transaction, and an owner can sign only once `C_e` is known. The refresh pair recreates the collateral UTXO with the same value, keys and timeout and a slash leaf that names `C_e`. It needs the owner's signature and Bitcoin signatures of validators of `C_{e−1}` that reach its threshold.
 - The validators must sign a refresh pair only for a collateral UTXO that matures after the end of epoch `e + 1`.
 - A collateral UTXO that no checkpoint refreshes loses its seat in the next configuration, unless no validator enters, leaves or changes its power at `H_{e−1}`: its script then already names `C_e`.
 - A validator of `C_{e−1}` must sign the refresh pairs and the checkpoint inputs locked under `C_{e−1}` until the end of epoch `e`, seated in `C_e` or not.
@@ -195,9 +217,13 @@ A collateral UTXO with timeout `T` seats its owner in `C_e` only if `T > H_{e+2}
 
 ### The end of a subnet
 
-A subnet ends when its validators kill it (kill procedure **unimplemented**). A member of the validator set submits a kill proposal on the subnet, which counts as its vote, and the other members vote. At most one proposal is open at a time, and a validator votes at most once per proposal. The subnet accepts the proposal if the current powers of its voters reach the threshold of their configuration within `kill_vote_period` subnet blocks. An expired proposal closes, and a new one may follow. The next checkpoint records the acceptance with the flag bit `0x02` ([OP_RETURN data](transactions/checkpoint.md#op_return-data)), and the monitor marks the subnet *to be killed*. From then on, every other subnet rejects transfers to it ([batch-transfer transaction](transactions/batch-transfer.md#creating-the-transaction)).
+A subnet ends when its validators kill it (kill procedure **unimplemented**). A member of the validator set submits a kill proposal on the subnet, which counts as its vote, and the other members vote. At most one proposal is open at a time, and a validator votes at most once per proposal. The subnet accepts the proposal if the current powers of its voters reach the threshold of their configuration within `kill_vote_period` subnet blocks. An expired proposal closes, and a new one may follow. The next checkpoint records the acceptance with the flag bit `0x02` ([OP_RETURN data](transactions/checkpoint.md#op_return-data)), and the monitor marks the subnet *to be killed*. From then on, the monitor accepts no deposit transaction for it ([deposit](transactions/deposit.md#verifying-the-transaction)), and every other subnet rejects transfers to it ([batch-transfer transaction](transactions/batch-transfer.md#creating-the-transaction)).
 
 If that checkpoint belongs to epoch `e`, the subnet stays fully operational up to the end of epoch `e + kill_delay_period`, so that users withdraw their funds. The rotation checkpoint of epoch `e + kill_delay_period + 1` is the [kill checkpoint](transactions/checkpoint.md#the-kill-checkpoint): it exits the collateral UTXOs whose owners signed a cooperative exit and burns the rest of the subnet's funds. When the monitor processes it, it marks the subnet *killed*. From then on it accepts no checkpoint, join or stake transaction, and computes no configuration. It still processes the kill checkpoint's batch-transfer transaction. The exit and slash transactions stay open on Bitcoin L1.
+
+### Reward minting
+
+A subnet whose genesis has reward parameters mints a reward token to the validators. The parameters are `activation_height`, a Bitcoin L1 height, and `snapshot_length`, a number of Bitcoin blocks. They are not in the create transaction: the process that creates the genesis sets them, and every monitor must use the same values. From `activation_height` on, the Bitcoin L1 heights form *snapshots* of `snapshot_length` Bitcoin blocks. At the end of every snapshot, the subnet mints the snapshot's reward to the validators in proportion to their stake. It mints every snapshot once, and every validator with a share receives it.
 
 ## Subnet status
 
@@ -218,14 +244,17 @@ Per subnet, with the code's names in parentheses:
 - **Configurations** (`committee::<subnet>:<n>`): the configuration of every epoch.
 - **Configuration updates** (`StakeChangeRequest`): per configuration from `C_1` on, each update with its kind, validator key and subnet address, amount, change number and the Bitcoin block at which the monitor released it.
 - **Checkpoints** (`SubnetCheckpoint`): number, subnet block hash and height, Bitcoin height and txid, the txid and height of its batch-transfer transaction, the configuration that its change pays and its last change number, and the flags.
-- **Fund UTXOs**: per configuration, the accepted outputs locked under its multisig.
+- **Fund UTXOs**: per configuration, the accepted outputs locked under its multisig, each with the Bitcoin height that accepted it and the Bitcoin height that spent it.
+- **Fee top-ups**: per epoch and validator key, the value of the accepted fee top-up transactions that name the key (fee top-up **unimplemented**).
 - **Rootnet messages** (`RootnetMessage`): the top-down messages for the subnet, numbered by a per-subnet message nonce from 0 (funds from deposit transactions and incoming transfers, ERC20 registrations, ERC20 transfers), each with the Bitcoin block that produced it.
 - **Validators**: per accepted join transaction, the validator key, EOTS key, backup address and subnet address.
 - **Collateral UTXOs** (`UeCollateral`): per accepted join and stake transaction, the collateral outpoint, value, `T`, validator key, backup address, named configuration and txid. Per collateral refresh and cooperative exit, the new collateral UTXO or unbonding output with the replaced collateral UTXO's backup address and, for an unbonding output, its Bitcoin height. Per output, its spend.
-- **Token balances**: per ERC20 token (home subnet, home token address) and subnet, the amount the subnet holds.
+- **Token registrations and balances**: per ERC20 token (home subnet, home token address), whether it is registered (registration record **unimplemented**), and per subnet the amount the subnet holds.
 - **Slash pre-signatures**: per collateral UTXO and unbonding output, those of the entry that made it slashable.
 - **EOTS nonce commitments**: per EOTS key, the [EOTS nonce commitments](encoding.md#eots-nonce-commitment) of its accepted join and stake transactions. A recorded EOTS key or EOTS nonce commitment never changes and is never removed.
 - The height of the last processed Bitcoin block.
+
+**State at a Bitcoin height.** The *state at Bitcoin height `H`* is the state after the monitor processed the Bitcoin block at `H`. The monitor answers for every Bitcoin height that it has processed, with the state at that height: an answer for `H` holds nothing that a Bitcoin block above `H` recorded or changed, and processing later Bitcoin blocks never changes it (answers for an earlier height **unimplemented**). For example, a fund UTXO at `H` is an output that the monitor accepted at a height `≤ H` and that no transaction spent at a height `≤ H`, and a checkpoint recorded at `H` has no batch-transfer transaction at `H` if a later Bitcoin block includes it. Every provider gets the same answer for the same height, whatever its monitor's last processed height.
 
 ## Processing Bitcoin L1 blocks
 
@@ -260,6 +289,7 @@ All bounds count Bitcoin L1 blocks.
 - **Observation.** Within `Δ_obs` Bitcoin blocks after a validator signs two conflicting subnet blocks, every honest validator observes it, and one of them submits the slash transaction of each unspent collateral UTXO and unbonding output of that validator. Within `Δ_obs` Bitcoin blocks after a Bitcoin block includes a new collateral UTXO or unbonding output created from them, one of them submits its slash transaction.
 - **Checkpoints per epoch.** In every epoch `e`, Bitcoin blocks up to `H_e` include the rotation checkpoint and, except in the epoch of the kill checkpoint, later checkpoints whose batch-transfer transactions carry the slash pre-signatures of the outputs that the rotation checkpoint created. Within the size of a standard transaction, the checkpoints of the epoch spend every fund UTXO of `C_{e−1}` (`C_wlist` in epoch 1), and the kill checkpoint every fund UTXO of the subnet.
 - **Honest validators.** In every configuration, the validators that are not honest hold less than 1/3 of the power. Slashing of equivocation needs only that they hold at most 2/3.
+- **Waiting checkpoints.** The Bitcoin L1 nodes run Bitcoin Core 27.2, whose mempool holds at most 25 unconfirmed transactions in one chain. At most about 12 checkpoints, with their batch-transfer transactions, wait for a Bitcoin block at a time. Every checkpoint pays at least the minimum relay fee rate of the Bitcoin L1 nodes: a later checkpoint cannot raise the fee of a checkpoint that their mempools refused.
 
 ### Choosing the parameter values
 
@@ -269,6 +299,8 @@ No monitor can check these conditions, because they relate the parameters to the
 - Transfers are safe and live if the source and the destination subnet both satisfy `K/2 ≥ 2d + Δ_cpt + Δ_sign + 2Δ_incl`, the condition on the fee reserve and the condition on regular checkpoints, with `Δ_sign` the maximum of the `Δ_sign` of the two subnets.
 - Deposits are safe and live if `K/2 ≥ d + Δ_incl`, which the first condition implies.
 - A validator that equivocates loses its collateral to the slash transaction if `K ≥ 2d + Δ_adopt + 2(Δ_obs + Δ_incl)`.
+
+The creator should choose `Q` of about the fees of the checkpoints of one epoch.
 
 A reasonable choice is `boot_validators = |whitelist|`. The threshold of `C_wlist` is then above 2/3 of its members. With a smaller value it may not be: a `whitelist` of 10 keys with `boot_validators = 4` has threshold 3, so 3 non-honest validators, which the [honest validators](#assumptions) assumption allows, can spend `MS(C_wlist)`. The cost is that the subnet bootstraps only if every whitelisted validator joins.
 

@@ -60,6 +60,10 @@ async fn main() -> std::io::Result<()> {
 
     let btc_rpc = Arc::new(bitcoin_utils::make_rpc_client_from_env());
     let btc_watchonly_rpc = Arc::new(bitcoin_utils::make_watchonly_rpc_client_from_env());
+    bitcoin_utils::check_node(&btc_rpc).map_err(|e| {
+        error!("{e}");
+        std::io::Error::other(e)
+    })?;
 
     // Set correct fvm network, before the vote database parses subnet ids
 

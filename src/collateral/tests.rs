@@ -7,7 +7,7 @@ use crate::ipc_lib::{
 use crate::test_utils::generate_keypairs;
 use crate::test_utils::{address_at, arb_amount, arb_keypair, arb_xonly};
 use crate::test_utils::{create_test_db, generate_subnet_id};
-use crate::{SubnetId, NETWORK};
+use crate::{network, SubnetId};
 use bitcoin::consensus::encode;
 use bitcoin::secp256k1::SecretKey;
 use bitcoin::taproot::TapLeafHash;
@@ -380,7 +380,7 @@ fn leaf_script_and_script_pubkey_are_stable() {
     assert_eq!(
         (
             spk.to_hex_string(),
-            Address::from_script(&spk, NETWORK).unwrap().to_string(),
+            Address::from_script(&spk, network()).unwrap().to_string(),
             hex::encode(&control_block[..33])
         ),
         (
@@ -409,7 +409,7 @@ fn leaf_script_and_script_pubkey_are_stable() {
     other_configuration.configuration.threshold = 3;
     assert_ne!(spk, other_configuration.script_pubkey(&secp).unwrap());
     // Address round trip
-    let address = Address::from_script(&spk, NETWORK).unwrap();
+    let address = Address::from_script(&spk, network()).unwrap();
     assert_eq!(address.script_pubkey(), spk);
 }
 
@@ -740,7 +740,7 @@ fn exit_tx_spends_matured_collaterals() {
     let (inputs, prevouts) = exit_inputs(&secp, &pubkey);
     let to = Address::from_str("bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n")
         .unwrap()
-        .require_network(NETWORK)
+        .require_network(network())
         .unwrap();
     let fee_rate = FeeRate::from_sat_per_vb(10).unwrap();
 
@@ -809,7 +809,7 @@ fn exit_tx_refuses_a_payout_below_the_dust_limit() {
     let (inputs, _) = exit_inputs(&secp, &keypair.x_only_public_key().0);
     let to = Address::from_str("bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n")
         .unwrap()
-        .require_network(NETWORK)
+        .require_network(network())
         .unwrap();
     let weight = build_ue_exit_tx(&secp, &inputs, &keypair, &to, FeeRate::BROADCAST_MIN)
         .unwrap()
@@ -1570,49 +1570,6 @@ fn replayed_block_gives_the_same_state() {
 }
 
 #[test]
-fn activation_switch_reconciles_with_the_database() {
-    let db = create_test_db();
-    // Nothing processed yet: any value is accepted and recorded
-    check_ue_activation(&db, None).unwrap();
-    check_ue_activation(&db, Some(5)).unwrap();
-    assert_eq!(db.get_ue_activation_height().unwrap(), Some(5));
-    check_ue_activation(&db, Some(5)).unwrap();
-
-    // Blocks up to 10 processed with the switch at 5: it cannot change
-    let mut txn = db.write_txn().unwrap();
-    db.set_last_processed_block(&mut txn, 10).unwrap();
-    txn.commit().unwrap();
-    check_ue_activation(&db, Some(5)).unwrap();
-    assert!(check_ue_activation(&db, Some(7)).is_err());
-    assert!(check_ue_activation(&db, Some(20)).is_err());
-    assert!(check_ue_activation(&db, None).is_err());
-    assert_eq!(db.get_ue_activation_height().unwrap(), Some(5));
-
-    // A switch wholly in the future can be set, moved and unset (block 11 counts as processed)
-    let db = create_test_db();
-    let mut txn = db.write_txn().unwrap();
-    db.set_last_processed_block(&mut txn, 10).unwrap();
-    txn.commit().unwrap();
-    assert!(check_ue_activation(&db, Some(10)).is_err());
-    assert!(check_ue_activation(&db, Some(11)).is_err());
-    check_ue_activation(&db, Some(12)).unwrap();
-    check_ue_activation(&db, Some(30)).unwrap();
-    check_ue_activation(&db, None).unwrap();
-    assert_eq!(db.get_ue_activation_height().unwrap(), None);
-
-    // A join-ue accepted in block 10 before a crash (recorded height 9): the switch is fixed
-    let db = create_test_db();
-    check_ue_activation(&db, Some(10)).unwrap();
-    let mut txn = db.write_txn().unwrap();
-    db.set_last_processed_block(&mut txn, 9).unwrap();
-    txn.commit().unwrap();
-    assert!(check_ue_activation(&db, None).is_err());
-    assert!(check_ue_activation(&db, Some(11)).is_err());
-    check_ue_activation(&db, Some(10)).unwrap();
-    assert_eq!(db.get_ue_activation_height().unwrap(), Some(10));
-}
-
-#[test]
 fn one_reveal_can_carry_a_ue_join_and_an_ordinary_join() {
     let secp = setup();
     let db = create_test_db();
@@ -2195,17 +2152,6 @@ fn chain_join_ue_and_exit() {
         .get_tx_out(&commit_txid, 1, Some(false))
         .unwrap()
         .is_none());
-}
-
-#[test]
-fn activation_height_from_env() {
-    std::env::remove_var(UE_ACTIVATION_HEIGHT_VAR);
-    assert_eq!(ue_activation_height(), None);
-    std::env::set_var(UE_ACTIVATION_HEIGHT_VAR, " 42 ");
-    assert_eq!(ue_activation_height(), Some(42));
-    std::env::set_var(UE_ACTIVATION_HEIGHT_VAR, "");
-    assert_eq!(ue_activation_height(), None);
-    std::env::remove_var(UE_ACTIVATION_HEIGHT_VAR);
 }
 
 /// Rule 2.6 with `K = 10`, `min_timeout = 1`, `max_timeout = 2`: `E_T` from the join's

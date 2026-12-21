@@ -26,7 +26,6 @@ RPC_USER=<rpc-user>
 RPC_PASS=<rpc-password>
 FUND_WALLET=<wallet-name>
 PROVIDER_AUTH_TOKEN=<provider-auth-token>
-UE_ACTIVATION_HEIGHT=<height>
 ACTIVATION_HEIGHT=<height>
 SNAPSHOT_LENGTH=<blocks>
 SUBNET_ID=<reward-subnet-id>
@@ -40,7 +39,6 @@ SUBNET_ID=<reward-subnet-id>
 | `RPC_USER`, `RPC_PASS` | the node's RPC credentials |
 | `FUND_WALLET` | the node's wallet that pays fees, collaterals and deposits |
 | `PROVIDER_AUTH_TOKEN` | the bearer token of the provider's JSON-RPC, a random secret such as the output of `openssl rand -hex 32` |
-| `UE_ACTIVATION_HEIGHT` | the Bitcoin height from which monitors accept joins. Unset: no join. Every client of a deployment uses the same value |
 | `ACTIVATION_HEIGHT`, `SNAPSHOT_LENGTH` | the reward parameters of the deployment. Every client of a deployment uses the same values |
 | `SUBNET_ID` | the deployment's reward subnet, `<prefix>/<address>`. `ipc-cli` takes its network prefix as the parent |
 | `SUBNET_ID2`, `URL`, `URL2`, `TOKEN`, `GATEWAY_ADDR`, `REGISTRY_ADDR` | optional. For `SUBNET_ID` with `URL`, and for `SUBNET_ID2` with `URL2`, the client adds an `ipc-cli` entry for that subnet with EVM endpoint `URL` + `TOKEN` (or `URL2` + `TOKEN`). Commands on the subnet and the relayer need it |

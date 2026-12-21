@@ -5,7 +5,7 @@ use rand::RngCore;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use crate::{easy_tester::reveal::RevealShape, ipc_lib::IpcCreateSubnetMsg, SubnetId, NETWORK};
+use crate::{easy_tester::reveal::RevealShape, ipc_lib::IpcCreateSubnetMsg, network, SubnetId};
 
 #[derive(Debug, Clone)]
 pub struct ValidatorSpec {
@@ -49,13 +49,10 @@ pub enum TesterConfig {
     Db {
         activation_height: Option<u64>,
         snapshot_length: Option<u64>,
-        /// Unilateral exit is on from this height; `None` = off
-        ue_activation_height: Option<u64>,
     },
     Monitor {
         activation_height: Option<u64>,
         snapshot_length: Option<u64>,
-        ue_activation_height: Option<u64>,
         monitor_log_level: Option<String>,
         provider_log_level: Option<String>,
     },
@@ -206,10 +203,12 @@ pub enum ScenarioCommand {
         seconds: u64,
     },
     /// Deposit native tokens (BTC) into a subnet for a given address.
+    /// `other_output` (monitor tester): output 1 pays the tester's wallet, not the multisig.
     Deposit {
         subnet_name: String,
         address_name: String,
         amount_sats: u64,
+        other_output: bool,
     },
     /// Queue an ERC20 cross-subnet transfer (queues ETX for next checkpoint).
     /// Db/MonitorTester: 4-arg form (no actors).
@@ -305,7 +304,7 @@ pub fn create_rand_backup_address(
     pubkey: XOnlyPublicKey,
 ) -> bitcoin::Address<bitcoin::address::NetworkUnchecked> {
     let secp = bitcoin::secp256k1::Secp256k1::new();
-    bitcoin::Address::p2tr(&secp, pubkey, None, NETWORK).into_unchecked()
+    bitcoin::Address::p2tr(&secp, pubkey, None, network()).into_unchecked()
 }
 
 pub fn generate_validator(name: &str, ordinal: usize) -> ValidatorSpec {

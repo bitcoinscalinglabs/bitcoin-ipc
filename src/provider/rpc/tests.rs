@@ -516,19 +516,6 @@ fn checkpoint_outputs_skip_ue_members() {
     assert_eq!(rotation_unstakes(&changes, &committee, &none).len(), 2);
 }
 
-/// The switch refuses while unset or above the tip.
-#[test]
-fn switch_gates_join_ue_and_unstakeue() {
-    assert!(check_ue_active(None, 1_000)
-        .unwrap_err()
-        .contains("not set"));
-    assert!(check_ue_active(Some(500), 499)
-        .unwrap_err()
-        .contains("active from block 500"));
-    check_ue_active(Some(500), 500).unwrap();
-    check_ue_active(Some(500), 501).unwrap();
-}
-
 /// `epochs` is optional in the request and absent in the join message.
 #[test]
 fn join_request_epochs_is_optional() {
@@ -713,9 +700,13 @@ impl jsonrpc::client::Transport for WalletRpc {
         let result = match request.method {
             "getblockcount" => serde_json::json!(self.0.lock().unwrap().tip),
             "getnewaddress" => {
-                serde_json::json!(
-                    Address::p2tr(&Secp256k1::new(), pubkey(9), None, crate::NETWORK).to_string()
+                serde_json::json!(Address::p2tr(
+                    &Secp256k1::new(),
+                    pubkey(9),
+                    None,
+                    crate::network()
                 )
+                .to_string())
             }
             "estimatesmartfee" => serde_json::json!({"feerate": 0.0001, "blocks": 6}),
             "listunspent" => {
@@ -2244,10 +2235,7 @@ async fn a_lagging_monitor_does_not_refuse_a_join() {
     let [(_, IpcMessage::JoinUe { msg, .. })] = &IpcMessage::from_reveal_inputs(&reveal)[..] else {
         panic!("the reveal carries one join-ue message");
     };
-    assert_eq!(
-        u64::from(msg.timeout),
-        100 - BTC_CONFIRMATIONS + (2 + 3) * 10
-    );
+    assert_eq!(u64::from(msg.timeout), 100 - confirmations() + (2 + 3) * 10);
 }
 
 #[tokio::test]

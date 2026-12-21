@@ -27,7 +27,7 @@ use crate::{
 };
 use crate::{
     multisig::{collateral_to_power, Power, WeightedKey},
-    NETWORK,
+    network,
 };
 
 pub fn generate_xonly_pubkeys(n: usize) -> Vec<XOnlyPublicKey> {
@@ -83,7 +83,7 @@ pub fn generate_subnet_id() -> SubnetId {
 pub fn generate_subnet(n_val: usize) -> db::SubnetState {
     use crate::{
         db, eth_utils::eth_addr_from_x_only_pubkey, multisig::create_subnet_multisig_address,
-        NETWORK,
+        network,
     };
     use bitcoin::Amount;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -143,9 +143,14 @@ pub fn generate_subnet(n_val: usize) -> db::SubnetState {
     let committee_keys: Vec<WeightedKey> = validators.iter().map(|v| (v.pubkey, 1)).collect();
 
     // Create multisig address
-    let multisig_address =
-        create_subnet_multisig_address(&secp, &subnet_id, &committee_keys, min_validators, NETWORK)
-            .unwrap();
+    let multisig_address = create_subnet_multisig_address(
+        &secp,
+        &subnet_id,
+        &committee_keys,
+        min_validators,
+        network(),
+    )
+    .unwrap();
     let multisig_address = multisig_address.as_unchecked();
 
     let committee = db::SubnetCommittee {
@@ -197,7 +202,7 @@ pub fn create_rand_addr() -> bitcoin::Address {
     let sk = SecretKey::new(&mut rand::thread_rng());
     let pk = PublicKey::from_secret_key(&secp, &sk);
     let xpk = XOnlyPublicKey::from(pk);
-    bitcoin::Address::p2tr(&secp, xpk, None, NETWORK)
+    bitcoin::Address::p2tr(&secp, xpk, None, network())
 }
 
 pub fn create_rand_eth_addr() -> alloy_primitives::Address {
@@ -345,7 +350,7 @@ pub fn checked(id: SubnetId, owner: u8, eots: u8, tx_marker: u8) -> CheckedJoinU
         subnet_id: id,
         collateral: Amount::from_sat(100_000),
         ip: "192.0.2.1:8080".parse().unwrap(),
-        backup_address: Address::p2tr(&secp, pubkey(owner), None, NETWORK).into_unchecked(),
+        backup_address: Address::p2tr(&secp, pubkey(owner), None, network()).into_unchecked(),
         pubkey: pubkey(owner),
     };
     CheckedJoinUe {

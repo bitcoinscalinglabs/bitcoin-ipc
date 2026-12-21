@@ -27,8 +27,13 @@ fn member(n: u8, sats: u64) -> SubnetValidator {
         subnet_address: eth_addr_from_x_only_pubkey(pubkey(n)),
         power: (sats / 10_000) as _,
         collateral: Amount::from_sat(sats),
-        backup_address: bitcoin::Address::p2tr(&Secp256k1::new(), pubkey(n), None, crate::NETWORK)
-            .into_unchecked(),
+        backup_address: bitcoin::Address::p2tr(
+            &Secp256k1::new(),
+            pubkey(n),
+            None,
+            crate::network(),
+        )
+        .into_unchecked(),
         ip: "192.0.2.1:8080".parse().unwrap(),
         join_txid: Txid::from_byte_array([n; 32]),
     }
@@ -946,9 +951,117 @@ async fn activation_with_no_qualifying_collateral_gives_an_empty_c_1() {
     assert_eq!(f.db.get_all_stake_changes(f.id).unwrap().len(), 4);
 }
 
+/// Whether the monitor records a fund rootnet message for a deposit transaction at `height` whose
+/// output 1 has `script_pubkey`; a refused deposit changes no subnet state and no nonce
+fn deposit_is_credited(f: &EpochZeroFixture, height: u64, script_pubkey: &bitcoin::Script) -> bool {
+    let recorded = || {
+        (
+            f.db.get_all_rootnet_msgs(f.id).unwrap().len(),
+            f.db.get_next_rootnet_msg_nonce(f.id).unwrap(),
+            serde_json::to_value(f.db.get_all_subnets().unwrap()).unwrap(),
+        )
+    };
+    let before = recorded();
+    let mut txn = f.db.write_txn().unwrap();
+    let saved = IpcFundSubnetMsg {
+        subnet_id: f.id,
+        amount: Amount::from_sat(1000),
+        address: alloy_primitives::Address::from([9; 20]),
+    }
+    .save_to_db(
+        &f.db,
+        &mut txn,
+        script_pubkey,
+        height,
+        BlockHash::from_byte_array([height as u8; 32]),
+        Txid::from_byte_array([height as u8; 32]),
+    );
+    txn.commit().unwrap();
+    let after = recorded();
+    if saved.is_ok() {
+        assert_eq!(after.0, before.0 + 1);
+    } else {
+        assert_eq!(after, before);
+    }
+    saved.is_ok()
+}
+
+#[tokio::test]
+async fn a_deposit_is_credited_only_if_output_1_pays_the_current_or_the_previous_configuration() {
+    let f = EpochZeroFixture::new([1000; 4]).await;
+    let genesis = f.db.get_subnet_genesis_info(f.id).unwrap().unwrap();
+    let c_wlist = genesis.multisig_address().script_pubkey();
+    let c_gen = genesis
+        .genesis_validators
+        .to_committee(&f.id, 0)
+        .address_checked()
+        .script_pubkey();
+    let another_subnets_c_wlist = genesis
+        .create_subnet_msg
+        .multisig_address_from_whitelist(&subnet(92))
+        .unwrap()
+        .script_pubkey();
+    let other = bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20]));
+    assert_ne!(c_gen, c_wlist);
+
+    assert!(!deposit_is_credited(&f, 103, &other));
+    assert!(!deposit_is_credited(&f, 103, &c_gen));
+    assert!(!deposit_is_credited(&f, 103, &another_subnets_c_wlist));
+    assert!(deposit_is_credited(&f, 104, &c_wlist));
+
+    // Between the cutoff of epoch 1 and its rotation checkpoint
+    let msg = f.message(&[1, 2, 3, 4]);
+    let (tx, reveal) = f.transactions(&msg);
+    f.accept(&msg, &tx, 110);
+    f.reveal(&reveal, 111).unwrap();
+    f.cutoff(111);
+    let state = f.state();
+    let c_1 = state.latest_committee();
+    let another_subnets_c_1 = c_1
+        .validators
+        .to_committee(&subnet(92), c_1.configuration_number)
+        .address_checked()
+        .script_pubkey();
+    let c_1 = c_1.address_checked().script_pubkey();
+    assert_ne!(c_1, c_wlist);
+
+    assert!(!deposit_is_credited(&f, 112, &other));
+    assert!(!deposit_is_credited(&f, 112, &another_subnets_c_1));
+    assert!(deposit_is_credited(&f, 113, &c_1));
+    assert!(deposit_is_credited(&f, 114, &c_wlist));
+
+    // After the rotation checkpoint of epoch 1
+    let mut txn = f.db.write_txn().unwrap();
+    rotation(&f, 4)
+        .save_to_db(
+            &f.db,
+            &mut txn,
+            115,
+            BlockHash::from_byte_array([115; 32]),
+            Txid::from_byte_array([0x97; 32]),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    let state = f.state();
+    assert!(state.waiting_committee.is_none());
+    assert_eq!(state.committee.address_checked().script_pubkey(), c_1);
+
+    assert!(!deposit_is_credited(&f, 116, &other));
+    assert!(!deposit_is_credited(&f, 116, &another_subnets_c_1));
+    assert!(deposit_is_credited(&f, 117, &c_1));
+    assert!(deposit_is_credited(&f, 118, &c_wlist));
+    assert_eq!(f.db.get_next_rootnet_msg_nonce(f.id).unwrap(), 5);
+}
+
 #[tokio::test]
 async fn epoch_zero_deposits_are_recorded_at_their_own_blocks_with_continuing_nonces() {
     let f = EpochZeroFixture::new([1000; 4]).await;
+    let c_wlist =
+        f.db.get_subnet_genesis_info(f.id)
+            .unwrap()
+            .unwrap()
+            .multisig_address()
+            .script_pubkey();
     for (i, sats) in [777, 330, 1001].into_iter().enumerate() {
         let mut txn = f.db.write_txn().unwrap();
         IpcFundSubnetMsg {
@@ -959,6 +1072,7 @@ async fn epoch_zero_deposits_are_recorded_at_their_own_blocks_with_continuing_no
         .save_to_db(
             &f.db,
             &mut txn,
+            &c_wlist,
             103 + i as u64,
             BlockHash::from_byte_array([i as u8; 32]),
             Txid::from_byte_array([i as u8 + 101; 32]),
@@ -1020,6 +1134,7 @@ async fn epoch_zero_deposits_are_recorded_at_their_own_blocks_with_continuing_no
     .save_to_db(
         &f.db,
         &mut txn,
+        &state.latest_committee().address_checked().script_pubkey(),
         112,
         BlockHash::from_byte_array([112; 32]),
         Txid::from_byte_array([104; 32]),

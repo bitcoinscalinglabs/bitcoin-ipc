@@ -15,7 +15,7 @@ The transaction is valid from Bitcoin block `T + 1` on (`OP_CHECKLOCKTIMEVERIFY`
 
 ## Creating the transaction
 
-The validator's provider builds it with `unstakeue`, with the validator key:
+The validator's provider builds it with `unstakeue`, with the validator key that it holds for the subnet ([keys of the provider](../modules.md#keys-of-the-provider)):
 
 1. It takes the unspent collateral UTXOs of the validator key in the subnet that have matured (`T` ≤ tip) and its unbonding outputs whose delay has passed.
 2. It keeps those that pay the same backup address as the latest of them, at most 1,000, so that the transaction stays within the 400,000 weight units of a standard transaction. A later call spends the rest.

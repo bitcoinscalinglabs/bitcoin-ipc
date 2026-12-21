@@ -23,7 +23,7 @@ run_cell() {
     docker ps -aq --filter name=^validator- | xargs -r docker rm -f >/dev/null
     docker network ls --format '{{.Name}}' | grep '^b4-' | xargs -r docker network rm >/dev/null
     docker image inspect fendermint:latest >/dev/null 2>&1 || build=1
-    BLOCK_INTERVAL=1 UE_ACTIVATION_HEIGHT=1 docker compose -f "$COMPOSE_FILE" up -d || rc=1
+    BLOCK_INTERVAL=1 docker compose -f "$COMPOSE_FILE" up -d || rc=1
 
     for i in $(seq 120); do
         n=$(docker exec bitcoin-ipc bitcoin-cli getblockcount 2>/dev/null)

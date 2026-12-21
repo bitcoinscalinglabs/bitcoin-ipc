@@ -150,6 +150,7 @@ pub trait Tester {
         _subnet_name: &str,
         _address_name: &str,
         _amount_sats: u64,
+        _other_output: bool,
     ) -> Result<(), EasyTesterError> {
         Err(EasyTesterError::runtime(
             "deposit is not supported by this tester",

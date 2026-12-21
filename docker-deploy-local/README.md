@@ -84,7 +84,7 @@ the host firewall.
 
 ## Unilateral exit and EOTS keys
 
-The stack starts with `UE_ACTIVATION_HEIGHT=1`, and `bootstrap_subnet_{a,b}_from_container.sh` join validators 1-4 with join-ue. The monitor refuses to start when the height differs from the one stored in its database, so data of a stack started with another value needs `make local-delete-data`.
+`bootstrap_subnet_{a,b}_from_container.sh` join validators 1-4 with join-ue.
 
 An EOTS key joins once across all subnets. A provider uses the key of `EOTS_SK_PATH` for one subnet, the one whose join carries it, and a join-ue to any other subnet generates that subnet's key as `eots.<txid20>.sk` next to the validator key. The devnet gives each validator two providers on the same monitor database and Bitcoin wallet, each with its own key in `EOTS_SK_PATH`:
 

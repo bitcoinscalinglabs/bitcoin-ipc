@@ -21,14 +21,14 @@ use bitcoin::{
     script::{Instruction, PushBytes},
     secp256k1::Secp256k1,
     taproot::{LeafVersion, TaprootBuilder},
-    Address, Amount, Block, BlockHash, FeeRate, Network, ScriptBuf, Txid, Weight, XOnlyPublicKey,
+    Address, Amount, Block, BlockHash, FeeRate, ScriptBuf, Txid, Weight, XOnlyPublicKey,
 };
 
 use bitcoincore_rpc::json::{EstimateMode, EstimateSmartFeeResult};
 use bitcoincore_rpc::{Auth, Client, RawTx, RpcApi};
 
 use crate::{
-    BTC_CONFIRMATIONS, DEFAULT_BTC_FEE_RATE, MAXIMUM_BTC_FEE_RATE, MINIMUM_BTC_FEE_RATE,
+    network, DEFAULT_BTC_FEE_RATE, MAXIMUM_BTC_FEE_RATE, MINIMUM_BTC_FEE_RATE,
     WATCHONLY_WALLET_SUFFIX,
 };
 
@@ -37,29 +37,39 @@ const WALLET_LOAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_m
 /// Maximum number of `load_wallet` attempts before giving up. 20 × 500 ms = 10 s,
 const WALLET_LOAD_MAX_RETRIES: u32 = 20;
 
-/// Returns the number of blocks to wait for before considering a
-/// confirmed in a given network.
-pub const fn confirmations(network: Network) -> u64 {
-    use Network::*;
-    match network {
-        Bitcoin | Testnet => 6,
-        Regtest | Signet | _ => 0,
-    }
-}
-
-pub fn get_confirmed_from_height(height: u64) -> Option<u64> {
-    // Since BTC_CONFIRMATIONS is 0 in regtest and sigtest
-    // Clippy will complain about absurd comparisons
-    #[allow(clippy::absurd_extreme_comparisons)]
-    if height < BTC_CONFIRMATIONS {
-        return None;
-    }
-    Some(height - BTC_CONFIRMATIONS)
-}
-
 //
 // BitcoinCore RPC
 //
+
+/// Checks that the Bitcoin L1 node runs on the deployment's network, has finished its
+/// initial block download and keeps the transaction index. The error names the failed check.
+pub fn check_node(rpc: &Client) -> Result<(), String> {
+    let info = rpc
+        .get_blockchain_info()
+        .map_err(|e| format!("Bitcoin L1 node check failed: getblockchaininfo: {e}"))?;
+    if info.chain != network() {
+        return Err(format!(
+            "Bitcoin L1 node check failed: the node runs on {}, the deployment's network is {}",
+            info.chain,
+            network()
+        ));
+    }
+    if info.initial_block_download {
+        return Err(
+            "Bitcoin L1 node check failed: the node has not finished its initial block download"
+                .to_string(),
+        );
+    }
+    let index = rpc
+        .get_index_info()
+        .map_err(|e| format!("Bitcoin L1 node check failed: getindexinfo: {e}"))?;
+    if index.txindex.is_none() {
+        return Err(
+            "Bitcoin L1 node check failed: the node keeps no transaction index".to_string(),
+        );
+    }
+    Ok(())
+}
 
 pub fn make_rpc_client_from_env() -> Client {
     let rpc_user = std::env::var("RPC_USER").expect("RPC_USER env var not defined");
@@ -286,6 +296,23 @@ pub fn make_op_return_script<T: AsRef<PushBytes>>(data: T) -> ScriptBuf {
         .push_opcode(bitcoin::opcodes::all::OP_RETURN)
         .push_slice(data)
         .into_script()
+}
+
+/// The data of `script` if it is `OP_RETURN` followed by one minimal push and nothing else.
+pub fn op_return_data(script: &bitcoin::Script) -> Option<&[u8]> {
+    let mut instructions = script.instructions_minimal();
+    match (
+        instructions.next(),
+        instructions.next(),
+        instructions.next(),
+    ) {
+        (Some(Ok(Instruction::Op(op))), Some(Ok(Instruction::PushBytes(data))), None)
+            if op == bitcoin::opcodes::all::OP_RETURN =>
+        {
+            Some(data.as_bytes())
+        }
+        _ => None,
+    }
 }
 
 /// Creates and submits two transactions to the Bitcoin network:
@@ -828,7 +855,108 @@ pub fn verify_schnorr_bytes(
 mod tests {
     use super::*;
     use bitcoin::opcodes::all::OP_CSV;
+    use bitcoincore_rpc::jsonrpc;
     use proptest::prelude::*;
+
+    /// Bitcoin L1 node that answers the calls of `check_node`.
+    struct NodeRpc {
+        chain: &'static str,
+        initial_block_download: bool,
+        txindex: bool,
+    }
+
+    impl jsonrpc::client::Transport for NodeRpc {
+        fn send_request(
+            &self,
+            request: jsonrpc::Request,
+        ) -> Result<jsonrpc::Response, jsonrpc::Error> {
+            let result = match request.method {
+                "getnetworkinfo" => serde_json::json!({ "version": 270200 }),
+                "getblockchaininfo" => serde_json::json!({
+                    "chain": self.chain,
+                    "blocks": 100,
+                    "headers": 100,
+                    "bestblockhash": BlockHash::all_zeros(),
+                    "difficulty": 1.0,
+                    "mediantime": 0,
+                    "verificationprogress": 1.0,
+                    "initialblockdownload": self.initial_block_download,
+                    "chainwork": "00",
+                    "size_on_disk": 0,
+                    "pruned": false,
+                    "warnings": "",
+                }),
+                "getindexinfo" => {
+                    let synced = serde_json::json!({ "synced": true, "best_block_height": 100 });
+                    let mut indexes = serde_json::json!({ "coinstatsindex": synced });
+                    if self.txindex {
+                        indexes["txindex"] = synced;
+                    }
+                    indexes
+                }
+                method => panic!("unexpected Bitcoin RPC method: {method}"),
+            };
+            Ok(jsonrpc::Response {
+                result: Some(jsonrpc::arg(result)),
+                error: None,
+                id: request.id,
+                jsonrpc: Some("2.0".into()),
+            })
+        }
+
+        fn send_batch(
+            &self,
+            requests: &[jsonrpc::Request],
+        ) -> Result<Vec<jsonrpc::Response>, jsonrpc::Error> {
+            requests
+                .iter()
+                .cloned()
+                .map(|r| self.send_request(r))
+                .collect()
+        }
+
+        fn fmt_target(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("test node")
+        }
+    }
+
+    fn check(
+        chain: &'static str,
+        initial_block_download: bool,
+        txindex: bool,
+    ) -> Result<(), String> {
+        let node = NodeRpc {
+            chain,
+            initial_block_download,
+            txindex,
+        };
+        check_node(&Client::from_jsonrpc(jsonrpc::Client::with_transport(node)))
+    }
+
+    #[test]
+    fn check_node_refuses_a_node_on_another_network() {
+        for chain in ["main", "test", "testnet4", "signet"] {
+            let err = check(chain, false, true).unwrap_err();
+            assert!(err.contains("network"), "{chain}: {err}");
+        }
+    }
+
+    #[test]
+    fn check_node_refuses_a_node_in_initial_block_download() {
+        let err = check("regtest", true, true).unwrap_err();
+        assert!(err.contains("initial block download"), "{err}");
+    }
+
+    #[test]
+    fn check_node_refuses_a_node_without_transaction_index() {
+        let err = check("regtest", false, false).unwrap_err();
+        assert!(err.contains("transaction index"), "{err}");
+    }
+
+    #[test]
+    fn check_node_accepts_a_node_that_passes_all_checks() {
+        assert_eq!(check("regtest", false, true), Ok(()));
+    }
 
     #[test]
     fn mempool_rejection_reads_a_package_result_without_allowed() {
@@ -1256,4 +1384,99 @@ mod tests {
         }
     }
 
+    /// `OP_RETURN` and one minimal push of `data`, written byte by byte
+    fn minimal_script(data: &[u8]) -> ScriptBuf {
+        let mut bytes = vec![0x6a];
+        match data.len() {
+            0..=75 => bytes.push(data.len() as u8),
+            76..=255 => bytes.extend_from_slice(&[0x4c, data.len() as u8]),
+            _ => unreachable!(),
+        }
+        bytes.extend_from_slice(data);
+        ScriptBuf::from_bytes(bytes)
+    }
+
+    #[test]
+    fn op_return_data_accepts_minimal_pushes_at_length_boundaries() {
+        for length in [0, 1, 46, 62, 75, 76, 77, 78, 255] {
+            let data = vec![0x42; length];
+            assert_eq!(
+                op_return_data(&minimal_script(&data)),
+                Some(data.as_slice()),
+                "payload length {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn op_return_data_rejects_second_pushes_and_trailing_opcodes() {
+        for length in [46, 62, 75, 76, 78, 255] {
+            for suffix in [&[0x00][..], &[0x01, 0x42][..], &[0x75][..]] {
+                let mut bytes = minimal_script(&vec![0x42; length]).into_bytes();
+                bytes.extend_from_slice(suffix);
+                assert_eq!(
+                    op_return_data(&ScriptBuf::from_bytes(bytes)),
+                    None,
+                    "payload length {length}, suffix {suffix:x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn op_return_data_rejects_scripts_without_leading_op_return() {
+        for length in [46, 75, 76, 78, 255] {
+            for prefix in [None, Some(0x51), Some(0x75)] {
+                let script = minimal_script(&vec![0x42; length]);
+                let mut bytes: Vec<u8> = prefix.into_iter().collect();
+                bytes.extend_from_slice(&script.as_bytes()[1..]);
+                assert_eq!(
+                    op_return_data(&ScriptBuf::from_bytes(bytes)),
+                    None,
+                    "payload length {length}, prefix {prefix:x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn op_return_data_rejects_nonminimal_pushes_of_the_same_payload() {
+        for length in [0, 1, 46, 62, 75, 76, 77, 78, 255] {
+            for opcode in [0x4c, 0x4d, 0x4e] {
+                if opcode == 0x4c && length >= 76 {
+                    continue;
+                }
+                let mut bytes = vec![0x6a, opcode];
+                match opcode {
+                    0x4c => bytes.push(length as u8),
+                    0x4d => bytes.extend_from_slice(&(length as u16).to_le_bytes()),
+                    0x4e => bytes.extend_from_slice(&(length as u32).to_le_bytes()),
+                    _ => unreachable!(),
+                }
+                bytes.extend_from_slice(&vec![0x42; length]);
+                assert_eq!(
+                    op_return_data(&ScriptBuf::from_bytes(bytes)),
+                    None,
+                    "payload length {length}, push opcode {opcode:x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn op_return_data_rejects_missing_or_truncated_pushes() {
+        let mut scripts = vec![vec![0x6a], vec![0x6a, 0x4c]];
+        for length in [1, 75, 76, 255] {
+            let mut bytes = minimal_script(&vec![0x42; length]).into_bytes();
+            bytes.pop();
+            scripts.push(bytes);
+        }
+        for bytes in scripts {
+            assert_eq!(
+                op_return_data(&ScriptBuf::from_bytes(bytes.clone())),
+                None,
+                "script {bytes:x?}"
+            );
+        }
+    }
 }

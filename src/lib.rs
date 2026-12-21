@@ -1,3 +1,6 @@
+use std::str::FromStr;
+use std::sync::LazyLock;
+
 use bitcoin::{FeeRate, Network};
 
 pub mod bitcoin_utils;
@@ -24,23 +27,56 @@ mod test_utils;
 // Temporary re-exports
 pub use ipc_lib::prelude::*;
 
-/// Configures the bitcoin network to use
-// TODO make this configurable
-pub const NETWORK: Network = Network::Regtest;
-/// Name of the L1 chain for each network
-/// See https://github.com/bitcoin/bips/blob/master/bip-0122.mediawiki
-// TODO define L1 names better, see if we can sync with ipc codebase
-pub const L1_NAME: &str = match NETWORK {
-    Network::Bitcoin => "/b1",
-    Network::Testnet => "/b2",
-    Network::Testnet4 => "/b22",
-    Network::Signet => "/b3",
-    Network::Regtest => "/b4",
-    _ => panic!("Unsupported network"),
-};
+/// Deployment settings, read once from the environment.
+struct Settings {
+    network: Network,
+    confirmations: u64,
+    start_height: u64,
+}
 
-/// Number of blocks to wait for before considering a block confirmed
-pub const BTC_CONFIRMATIONS: u64 = bitcoin_utils::confirmations(NETWORK);
+static SETTINGS: LazyLock<Settings> = LazyLock::new(|| Settings {
+    network: env_setting("NETWORK", Network::Regtest),
+    confirmations: env_setting("CONFIRMATIONS", 0),
+    start_height: env_setting("START_HEIGHT", 0),
+});
+
+/// The value of environment variable `name`, `default` when unset or empty.
+fn env_setting<T: FromStr>(name: &str, default: T) -> T {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} has an invalid value: {value}")),
+        _ => default,
+    }
+}
+
+/// Bitcoin L1 network of the deployment.
+pub fn network() -> Network {
+    SETTINGS.network
+}
+
+/// A Bitcoin block is final once at least this many Bitcoin blocks are on top of it.
+pub fn confirmations() -> u64 {
+    SETTINGS.confirmations
+}
+
+/// Bitcoin height at which a monitor with no processed Bitcoin block starts.
+pub fn start_height() -> u64 {
+    SETTINGS.start_height
+}
+
+/// Subnet id prefix of the Bitcoin L1 network.
+pub fn l1_name() -> &'static str {
+    match network() {
+        Network::Bitcoin => "/b1",
+        Network::Testnet => "/b2",
+        Network::Testnet4 => "/b22",
+        Network::Signet => "/b3",
+        Network::Regtest => "/b4",
+        _ => panic!("Unsupported network"),
+    }
+}
 
 pub const DEFAULT_BTC_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_unchecked(10);
 pub const MINIMUM_BTC_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_unchecked(2);
@@ -48,3 +84,20 @@ pub const MAXIMUM_BTC_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_unchecked(100
 
 /// Name of the wallet used to store the subnet validator multisig addresses
 pub const WATCHONLY_WALLET_SUFFIX: &str = "_subnets_watchonly";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_default_to_regtest_without_confirmations_from_height_zero() {
+        assert_eq!(network(), Network::Regtest);
+        assert_eq!(confirmations(), 0);
+        assert_eq!(start_height(), 0);
+    }
+
+    #[test]
+    fn regtest_subnet_id_prefix_is_b4() {
+        assert_eq!(l1_name(), "/b4");
+    }
+}

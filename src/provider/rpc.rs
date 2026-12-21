@@ -1,5 +1,5 @@
 use crate::{
-    bitcoin_utils, collateral,
+    bitcoin_utils, collateral, confirmations,
     db::{self, DatabaseCore, StakingChange},
     eots, epochs,
     ipc_lib::{
@@ -7,7 +7,7 @@ use crate::{
         IpcFundSubnetMsg, IpcJoinSubnetMsg, IpcJoinUeMsg, IpcKillSubnetMsg, IpcLibError,
         IpcStakeCollateralMsg, IpcUnstakeCollateralMsg, IpcValidate, SubnetId,
     },
-    multisig, wallet, BTC_CONFIRMATIONS, NETWORK,
+    multisig, network, wallet,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use bitcoin::hashes::Hash;
@@ -163,13 +163,17 @@ pub async fn get_block_count(data: Data<Arc<ServerData>>) -> Result<u64, JsonRpc
     run_blocking(&data, node_tip).await
 }
 
-pub async fn get_confirmed_block_height(data: Data<Arc<ServerData>>) -> Result<u64, JsonRpcError> {
-    let last_block_height = data.db.get_last_processed_block().map_err(|e| {
+/// Height of the last processed Bitcoin block, 0 before the first one.
+fn last_processed_height(db: &db::HeedDb) -> Result<u64, RpcError> {
+    let height = db.get_last_processed_block().map_err(|e| {
         error!("Error getting last processed block from Db: {}", e);
         RpcError::DbError(e)
     })?;
+    Ok(height.unwrap_or(0))
+}
 
-    Ok(last_block_height)
+pub async fn get_confirmed_block_height(data: Data<Arc<ServerData>>) -> Result<u64, JsonRpcError> {
+    Ok(last_processed_height(&data.db)?)
 }
 
 //
@@ -255,14 +259,6 @@ pub async fn join_subnet(
     let msg: IpcJoinSubnetMsg = req.into();
     info!("joinsubnet: {:?} epochs={:?}", msg, epochs);
 
-    if epochs.is_some() {
-        let tip = run_blocking(&data, node_tip).await?;
-        check_ue_active(collateral::ue_activation_height(), tip).map_err(|m| {
-            error!("joinsubnet (join-ue) rejected: {m}");
-            JsonRpcError::from(RpcError::InvalidParams(m))
-        })?;
-    }
-
     if let Err(err) = msg.validate() {
         error!("Invalid join message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
@@ -332,7 +328,7 @@ async fn spawn_join_subnet_ue(
     .await
 }
 
-/// The join-ue path of `joinsubnet`; the caller has checked the activation switch and the
+/// The join-ue path of `joinsubnet`; the caller has checked the
 /// message. The checks below run in order against the subnet as the monitor has processed it and
 /// the node's tip.
 fn join_subnet_ue(
@@ -442,7 +438,7 @@ fn join_timeout(
     }
     let origin = context
         .h_0
-        .unwrap_or_else(|| tip.saturating_sub(BTC_CONFIRMATIONS));
+        .unwrap_or_else(|| tip.saturating_sub(confirmations()));
     let end = genesis_info
         .create_subnet_msg
         .cutoff_height(origin, context.epoch + u64::from(epochs) + 3);
@@ -563,20 +559,6 @@ fn send_join(
         .map_err(|e| JsonRpcError::internal(e.to_string()))?;
     info!("Submitted join-ue msg for subnet_id={subnet_id} join_txid={txid}");
     Ok(txid)
-}
-
-/// Refuses `join-ue` and `unstakeue` while `UE_ACTIVATION_HEIGHT` is unset or above the tip.
-fn check_ue_active(activation: Option<u64>, tip: u64) -> Result<(), String> {
-    match activation {
-        Some(activation) if activation <= tip => Ok(()),
-        Some(activation) => Err(format!(
-            "unilateral exit is active from block {activation}, the tip is {tip}"
-        )),
-        None => Err(format!(
-            "unilateral exit is off: {} is not set",
-            collateral::UE_ACTIVATION_HEIGHT_VAR
-        )),
-    }
 }
 
 struct CheckpointPlan {
@@ -1005,10 +987,7 @@ pub fn latest_checkpoint_at(
     max_block_height: Option<u64>,
 ) -> Result<Option<db::SubnetCheckpoint>, RpcError> {
     if let Some(max_block_height) = max_block_height {
-        let processed = db.get_last_processed_block().map_err(|e| {
-            error!("Error getting last processed block from Db: {}", e);
-            RpcError::DbError(e)
-        })?;
+        let processed = last_processed_height(db)?;
         if processed < max_block_height {
             warn!(
                 "getsubnetcheckpoint: {} asks for Bitcoin height {max_block_height}, monitor at {processed}",
@@ -1119,15 +1098,15 @@ fn gen_multisig_spend_psbt_blocking(
             params.subnet_id
         )))?;
 
-    let recipient = params.recipient.require_network(NETWORK).map_err(|_| {
-        RpcError::InvalidParams(format!("Invalid address network, required {NETWORK}"))
+    let recipient = params.recipient.require_network(network()).map_err(|_| {
+        RpcError::InvalidParams(format!("Invalid address network, required {}", network()))
     })?;
 
     let committee_address = subnet
         .committee
         .multisig_address
         .clone()
-        .require_network(NETWORK)
+        .require_network(network())
         .expect("Multisig should be valid for saved subnet genesis info");
     let committee_keys = subnet.committee.validator_weighted_keys();
     let commitee_threshold = subnet.committee.threshold;
@@ -2080,7 +2059,6 @@ fn unstake_ue_blocking(
     }
 
     let tip = data.btc_rpc.get_block_count().map_err(|e| internal(&e))?;
-    check_ue_active(collateral::ue_activation_height(), tip).map_err(invalid)?;
     // The matured records paying the backup address of the latest matured one
     let Some(latest) = records
         .iter()
@@ -2101,7 +2079,7 @@ fn unstake_ue_blocking(
     let to = latest
         .backup_address
         .clone()
-        .require_network(NETWORK)
+        .require_network(network())
         .map_err(|e| invalid(format!("backup address: {e}")))?;
     // A standard transaction weighs at most 400,000 weight units and an exit input about 305
     const MAX_EXIT_INPUTS: usize = 1000;
@@ -2244,10 +2222,7 @@ pub async fn kill_subnet(
             RpcError::InvalidParams(e.to_string())
         })?;
 
-    let current_block_height = data.db.get_last_processed_block().map_err(|e| {
-        error!("Error getting last block height from Db: {}", e);
-        RpcError::DbError(e)
-    })?;
+    let current_block_height = last_processed_height(&data.db)?;
 
     let current_valid_requests = data
         .db
@@ -2305,10 +2280,7 @@ pub async fn get_kill_requests(
             params.subnet_id
         )))?;
 
-    let current_block_height = data.db.get_last_processed_block().map_err(|e| {
-        error!("Error getting last block height from Db: {}", e);
-        RpcError::DbError(e)
-    })?;
+    let current_block_height = last_processed_height(&data.db)?;
 
     let valid_kill_requests = data
         .db
@@ -2373,10 +2345,7 @@ fn dev_kill_subnet_blocking(
             params.subnet_id
         )))?;
 
-    let current_block_height = data.db.get_last_processed_block().map_err(|e| {
-        error!("Error getting last block height from Db: {}", e);
-        RpcError::DbError(e)
-    })?;
+    let current_block_height = last_processed_height(&data.db)?;
 
     let valid_kill_requests = data
         .db
@@ -2459,10 +2428,7 @@ pub async fn get_rewarded_collaterals(
             ))
             })?;
 
-    let last_processed_block = data.db.get_last_processed_block().map_err(|e| {
-        error!("Error getting last processed block from Db: {}", e);
-        RpcError::DbError(e)
-    })?;
+    let last_processed_block = last_processed_height(&data.db)?;
 
     info!(
         "get_validator_rewards snapshot={} start_height={} end_height={}. Last proccessed Bitcoin block={}",

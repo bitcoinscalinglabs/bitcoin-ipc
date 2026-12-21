@@ -6,7 +6,7 @@ use crate::{
     multisig::{
         create_subnet_multisig_address, multisig_threshold, Configuration, Power, WeightedKey,
     },
-    wallet, SubnetId, NETWORK,
+    network, wallet, SubnetId,
 };
 use async_trait::async_trait;
 use bitcoin::{address::NetworkUnchecked, Address, BlockHash, Txid, XOnlyPublicKey};
@@ -19,9 +19,7 @@ use thiserror::Error;
 /// Genesis committee configuration number
 pub const GENESIS_COMMITTEE_CONF_NUM: u64 = 0;
 
-
 const LAST_PROCESSED_BLOCK_KEY: &str = "monitor:last_processed_block";
-const UE_ACTIVATION_HEIGHT_KEY: &str = "monitor:ue_activation_height";
 // subnet_genesis_info:<subnet_id>
 const SUBNET_GENESIS_INFO_KEY: &str = "subnet_genesis_info:";
 // subnet_state:<subnet_id>
@@ -315,7 +313,7 @@ impl SubnetValidators for Vec<SubnetValidator> {
         let secp = bitcoin::secp256k1::Secp256k1::new();
         let pubkeys = self.iter().map(|v| (v.pubkey, v.power)).collect::<Vec<_>>();
         let multisig_address =
-            create_subnet_multisig_address(&secp, subnet_id, &pubkeys, self.threshold(), NETWORK)
+            create_subnet_multisig_address(&secp, subnet_id, &pubkeys, self.threshold(), network())
                 .expect("Multisig address should be valid");
 
         multisig_address.into_unchecked()
@@ -418,7 +416,7 @@ impl SubnetCommittee {
     pub fn address_checked(&self) -> Address {
         self.multisig_address
             .clone()
-            .require_network(NETWORK)
+            .require_network(network())
             .expect("Multisig should be valid current network")
     }
 
@@ -433,7 +431,7 @@ impl SubnetCommittee {
         let address = self
             .multisig_address
             .clone()
-            .require_network(NETWORK)
+            .require_network(network())
             .expect("Multisig should be valid for saved subnet genesis info");
         wallet::get_unspent_for_address(rpc, &address)
     }
@@ -614,7 +612,7 @@ impl SubnetState {
         self.committee
             .multisig_address
             .clone()
-            .require_network(NETWORK)
+            .require_network(network())
             .expect("Multisig should be valid for saved subnet genesis info")
     }
 
@@ -733,7 +731,7 @@ impl SubnetGenesisInfo {
             &self.subnet_id,
             &configuration.keys,
             configuration.threshold,
-            NETWORK,
+            network(),
         )
         .expect("Multisig should be valid for saved subnet genesis info")
     }
@@ -1045,8 +1043,6 @@ pub struct HeedDb {
     /// Per-token per-subnet balance ledger.
     token_balances_db: HeedDatabase<Str, SerdeBincode<alloy_primitives::U256>>,
     ue_collaterals_db: HeedDatabase<Str, SerdeBincode<UeCollateral>>,
-    /// Settings that must agree with the processed Bitcoin blocks
-    settings_db: HeedDatabase<Str, SerdeBincode<u64>>,
     eots_commitments_db: HeedDatabase<Str, SerdeBincode<EotsCommitmentRecord>>,
     slash_presigs_db: HeedDatabase<Str, SerdeBincode<SlashPresigRecord>>,
     epoch_committees_db: HeedDatabase<Str, SerdeBincode<u64>>,
@@ -1149,9 +1145,6 @@ impl HeedDb {
             let ue_collaterals_db = env
                 .open_database(&rtxn, Some("ue_collaterals_db"))?
                 .ok_or(DbError::DbNotFound("ue_collaterals_db".to_string()))?;
-            let settings_db = env
-                .open_database(&rtxn, Some("settings_db"))?
-                .ok_or(DbError::DbNotFound("settings_db".to_string()))?;
             let eots_commitments_db = env
                 .open_database(&rtxn, Some("eots_commitments_db"))?
                 .ok_or(DbError::DbNotFound("eots_commitments_db".to_string()))?;
@@ -1178,7 +1171,6 @@ impl HeedDb {
                 reward_results_db,
                 token_balances_db,
                 ue_collaterals_db,
-                settings_db,
                 eots_commitments_db,
                 slash_presigs_db,
                 epoch_committees_db,
@@ -1200,7 +1192,6 @@ impl HeedDb {
             let reward_results_db = env.create_database(&mut txn, Some("reward_results_db"))?;
             let token_balances_db = env.create_database(&mut txn, Some("token_balances_db"))?;
             let ue_collaterals_db = env.create_database(&mut txn, Some("ue_collaterals_db"))?;
-            let settings_db = env.create_database(&mut txn, Some("settings_db"))?;
             let eots_commitments_db = env.create_database(&mut txn, Some("eots_commitments_db"))?;
             let slash_presigs_db = env.create_database(&mut txn, Some("slash_presigs_db"))?;
             let epoch_committees_db = env.create_database(&mut txn, Some("epoch_committees_db"))?;
@@ -1221,7 +1212,6 @@ impl HeedDb {
                 reward_results_db,
                 token_balances_db,
                 ue_collaterals_db,
-                settings_db,
                 eots_commitments_db,
                 slash_presigs_db,
                 epoch_committees_db,
@@ -1241,12 +1231,9 @@ pub trait DatabaseCore {
     fn nested_write_txn<'p>(&'p self, parent: &'p mut RwTxn) -> Result<RwTxn<'p>, DbError>;
 
     // Monitor Info
-    fn get_last_processed_block(&self) -> Result<u64, DbError>;
+    /// None before the first processed Bitcoin block.
+    fn get_last_processed_block(&self) -> Result<Option<u64>, DbError>;
     fn set_last_processed_block(&self, txn: &mut RwTxn, block_height: u64) -> Result<(), DbError>;
-
-    /// The unilateral exit activation height recorded, `None` if off or never recorded
-    fn get_ue_activation_height(&self) -> Result<Option<u64>, DbError>;
-    fn set_ue_activation_height(&self, height: Option<u64>) -> Result<(), DbError>;
 
     // Genesis Info
     fn get_subnet_genesis_info(
@@ -1678,20 +1665,14 @@ impl DatabaseCore for HeedDb {
     }
 
     // Monitor Info
-    fn get_last_processed_block(&self) -> Result<u64, DbError> {
+    fn get_last_processed_block(&self) -> Result<Option<u64>, DbError> {
         let txn = self.env.read_txn()?;
-        match self.monitor_info.get(&txn, LAST_PROCESSED_BLOCK_KEY)? {
-            Some(MonitorInfo {
-                last_processed_block,
-            }) => {
-                debug!("Last processed block = {}", last_processed_block);
-                Ok(last_processed_block)
-            }
-            None => {
-                debug!("No last processed block record, defaulting to 0");
-                Ok(0)
-            }
-        }
+        let last_processed_block = self
+            .monitor_info
+            .get(&txn, LAST_PROCESSED_BLOCK_KEY)?
+            .map(|info| info.last_processed_block);
+        debug!("Last processed block = {:?}", last_processed_block);
+        Ok(last_processed_block)
     }
 
     fn set_last_processed_block(&self, txn: &mut RwTxn, block_height: u64) -> Result<(), DbError> {
@@ -1703,27 +1684,6 @@ impl DatabaseCore for HeedDb {
                 last_processed_block: block_height,
             },
         )?;
-        Ok(())
-    }
-
-    fn get_ue_activation_height(&self) -> Result<Option<u64>, DbError> {
-        let db = self.settings_db;
-        let txn = self.env.read_txn()?;
-        Ok(db.get(&txn, UE_ACTIVATION_HEIGHT_KEY)?)
-    }
-
-    fn set_ue_activation_height(&self, height: Option<u64>) -> Result<(), DbError> {
-        let db = self.settings_db;
-        let mut txn = self.env.write_txn()?;
-        match height {
-            Some(height) => {
-                db.put(&mut txn, UE_ACTIVATION_HEIGHT_KEY, &height)?;
-            }
-            None => {
-                db.delete(&mut txn, UE_ACTIVATION_HEIGHT_KEY)?;
-            }
-        }
-        txn.commit()?;
         Ok(())
     }
 

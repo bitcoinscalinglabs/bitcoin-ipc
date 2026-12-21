@@ -17,7 +17,7 @@ use bitcoin_ipc::collateral;
 use bitcoin_ipc::db::{self, DatabaseCore, HeedDb};
 use bitcoin_ipc::epochs;
 use bitcoin_ipc::ipc_lib::{self, IpcLibError, IpcTag, IpcValidate};
-use bitcoin_ipc::{bitcoin_utils, eth_utils, IpcMessage, BTC_CONFIRMATIONS};
+use bitcoin_ipc::{bitcoin_utils, confirmations, eth_utils, IpcMessage};
 use bitcoincore_rpc::RpcApi;
 
 use bitcoin_ipc::db::DatabaseRewardExtensions;
@@ -74,6 +74,7 @@ async fn main() {
 
     let btc_rpc = bitcoin_utils::make_rpc_client_from_env();
     let btc_watchonly_rpc = bitcoin_utils::make_watchonly_rpc_client_from_env();
+    bitcoin_utils::check_node(&btc_rpc).unwrap_or_else(|e| panic!("{e}"));
 
     // Set correct fvm network
 
@@ -94,9 +95,6 @@ async fn main() {
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_SYNC_BATCH_SIZE);
-
-    collateral::check_ue_activation(&db, collateral::ue_activation_height())
-        .unwrap_or_else(|e| panic!("{e}"));
 
     let mut monitor = Monitor::new(
         db,
@@ -197,12 +195,11 @@ struct Monitor<D: Database> {
     watchonly_rpc: bitcoincore_rpc::Client,
     sync_batch_size: u64,
     check_interval: Duration,
-    current_height: u64,
+    /// Height of the next Bitcoin block to process.
+    next_height: u64,
     cancel_token: CancellationToken,
     side_effects: Vec<SideEffect>,
     reward_tracker: Option<RewardTracker>,
-    /// Blocks from this height on are scanned for `join-ue`; `None` turns the feature off
-    ue_activation_height: Option<u64>,
 }
 
 impl<D> Monitor<D>
@@ -217,14 +214,6 @@ where
         check_interval: Duration,
         cancel_token: CancellationToken,
     ) -> Self {
-        let ue_activation_height = collateral::ue_activation_height();
-        match ue_activation_height {
-            Some(height) => info!("Unilateral exit active from block {}", height),
-            None => info!(
-                "Unilateral exit off ({} not set)",
-                collateral::UE_ACTIVATION_HEIGHT_VAR
-            ),
-        }
         Self {
             db,
             rpc,
@@ -232,16 +221,10 @@ where
             sync_batch_size,
             check_interval,
             cancel_token,
-            current_height: 0,
+            next_height: 0,
             side_effects: Vec::new(),
             reward_tracker: None,
-            ue_activation_height,
         }
-    }
-
-    fn ue_active(&self, block_height: u64) -> bool {
-        self.ue_activation_height
-            .is_some_and(|activation| block_height >= activation)
     }
 
     #[cfg(feature = "emission_chain")]
@@ -255,11 +238,11 @@ where
     async fn sync(&mut self) -> Result<bool, MonitorError> {
         info!("Syncing...");
 
-        // Get the last processed block from the database
-        self.current_height = self
+        self.next_height = self
             .db
             .get_last_processed_block()
-            .map_err(MonitorError::CannotGetMonitorInfo)?;
+            .map_err(MonitorError::CannotGetMonitorInfo)?
+            .map_or(bitcoin_ipc::start_height(), |height| height + 1);
 
         loop {
             if self.cancel_token.is_cancelled() {
@@ -272,25 +255,24 @@ where
 
             debug!("Latest confirmed block height: {}", latest_block_height);
 
-            if self.current_height > latest_block_height {
-                error!("Current block height is greater than the latest block height. Aborting.");
+            if self.next_height > latest_block_height + 1 {
+                error!("Next block height is beyond the latest block height. Aborting.");
                 return Err(MonitorError::BlockHeightAheadOfTip(
                     latest_block_height,
-                    self.current_height,
+                    self.next_height,
                 ));
             }
 
             // Catch up in batched windows. Each window is committed in one database
             // write transaction, so a stop mid-window resumes at the start of that window.
-            while self.current_height < latest_block_height {
+            while self.next_height <= latest_block_height {
                 if self.cancel_token.is_cancelled() {
                     debug!("Cancellation requested, stopping sync");
                     return Ok(false);
                 }
 
-                let window_start = self.current_height + 1;
-                let window_end =
-                    (self.current_height + self.sync_batch_size).min(latest_block_height);
+                let window_start = self.next_height;
+                let window_end = (window_start + self.sync_batch_size - 1).min(latest_block_height);
 
                 let blocks = bitcoin_utils::fetch_blocks_batched(
                     self.rpc.get_jsonrpc_client(),
@@ -309,7 +291,7 @@ where
             let latest_block_height = self.get_latest_confirmed_height()?;
 
             // Check if we are up-to-date
-            if self.current_height == latest_block_height {
+            if self.next_height > latest_block_height {
                 info!("Sync completed");
                 break;
             }
@@ -335,8 +317,8 @@ where
                     // It could happen, in regtest especially, that there are
                     // multiple blocks mined at once, so we need to process all of them
                     // and not just the most recent one
-                    while self.current_height < block_count {
-                        let next_height = self.current_height + 1;
+                    while self.next_height <= block_count {
+                        let next_height = self.next_height;
 
                         match self.process_block(next_height).await {
                             Ok(_) => info!("Processed block {}", next_height),
@@ -491,15 +473,7 @@ where
 
     fn get_latest_confirmed_height(&self) -> Result<u64, MonitorError> {
         let latest = self.rpc.get_block_count()?;
-
-        // Since BTC_CONFIRMATIONS is 0 in regtest and sigtest
-        // Clippy will complain about absurd comparisons
-        #[allow(clippy::absurd_extreme_comparisons)]
-        if latest < BTC_CONFIRMATIONS {
-            return Ok(0);
-        }
-
-        Ok(latest - BTC_CONFIRMATIONS)
+        Ok(latest.saturating_sub(confirmations()))
     }
 
     async fn process_block(&mut self, block_height: u64) -> Result<(), MonitorError> {
@@ -520,7 +494,7 @@ where
     ) -> Result<(), MonitorError> {
         let db = self.db.clone();
         let mut txn = db.write_txn()?;
-        let mut last_height = self.current_height;
+        let mut next_height = self.next_height;
         for (offset, (block_hash, block)) in blocks.into_iter().enumerate() {
             let height = first_height + offset as u64;
             if let Err(e) = self.process_block_data(&mut txn, height, block_hash, block) {
@@ -539,10 +513,10 @@ where
                     );
                 }
             }
-            last_height = height;
+            next_height = height + 1;
         }
         txn.commit().map_err(db::DbError::from)?;
-        self.current_height = last_height;
+        self.next_height = next_height;
         Ok(())
     }
 
@@ -608,11 +582,6 @@ where
         }
 
         for (_, ipc_message) in IpcMessage::from_reveal_inputs(tx) {
-            if matches!(ipc_message, IpcMessage::JoinUe { .. }) && !self.ue_active(block_height) {
-                trace!("Skipping join-ue: unilateral exit is not active at this height");
-                continue;
-            }
-
             match self.process_ipc_msg(txn, block_height, block_hash, block, tx, txid, ipc_message)
             {
                 Ok(_) => {}
@@ -790,7 +759,14 @@ where
             IpcMessage::FundSubnet(msg) => {
                 debug!("Found IPC message: {:?}", msg);
                 msg.validate()?;
-                msg.save_to_db(&self.db, txn, block_height, block_hash, txid)?;
+                msg.save_to_db(
+                    &self.db,
+                    txn,
+                    &tx.output[1].script_pubkey,
+                    block_height,
+                    block_hash,
+                    txid,
+                )?;
                 info!(
                     "Processed FundSubnet for Subnet ID: {} Address: {} Amount: {}",
                     msg.subnet_id, msg.address, msg.amount
@@ -1001,7 +977,7 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
 
 #[derive(Error, Debug)]
 pub enum MonitorError {
-    #[error("Current block height ahead of tip. Latest: {0}. Current: {1}")]
+    #[error("Next block height beyond tip. Latest: {0}. Next: {1}")]
     BlockHeightAheadOfTip(u64, u64),
 
     #[error("IPC message error: {0}")]
@@ -1036,12 +1012,14 @@ pub enum MonitorError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::{sha256, Hash};
     use bitcoin::script::PushBytesBuf;
     use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
     use bitcoin::{
-        absolute, transaction, Address, Amount, CompactTarget, OutPoint, ScriptBuf, Transaction,
-        TxIn, TxMerkleNode, TxOut, Txid, Witness, XOnlyPublicKey,
+        absolute, transaction, Address, Amount, CompactTarget, Network, OutPoint, ScriptBuf,
+        Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness, XOnlyPublicKey,
     };
     use bitcoin_ipc::ipc_lib::{
         IpcCheckpointSubnetMsg, IpcCreateSubnetMsg, IpcCrossSubnetTransfer, IpcJoinSubnetMsg,
@@ -1049,7 +1027,9 @@ mod tests {
     };
     use bitcoin_ipc::rewards::RewardConfig;
     use bitcoin_ipc::DEFAULT_BTC_FEE_RATE;
+    use bitcoincore_rpc::{jsonrpc, Client};
     use heed::types::{Bytes, Str};
+    use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
     async fn test_monitor() -> (Monitor<HeedDb>, TempDir) {
@@ -1059,22 +1039,132 @@ mod tests {
 
     /// A monitor on the database in `dir`
     async fn monitor_at(dir: &TempDir) -> Monitor<HeedDb> {
-        eth_utils::set_fvm_network();
-        let db = HeedDb::new(dir.path().to_str().unwrap(), false)
-            .await
-            .unwrap();
         // Processing a Bitcoin block makes no RPC call, so the clients never connect
-        let rpc = || {
-            bitcoincore_rpc::Client::new("http://127.0.0.1:1", bitcoincore_rpc::Auth::None).unwrap()
-        };
+        let rpc = || Client::new("http://127.0.0.1:1", bitcoincore_rpc::Auth::None).unwrap();
+        monitor_with(db_at(dir).await, rpc, 1)
+    }
+
+    async fn db_at(dir: &TempDir) -> HeedDb {
+        HeedDb::new(dir.path().to_str().unwrap(), false)
+            .await
+            .unwrap()
+    }
+
+    fn monitor_with(db: HeedDb, rpc: impl Fn() -> Client, batch_size: u64) -> Monitor<HeedDb> {
+        eth_utils::set_fvm_network();
         Monitor::new(
             db,
             rpc(),
             rpc(),
-            1,
+            batch_size,
             Duration::from_secs(1),
             CancellationToken::new(),
         )
+    }
+
+    /// Bitcoin L1 node that serves the Bitcoin blocks of a chain, by height
+    struct BitcoinChain {
+        blocks: Vec<Block>,
+        unavailable_height: Mutex<Option<u64>>,
+        fetched_heights: Mutex<Vec<u64>>,
+    }
+
+    struct ChainRpc(Arc<BitcoinChain>);
+
+    impl jsonrpc::client::Transport for ChainRpc {
+        fn send_request(
+            &self,
+            request: jsonrpc::Request,
+        ) -> Result<jsonrpc::Response, jsonrpc::Error> {
+            let chain = &self.0;
+            let params: Vec<serde_json::Value> = request
+                .params
+                .map(|params| serde_json::from_str(params.get()).unwrap())
+                .unwrap_or_default();
+            let result = match request.method {
+                "getblockcount" => Ok(serde_json::json!(chain.blocks.len() - 1)),
+                "getblockhash" => {
+                    let height = params[0].as_u64().unwrap() as usize;
+                    Ok(serde_json::json!(chain.blocks[height].block_hash()))
+                }
+                "getblock" => {
+                    let hash = params[0].as_str().unwrap();
+                    let height = chain
+                        .blocks
+                        .iter()
+                        .position(|block| block.block_hash().to_string() == hash)
+                        .unwrap();
+                    if *chain.unavailable_height.lock().unwrap() == Some(height as u64) {
+                        Err(jsonrpc::error::RpcError {
+                            code: -1,
+                            message: "Bitcoin block unavailable".into(),
+                            data: None,
+                        })
+                    } else {
+                        chain.fetched_heights.lock().unwrap().push(height as u64);
+                        Ok(serde_json::json!(serialize_hex(&chain.blocks[height])))
+                    }
+                }
+                method => panic!("unexpected Bitcoin RPC method: {method}"),
+            };
+            let (result, error) = match result {
+                Ok(result) => (Some(jsonrpc::arg(result)), None),
+                Err(error) => (None, Some(error)),
+            };
+            Ok(jsonrpc::Response {
+                result,
+                error,
+                id: request.id,
+                jsonrpc: Some("2.0".into()),
+            })
+        }
+
+        fn send_batch(
+            &self,
+            requests: &[jsonrpc::Request],
+        ) -> Result<Vec<jsonrpc::Response>, jsonrpc::Error> {
+            requests
+                .iter()
+                .cloned()
+                .map(|r| self.send_request(r))
+                .collect()
+        }
+
+        fn fmt_target(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("test chain")
+        }
+    }
+
+    fn bitcoin_chain(tip_height: u64) -> Arc<BitcoinChain> {
+        let mut blocks = vec![genesis_block(Network::Regtest)];
+        for height in 1..=tip_height as u32 {
+            let mut block = genesis_block(Network::Regtest);
+            block.header.prev_blockhash = blocks.last().unwrap().block_hash();
+            block.header.time += height;
+            block.header.nonce = height;
+            blocks.push(block);
+        }
+        Arc::new(BitcoinChain {
+            blocks,
+            unavailable_height: Mutex::new(None),
+            fetched_heights: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn monitor_on_chain(
+        db: &HeedDb,
+        chain: &Arc<BitcoinChain>,
+        batch_size: u64,
+    ) -> Monitor<HeedDb> {
+        let rpc =
+            || Client::from_jsonrpc(jsonrpc::Client::with_transport(ChainRpc(Arc::clone(chain))));
+        monitor_with(db.clone(), rpc, batch_size)
+    }
+
+    fn set_last_processed_block(db: &HeedDb, height: u64) {
+        let mut txn = db.write_txn().unwrap();
+        db.set_last_processed_block(&mut txn, height).unwrap();
+        txn.commit().unwrap();
     }
 
     /// Opens the LMDB environment in `dir` directly; the monitor on `dir` must be dropped first
@@ -1245,7 +1335,7 @@ mod tests {
                 &Secp256k1::new(),
                 pubkey(seed),
                 None,
-                bitcoin_ipc::NETWORK,
+                bitcoin_ipc::network(),
             )
             .into_unchecked(),
             pubkey: pubkey(seed),
@@ -1568,7 +1658,7 @@ mod tests {
             next_committee_configuration_number: committee.configuration_number,
             withdrawals: vec![IpcWithdrawal {
                 amount: Amount::from_sat(5_000),
-                address: Address::p2tr(&Secp256k1::new(), pubkey(2), None, bitcoin_ipc::NETWORK)
+                address: Address::p2tr(&Secp256k1::new(), pubkey(2), None, bitcoin_ipc::network())
                     .into_unchecked(),
             }],
             transfers: vec![IpcCrossSubnetTransfer {
@@ -1655,8 +1745,8 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(batch.current_height, 4);
-        assert_eq!(batch.db.get_last_processed_block().unwrap(), 4);
+        assert_eq!(batch.next_height, 5);
+        assert_eq!(batch.db.get_last_processed_block().unwrap(), Some(4));
         let state = batch.db.get_subnet_state(subnet_id).unwrap().unwrap();
         assert_eq!(state.last_checkpoint_number, Some(0));
         assert!(!batch
@@ -1731,7 +1821,7 @@ mod tests {
         );
 
         assert!(matches!(result, Err(MonitorError::DbError(_))));
-        assert_eq!(monitor.db.get_last_processed_block().unwrap(), 1);
+        assert_eq!(monitor.db.get_last_processed_block().unwrap(), Some(1));
         assert!(monitor
             .db
             .get_subnet_genesis_info(second_id)
@@ -1797,6 +1887,70 @@ mod tests {
             .map(|id| monitor.db.get_subnet_genesis_info(*id).unwrap().is_some())
             .collect();
         assert_eq!(recorded, [true, false, false, true]);
-        assert_eq!(monitor.db.get_last_processed_block().unwrap(), 2);
+        assert_eq!(monitor.db.get_last_processed_block().unwrap(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn test_zero_confirmations_make_the_bitcoin_tip_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db_at(&dir).await;
+        for tip_height in [0, 1, 100] {
+            let monitor = monitor_on_chain(&db, &bitcoin_chain(tip_height), 1);
+            assert_eq!(monitor.get_latest_confirmed_height().unwrap(), tip_height);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fresh_monitor_starts_at_the_start_height() {
+        for tip_height in [0, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = db_at(&dir).await;
+            let chain = bitcoin_chain(tip_height);
+
+            assert!(monitor_on_chain(&db, &chain, 1).sync().await.unwrap());
+
+            assert_eq!(
+                *chain.fetched_heights.lock().unwrap(),
+                (0..=tip_height).collect::<Vec<_>>()
+            );
+            assert_eq!(db.get_last_processed_block().unwrap(), Some(tip_height));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sync_does_not_skip_an_unavailable_bitcoin_block() {
+        for unavailable_height in [1, 2, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = db_at(&dir).await;
+            set_last_processed_block(&db, 0);
+            let chain = bitcoin_chain(4);
+            *chain.unavailable_height.lock().unwrap() = Some(unavailable_height);
+            let mut monitor = monitor_on_chain(&db, &chain, 1);
+
+            let _ = monitor.sync().await;
+            assert!(db.get_last_processed_block().unwrap() < Some(unavailable_height));
+
+            *chain.unavailable_height.lock().unwrap() = None;
+            assert!(monitor.sync().await.unwrap());
+            assert_eq!(db.get_last_processed_block().unwrap(), Some(4));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_restarted_monitor_processes_each_remaining_bitcoin_block_once_in_order() {
+        for batch_size in [1, 100] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = db_at(&dir).await;
+            set_last_processed_block(&db, 1);
+            let chain = bitcoin_chain(4);
+
+            for _ in 0..2 {
+                let mut monitor = monitor_on_chain(&db, &chain, batch_size);
+                assert!(monitor.sync().await.unwrap());
+                assert_eq!(db.get_last_processed_block().unwrap(), Some(4));
+            }
+
+            assert_eq!(*chain.fetched_heights.lock().unwrap(), [2, 3, 4]);
+        }
     }
 }

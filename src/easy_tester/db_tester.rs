@@ -111,8 +111,6 @@ pub struct DbTester {
     // Reward fields
     reward_tracker: Option<RewardTracker>,
     last_reward_results: Option<LastRewardResults>,
-    // Unilateral exit: on from this height
-    ue_activation_height: Option<u64>,
     last_ue: Option<UeRead>,
 }
 
@@ -134,7 +132,6 @@ impl DbTester {
         setup: SetupSpec,
         activation_height: Option<u64>,
         snapshot_length: Option<u64>,
-        ue_activation_height: Option<u64>,
     ) -> Result<Self, EasyTesterError> {
         eth_utils::set_fvm_network();
         let temp_dir = tempfile::tempdir()
@@ -172,14 +169,8 @@ impl DbTester {
             last_token_balance: None,
             reward_tracker,
             last_reward_results: None,
-            ue_activation_height,
             last_ue: None,
         })
-    }
-
-    fn ue_active(&self, height: u64) -> bool {
-        self.ue_activation_height
-            .is_some_and(|activation| height >= activation)
     }
 
     fn validator_names(&self) -> Names {
@@ -199,10 +190,6 @@ impl DbTester {
         joins: &[JoinUeSpec],
         shape: RevealShape,
     ) -> Result<(), EasyTesterError> {
-        if !self.ue_active(height) {
-            warn!("join-ue ignored: unilateral exit is not active at block {height}");
-            return Ok(());
-        }
         if joins.iter().any(|spec| spec.collateral_spent) {
             return Err(EasyTesterError::runtime(
                 "join-ue @collateral-spent needs the monitor tester",
@@ -1094,6 +1081,7 @@ impl Tester for DbTester {
         subnet_name: &str,
         address_name: &str,
         amount_sats: u64,
+        _other_output: bool,
     ) -> Result<(), EasyTesterError> {
         // The db tester has no real Bitcoin UTXOs, so deposit is a no-op.
         // We still resolve the subnet to catch typos early.

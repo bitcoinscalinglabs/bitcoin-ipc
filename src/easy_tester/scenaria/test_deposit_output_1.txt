@@ -1,0 +1,34 @@
+# A deposit whose output 1 does not pay the subnet's multisig records no fund rootnet message; one that pays it is credited.
+
+setup
+validator1
+validator2
+validator3
+validator4
+subnet_a
+min 2
+whitelist validator1 validator2 validator3 validator4
+epoch_length 10
+
+scenario
+block 102
+create subnet_a
+block 103
+join-ue subnet_a validator1 100000 2000 validator2 120000 2000
+block 104
+deposit subnet_a validator1 5000
+block 105
+read rootnet_msgs subnet_a
+expect result.count = 1
+deposit subnet_a validator1 7000 @other-output
+block 106
+read rootnet_msgs subnet_a
+expect result.count = 1
+expect result.0.amount = 5000
+deposit subnet_a validator1 9000
+block 107
+read rootnet_msgs subnet_a
+expect result.count = 2
+expect result.1.kind = fund
+expect result.1.nonce = 1
+expect result.1.amount = 9000
