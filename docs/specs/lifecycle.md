@@ -190,7 +190,7 @@ Checkpoints pay their fees from the subnet's *fee reserve*, a part of its fund U
 - In epoch 0, each whitelisted validator pays `Q` divided by the number of keys of `whitelist`, rounded up to whole satoshis and at least `min_deposit`.
 - The monitor credits a fee top-up transaction to the validator key that it names, also when that key is not a validator of the subnet: a validator that joins pays before it is seated.
 - The monitor seats no validator that has not paid its share ([C_1](#computing-configuration-c_1), [C_e](#computing-configuration-c_e-for-e--2)). No validator can opt out.
-- Anyone may pay for a validator. The provider of a validator pays the validator's share automatically from its wallet.
+- Anyone may pay for a validator. The provider of a validator pays the validator's share automatically from its wallet, once its monitor has processed the cutoff that starts the epoch, and in epoch 0 with the validator's join.
 
 ### Collateral refresh
 
@@ -255,6 +255,10 @@ Per subnet, with the code's names in parentheses:
 - The height of the last processed Bitcoin block.
 
 **State at a Bitcoin height.** The *state at Bitcoin height `H`* is the state after the monitor processed the Bitcoin block at `H`. The monitor answers for every Bitcoin height that it has processed, with the state at that height: an answer for `H` holds nothing that a Bitcoin block above `H` recorded or changed, and processing later Bitcoin blocks never changes it (answers for an earlier height **unimplemented**). For example, a fund UTXO at `H` is an output that the monitor accepted at a height `≤ H` and that no transaction spent at a height `≤ H`, and a checkpoint recorded at `H` has no batch-transfer transaction at `H` if a later Bitcoin block includes it. Every provider gets the same answer for the same height, whatever its monitor's last processed height.
+
+## Creating a transaction
+
+A provider builds a transaction for the next Bitcoin block, at height `tip + 1`, where `tip` is the height of its Bitcoin L1 node's tip, and checks it against the monitor's rules at that height. The epoch at `tip + 1` is `⌈(tip + 1 − H_0) / K⌉` once its monitor has set `H_0`, and 0 before. The provider takes every other value from its monitor's state at the last processed Bitcoin block, because these values exist only in final state, and never waits for its monitor. It refuses a transaction while its monitor has not processed the Bitcoin block at `tip − CONFIRMATIONS`, with the error for a Bitcoin height that its monitor has not processed, and the caller retries. The checkpoint and its batch-transfer transaction are the exception: every provider builds them from its monitor's state at `P_h` ([creating the checkpoint](transactions/checkpoint.md#creating-the-transaction)).
 
 ## Processing Bitcoin L1 blocks
 

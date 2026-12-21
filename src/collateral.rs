@@ -206,7 +206,7 @@ pub fn named_configurations<D: DatabaseCore>(
 #[derive(Debug, Clone)]
 pub struct JoinContext {
     pub named: Vec<(u64, Configuration)>,
-    /// The current epoch, 0 before activation
+    /// The epoch at the Bitcoin height at which the join is checked, 0 before activation
     pub epoch: u64,
     /// `H_0`, `None` before activation
     pub h_0: Option<u64>,
@@ -219,9 +219,7 @@ impl JoinContext {
     /// The epoch `E_T` that contains `timeout`, taking `block_height` as `H_0` before activation.
     pub fn timeout_epoch(&self, timeout: u32, block_height: u64) -> u64 {
         let origin = self.h_0.unwrap_or(block_height);
-        u64::from(timeout)
-            .saturating_sub(origin)
-            .div_ceil(self.epoch_length)
+        crate::ipc_lib::epoch_at(self.epoch_length, Some(origin), u64::from(timeout))
     }
 
     /// Checks the timeout against the bounds on its height and its epoch.
@@ -246,22 +244,24 @@ impl JoinContext {
     }
 }
 
-/// The [`JoinContext`] of `subnet_id` from the recorded state of the subnet.
+/// The [`JoinContext`] of `subnet_id` from the recorded state of the subnet, for a join checked
+/// at Bitcoin height `block_height`.
 pub fn join_context<D: DatabaseCore>(
     db: &D,
     txn: &RoTxn,
     subnet_id: SubnetId,
+    block_height: u64,
 ) -> Result<JoinContext, IpcLibError> {
     let named = named_configurations(db, txn, subnet_id)?;
     let genesis_info = db
         .get_subnet_genesis_info_txn(txn, subnet_id)?
         .ok_or_else(|| IpcValidateError::InvalidMsg(format!("Subnet {} not found.", subnet_id)))?;
     let params = &genesis_info.create_subnet_msg;
-    let state = db.get_subnet_state_txn(txn, subnet_id)?;
+    let h_0 = db.get_subnet_state_txn(txn, subnet_id)?.and_then(|s| s.h_0);
     Ok(JoinContext {
         named,
-        epoch: state.as_ref().map_or(0, |s| s.epoch),
-        h_0: state.and_then(|s| s.h_0),
+        epoch: params.epoch_at(h_0, block_height),
+        h_0,
         epoch_length: params.epoch_length,
         min_timeout: params.min_timeout,
         max_timeout: params.max_timeout,
@@ -635,10 +635,9 @@ pub fn refuse_excess_power<D: DatabaseCore>(
 ) -> Result<(), IpcLibError> {
     let params = &genesis_info.create_subnet_msg;
     let subnet_id = genesis_info.subnet_id;
-    let (origin, epoch) = state
-        .and_then(|s| s.h_0.map(|h_0| (h_0, s.epoch)))
-        .unwrap_or((block_height, 0));
-    let boundary = params.cutoff_height(origin, epoch + 3);
+    let h_0 = state.and_then(|s| s.h_0);
+    let epoch = params.epoch_at(h_0, block_height);
+    let boundary = params.cutoff_height(h_0.unwrap_or(block_height), epoch + 3);
 
     let mut values: BTreeMap<XOnlyPublicKey, Amount> = BTreeMap::new();
     for record in db.get_ue_collaterals_txn(txn, subnet_id)? {

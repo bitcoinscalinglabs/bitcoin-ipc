@@ -419,6 +419,12 @@ fn decode_exact<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T, IpcS
     Ok(value)
 }
 
+/// The epoch that contains Bitcoin height `height` with epochs of `epoch_length` Bitcoin
+/// blocks: `⌈(height − H_0) / K⌉`, 0 before `H_0` is set
+pub fn epoch_at(epoch_length: u64, h_0: Option<u64>, height: u64) -> u64 {
+    h_0.map_or(0, |h_0| height.saturating_sub(h_0).div_ceil(epoch_length))
+}
+
 impl IpcCreateSubnetMsg {
     pub fn to_bytes(&self) -> Result<Vec<u8>, IpcSerializeError> {
         let serialized = postcard::to_stdvec(self)
@@ -549,6 +555,11 @@ impl IpcCreateSubnetMsg {
 
     pub fn cutoff_height(&self, h_0: u64, epoch: u64) -> u64 {
         h_0 + epoch * self.epoch_length
+    }
+
+    /// The epoch that contains Bitcoin height `height`, 0 before `H_0` is set
+    pub fn epoch_at(&self, h_0: Option<u64>, height: u64) -> u64 {
+        epoch_at(self.epoch_length, h_0, height)
     }
 
     /// The whitelist configuration `C_wlist`: every whitelisted key with power 1, threshold

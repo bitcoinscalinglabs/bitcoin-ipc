@@ -109,6 +109,28 @@ fn node_tip(data: &ServerData) -> Result<u64, JsonRpcError> {
         .map_err(|e| RpcError::InternalError(e.to_string()).into())
 }
 
+/// The node's tip, refused with `RpcError::MonitorBehind` while the monitor has not processed the
+/// Bitcoin block at `tip − CONFIRMATIONS`.
+fn processed_tip(data: &ServerData) -> Result<u64, JsonRpcError> {
+    let tip = node_tip(data)?;
+    let requested = tip.saturating_sub(crate::confirmations());
+    let processed = last_processed_height(&data.db)?;
+    if processed < requested {
+        warn!("Bitcoin tip {tip}: the monitor is at {processed}, below {requested}");
+        return Err(RpcError::MonitorBehind {
+            requested,
+            processed,
+        }
+        .into());
+    }
+    Ok(tip)
+}
+
+/// The height of the next Bitcoin block, `tip + 1`.
+fn next_block_height(data: &ServerData) -> Result<u64, JsonRpcError> {
+    Ok(processed_tip(data)? + 1)
+}
+
 /// Runs `work` on a blocking thread, so that the RPC worker that awaits it answers other
 /// requests meanwhile.
 async fn run_blocking<R: Send + 'static>(
@@ -333,21 +355,21 @@ fn join_subnet_ue(
         .eots_keys
         .signer_of(join.subnet_id)
         .map_err(|e| refuse_join(e.to_string()))?;
-    let tip = node_tip(data)?;
+    let next_height = next_block_height(data)?;
     check_validator_key(&join, validator_xpk)
         .map_err(refuse("set --from to the address of that key"))?;
     refuse_accepted_join(data, &join)?;
     check_subnet(data, genesis_info, &join).map_err(refuse_join)?;
-    let context = join_context(data, join.subnet_id)?;
-    let timeout = join_timeout(genesis_info, &context, epochs, tip)?;
-    check_total_power(data, genesis_info, &join, tip)
+    let context = join_context(data, join.subnet_id, next_height)?;
+    let timeout = join_timeout(genesis_info, &context, epochs, next_height)?;
+    check_total_power(data, genesis_info, &join, next_height)
         .map_err(refuse("join with a smaller --collateral"))?;
     let msg = signed_join(&eots_signer, join, timeout, nonce_range, &validator_sk)?;
     check_eots_key_unused(data, &msg).map_err(refuse_join)?;
 
     let (start, count) = nonce_range;
     info!(
-        "joinsubnet (join-ue): timeout {timeout} for {epochs} epochs from epoch {} (tip {tip}), EOTS key {} nonces {start}..{}",
+        "joinsubnet (join-ue): timeout {timeout} for {epochs} epochs from epoch {} (next Bitcoin block {next_height}), EOTS key {} nonces {start}..{}",
         context.epoch,
         msg.pk_eots,
         u128::from(start) + u128::from(count)
@@ -393,24 +415,26 @@ fn refuse_accepted_join(data: &ServerData, join: &IpcJoinSubnetMsg) -> Result<()
     )
 }
 
-/// The epoch, `H_0` and configurations of the subnet, as the monitor has processed them.
+/// `H_0` and the configurations of the subnet, as the monitor has processed them, and the epoch
+/// at Bitcoin height `block_height`.
 fn join_context(
     data: &ServerData,
     subnet_id: SubnetId,
+    block_height: u64,
 ) -> Result<collateral::JoinContext, JsonRpcError> {
     let txn = data.db.read_txn().map_err(RpcError::DbError)?;
-    collateral::join_context(&*data.db, &txn, subnet_id)
+    collateral::join_context(&*data.db, &txn, subnet_id, block_height)
         .map_err(|e| RpcError::InternalError(format!("subnet {subnet_id}: {e}")).into())
 }
 
-/// The timeout `T` for `epochs` epochs from the current one, `min_timeout ≤ epochs ≤ max_timeout`,
-/// which the monitor accepts at the next Bitcoin block height (rule 2.6). Before activation the next Bitcoin block height takes
-/// the place of `H_0`.
+/// The timeout `T` for `epochs` epochs from the epoch of `context`, `min_timeout ≤ epochs ≤
+/// max_timeout`, which the monitor accepts at the next Bitcoin block height `next_height` (rule
+/// 2.6). Before activation the next Bitcoin block height takes the place of `H_0`.
 fn join_timeout(
     genesis_info: &db::SubnetGenesisInfo,
     context: &collateral::JoinContext,
     epochs: u32,
-    tip: u64,
+    next_height: u64,
 ) -> Result<u32, JsonRpcError> {
     if epochs < context.min_timeout || epochs > context.max_timeout {
         return Err(refuse_join(format!(
@@ -418,7 +442,7 @@ fn join_timeout(
             context.min_timeout, context.max_timeout
         )));
     }
-    let origin = context.h_0.unwrap_or(tip + 1);
+    let origin = context.h_0.unwrap_or(next_height);
     let end = genesis_info
         .create_subnet_msg
         .cutoff_height(origin, context.epoch + u64::from(epochs) + 3);
@@ -431,7 +455,7 @@ fn join_timeout(
             ))
         })?;
     context
-        .check_timeout(timeout, tip + 1)
+        .check_timeout(timeout, next_height)
         .map_err(|e| refuse_join(format!("{e}: change --epochs")))?;
     Ok(timeout)
 }
@@ -452,13 +476,13 @@ fn check_subnet(
         .map_err(|e| e.to_string())
 }
 
-/// With the collateral of `join`, the total power stays `≤ MAX_TOTAL_POWER`: the monitor rejects
-/// a join above it (rule 3).
+/// With the collateral of `join`, the total power stays `≤ MAX_TOTAL_POWER` at the next Bitcoin
+/// block height `next_height`: the monitor rejects a join above it (rule 3).
 fn check_total_power(
     data: &ServerData,
     genesis_info: &db::SubnetGenesisInfo,
     join: &IpcJoinSubnetMsg,
-    tip: u64,
+    next_height: u64,
 ) -> Result<(), String> {
     let txn = data.db.read_txn().map_err(|e| e.to_string())?;
     let state = data
@@ -470,7 +494,7 @@ fn check_total_power(
         &txn,
         genesis_info,
         state.as_ref(),
-        tip + 1,
+        next_height,
         None,
         join.collateral,
     )
@@ -846,6 +870,7 @@ pub async fn fund_subnet(
     };
 
     let fund_txid = run_blocking(&data, move |data| {
+        processed_tip(data)?;
         msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address)
             .map_err(|e| JsonRpcError::internal(e.to_string()))
     })
@@ -2066,22 +2091,22 @@ fn unstake_ue_blocking(
         )));
     }
 
-    let tip = data.btc_rpc.get_block_count().map_err(|e| internal(&e))?;
+    let next_height = next_block_height(data)?;
     // The matured records paying the backup address of the latest matured one
     let Some(latest) = records
         .iter()
-        .filter(|r| u64::from(r.timeout) <= tip)
+        .filter(|r| u64::from(r.timeout) < next_height)
         .max_by_key(|r| r.timeout)
         .cloned()
     else {
         let earliest = records.iter().map(|r| r.timeout).min().expect("non-empty");
         return Err(invalid(format!(
-            "No matured join-ue collateral: the earliest matures at block {earliest}, the tip is {tip}"
+            "No matured join-ue collateral: the earliest matures at block {earliest}, the next Bitcoin block is {next_height}"
         )));
     };
     let matured = records
         .iter()
-        .filter(|r| u64::from(r.timeout) <= tip && r.backup_address == latest.backup_address)
+        .filter(|r| u64::from(r.timeout) < next_height && r.backup_address == latest.backup_address)
         .collect::<Vec<_>>();
 
     let to = latest

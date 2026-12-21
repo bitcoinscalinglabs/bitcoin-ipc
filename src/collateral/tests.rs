@@ -1218,7 +1218,7 @@ fn checked_join_in_db(
         &eots_key_of(&pubkey),
         test_commitment(),
     );
-    let context = join_context(db, &db.read_txn().unwrap(), subnet_id).unwrap();
+    let context = join_context(db, &db.read_txn().unwrap(), subnet_id, BLOCK).unwrap();
     let (commit, reveal, _) =
         unsigned_join_ue_txs(secp, &msg, COLLATERAL, &context.named[0].1).unwrap();
     let checked = check_join_ue(secp, &reveal, 0, &commit, BLOCK, &context).unwrap();

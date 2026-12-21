@@ -261,7 +261,7 @@ impl DbTester {
                 continue;
             };
             let context = match in_read_txn(&self.db, |txn| {
-                collateral::join_context(&self.db, txn, msg.join.subnet_id)
+                collateral::join_context(&self.db, txn, msg.join.subnet_id, height)
             }) {
                 Ok(context) => context,
                 Err(e) => {

@@ -1695,6 +1695,76 @@ async fn fundsubnet_refuses_a_deposit_below_the_subnet_minimum_before_broadcasti
     assert!(wallet.0.lock().unwrap().submitted.is_empty());
 }
 
+/// The answer is the error for a Bitcoin height that the monitor has not processed.
+fn assert_monitor_behind<T>(result: Result<T, JsonRpcError>) {
+    let error = refusal(result.err().expect("refused while the monitor is behind"));
+    assert!(error.contains("-32004"), "{error}");
+}
+
+#[tokio::test]
+async fn fundsubnet_is_refused_while_the_monitor_has_not_processed_tip_minus_confirmations() {
+    let f = EpochZeroFixture::new([1000; 4]).await;
+    let id = f.id;
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().tip = 200 + crate::confirmations();
+    let (_dir, data) = provider(f, &wallet);
+    let deposit = || {
+        fund_subnet(
+            Data::new(data.clone()),
+            Params(IpcFundSubnetMsg {
+                subnet_id: id,
+                amount: Amount::from_sat(555_000),
+                address: alloy_primitives::Address::from([7; 20]),
+            }),
+        )
+    };
+
+    set_processed(&data, 199);
+    assert_monitor_behind(deposit().await);
+    assert_eq!(submitted(&wallet), 0);
+    set_processed(&data, 200);
+    succeeded(deposit().await);
+    assert_eq!(submitted(&wallet), 1);
+}
+
+#[tokio::test]
+async fn unstakeue_is_refused_while_the_monitor_has_not_processed_tip_minus_confirmations() {
+    let f = EpochZeroFixture::new([1000; 4]).await;
+    let id = f.id;
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().tip = 1000 + crate::confirmations();
+    let (_dir, data) = provider(f, &wallet);
+    let exit = || unstake_ue_blocking(&data, GetSubnetParams { subnet_id: id });
+
+    set_processed(&data, 999);
+    assert_monitor_behind(exit());
+    assert_eq!(submitted(&wallet), 0);
+    set_processed(&data, 1000);
+    succeeded(exit());
+    assert_eq!(submitted(&wallet), 1);
+}
+
+#[tokio::test]
+async fn join_ue_is_refused_while_the_monitor_has_not_processed_tip_minus_confirmations() {
+    let (dir, db) = database().await;
+    let id = subnet(67);
+    create(&db, id);
+    let wallet = WalletRpc::default();
+    let data = provider_with_keys(db, dir.path(), &wallet);
+    wallet.0.lock().unwrap().tip = 100 + crate::confirmations();
+    hold_validator_key(&data, id, 1);
+    hold_eots_key(&data, id);
+    let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
+    let join = || join_subnet_ue(&data, &genesis, checked(id, 1, 22, 1).msg.join, 2, (7, 50));
+
+    set_processed(&data, 99);
+    assert_monitor_behind(join());
+    assert_eq!(submitted(&wallet), 0);
+    set_processed(&data, 100);
+    join().map_err(refusal).unwrap();
+    assert_eq!(submitted(&wallet), 2);
+}
+
 #[tokio::test]
 async fn unstakeue_skips_spent_collateral() {
     let f = EpochZeroFixture::new([1000; 4]).await;
@@ -1856,6 +1926,7 @@ async fn unstakeue_signs_with_the_validator_key_of_the_subnet() {
         let wallet = WalletRpc::default();
         wallet.0.lock().unwrap().tip = 1000;
         let (_dir, data) = provider(f, &wallet);
+        set_processed(&data, 1000 - crate::confirmations());
         hold_validator_key(&data, id, n);
         hold_validator_key(&data, subnet(92), 3 - n);
         let (record, script) = collateral_of(&data, id, n);
@@ -2468,7 +2539,8 @@ async fn a_lagging_monitor_does_not_refuse_a_join() {
     create(&db, id);
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet);
-    set_processed(&data, 60);
+    // The monitor lags the tip of 100 by CONFIRMATIONS Bitcoin blocks
+    set_processed(&data, 100 - crate::confirmations());
 
     let txid = join(&data, id, (7, 50)).unwrap();
     assert_eq!(submitted(&wallet), 2, "commit and reveal");
@@ -2504,8 +2576,96 @@ async fn before_activation_the_join_timeout_counts_from_the_next_bitcoin_block()
 
     let timeout = join_ue_of(&wallet, txid).timeout;
     assert_eq!(u64::from(timeout), 100 + 1 + (u64::from(n) + 3));
-    let context = join_context(&data, id).map_err(refusal).unwrap();
+    let context = join_context(&data, id, 100 + 1).map_err(refusal).unwrap();
     assert!(context.check_timeout(timeout, 100 + 1).is_ok());
+}
+
+/// A provider for the subnet of `f`, active with `H_0 = 1000` and `K = 90`, that holds the keys of
+/// validator 5: the node's tip at 1093 and the monitor's state at 1087, in epoch 1, as with
+/// `CONFIRMATIONS = 6`.
+fn active_at_1087(
+    f: EpochZeroFixture,
+    wallet: &WalletRpc,
+) -> (tempfile::TempDir, ServerData, crate::db::SubnetGenesisInfo) {
+    let first = f.message(&[1, 2, 3, 4]);
+    let (tx, reveal) = f.transactions(&first);
+    f.accept(&first, &tx, 110);
+    f.reveal(&reveal, 111).unwrap();
+    f.cutoff(111);
+    let EpochZeroFixture { _dir: dir, db, id } = f;
+    let mut genesis = db.get_subnet_genesis_info(id).unwrap().unwrap();
+    genesis.create_subnet_msg.epoch_length = 90;
+    let mut state = db.get_subnet_state(id).unwrap().unwrap();
+    assert_eq!(state.epoch, 1);
+    state.h_0 = Some(1000);
+    let mut txn = db.write_txn().unwrap();
+    db.save_subnet_genesis_info(&mut txn, id, &genesis).unwrap();
+    db.save_subnet_state(&mut txn, id, &state).unwrap();
+    txn.commit().unwrap();
+    let data = provider_with_keys(db, dir.path(), wallet);
+    set_processed(&data, 1093 - crate::confirmations());
+    wallet.0.lock().unwrap().tip = 1093;
+    hold_validator_key(&data, id, 5);
+    hold_eots_key(&data, id);
+    (dir, data, genesis)
+}
+
+#[tokio::test]
+async fn after_activation_the_join_timeout_counts_from_the_epoch_at_the_next_bitcoin_block() {
+    let wallet = WalletRpc::default();
+    let (_dir, data, genesis) = active_at_1087(EpochZeroFixture::new([9000; 4]).await, &wallet);
+    let id = genesis.subnet_id;
+
+    let txid = join_subnet_ue(&data, &genesis, checked(id, 5, 25, 5).msg.join, 1, (7, 50))
+        .map_err(refusal)
+        .unwrap();
+
+    let timeout = join_ue_of(&wallet, txid).timeout;
+    // The monitor's join check at Bitcoin block 1094, in epoch 2
+    let monitor = crate::collateral::JoinContext {
+        named: vec![],
+        epoch: 2,
+        h_0: Some(1000),
+        epoch_length: 90,
+        min_timeout: 1,
+        max_timeout: 1000,
+    };
+    assert!(
+        monitor.check_timeout(timeout, 1094).is_ok(),
+        "timeout {timeout}"
+    );
+}
+
+#[tokio::test]
+async fn after_activation_a_join_for_two_epochs_times_out_at_the_end_of_epoch_seven() {
+    let wallet = WalletRpc::default();
+    let (_dir, data, genesis) = active_at_1087(EpochZeroFixture::new([9000; 4]).await, &wallet);
+    let id = genesis.subnet_id;
+
+    let txid = join_subnet_ue(&data, &genesis, checked(id, 5, 25, 5).msg.join, 2, (7, 50))
+        .map_err(refusal)
+        .unwrap();
+
+    assert_eq!(join_ue_of(&wallet, txid).timeout, 1630);
+}
+
+#[tokio::test]
+async fn the_total_power_at_a_join_counts_the_collaterals_from_the_epoch_at_the_next_bitcoin_block()
+{
+    // Four collaterals of power 10 that time out at 1400: after H_4 = 1360, not after H_5 = 1450.
+    // A collateral of the maximum total power fits only without them.
+    let wallet = WalletRpc::default();
+    let (_dir, data, genesis) = active_at_1087(EpochZeroFixture::new([1400; 4]).await, &wallet);
+    let id = genesis.subnet_id;
+    let mut join = checked(id, 5, 25, 5).msg.join;
+    let unit = genesis.create_subnet_msg.power_unit().to_sat();
+    join.collateral = Amount::from_sat(u64::from(crate::multisig::MAX_TOTAL_POWER) * unit);
+
+    join_subnet_ue(&data, &genesis, join, 1, (7, 50))
+        .map_err(refusal)
+        .unwrap();
+
+    assert_eq!(submitted(&wallet), 2);
 }
 
 #[tokio::test]
@@ -2536,7 +2696,9 @@ async fn join_ue_is_refused_when_the_timeout_is_not_a_bitcoin_block_height() {
     create(&db, id);
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet);
-    wallet.0.lock().unwrap().tip = u64::from(collateral::LOCKTIME_THRESHOLD) - 10;
+    let tip = u64::from(collateral::LOCKTIME_THRESHOLD) - 10;
+    wallet.0.lock().unwrap().tip = tip;
+    set_processed(&data, tip - crate::confirmations());
 
     let refused = join(&data, id, (7, 50)).unwrap_err();
     assert!(refused.contains("choose fewer --epochs"), "{refused}");

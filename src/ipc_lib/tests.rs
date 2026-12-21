@@ -708,7 +708,7 @@ fn a_batch_to_a_destination_bootstrapped_by_an_earlier_input_is_not_credited() {
         save_genesis(&scratch);
         let txn = scratch.read_txn().unwrap();
 
-        collateral::join_context(&scratch, &txn, destination_id).unwrap()
+        collateral::join_context(&scratch, &txn, destination_id, REVEAL_BLOCK).unwrap()
     };
     let join_ue = IpcJoinUeMsg::new_signed(
         &secp,
@@ -736,8 +736,13 @@ fn a_batch_to_a_destination_bootstrapped_by_an_earlier_input_is_not_credited() {
             0,
             &join_commit,
             REVEAL_BLOCK,
-            &collateral::join_context(&scratch, &scratch.read_txn().unwrap(), destination_id)
-                .unwrap(),
+            &collateral::join_context(
+                &scratch,
+                &scratch.read_txn().unwrap(),
+                destination_id,
+                REVEAL_BLOCK,
+            )
+            .unwrap(),
         )
         .unwrap();
         let mut txn = scratch.write_txn().unwrap();

@@ -864,7 +864,8 @@ where
                         self.rpc.get_raw_transaction(txid, None)
                     })?;
                 let secp = bitcoin::secp256k1::Secp256k1::new();
-                let context = collateral::join_context(&self.db, txn, msg.join.subnet_id)?;
+                let context =
+                    collateral::join_context(&self.db, txn, msg.join.subnet_id, block_height)?;
                 let checked =
                     collateral::check_join_ue(&secp, tx, input, &commit, block_height, &context)
                         .map_err(|e| MonitorError::IpcTxInvalid(e.to_string()))?;

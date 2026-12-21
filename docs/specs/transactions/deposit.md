@@ -25,7 +25,7 @@ Its inputs signal replacement (BIP125).
 
 ## Creating the transaction
 
-The provider's `fundsubnet` call builds it with its wallet, paying the multisig of the current configuration (`C_wlist` in epoch 0), for a subnet in a status that condition (b) allows. A validator's provider submits the fee top-up transactions of its validator's share automatically ([fee reserve](../lifecycle.md#fee-reserve)).
+The provider's `fundsubnet` call builds it with its wallet ([creating a transaction](../lifecycle.md#creating-a-transaction)), paying the multisig of the current configuration (`C_wlist` in epoch 0), for a subnet in a status that condition (b) allows. A validator's provider submits the fee top-up transactions of its validator's share automatically ([fee reserve](../lifecycle.md#fee-reserve)).
 
 ## Verifying the transaction
 

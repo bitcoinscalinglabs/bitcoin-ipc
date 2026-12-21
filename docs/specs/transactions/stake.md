@@ -39,7 +39,7 @@ The fields from `subnet_id` to `nonce_commitment_signature` are postcard-encoded
 
 ## Creating the transaction
 
-The validator, through its provider:
+The provider follows [creating a transaction](../lifecycle.md#creating-a-transaction). A second stake transaction while one is pending is the monitor's to reject. The validator, through its provider:
 
 1. The validator key must have an accepted join transaction in the subnet, and the stake transaction must pass the monitor's rules below.
 2. The validator gives the number of epochs for which the collateral UTXO seats it, and the provider sets `T` as for a [join transaction](join.md#creating-the-transaction).

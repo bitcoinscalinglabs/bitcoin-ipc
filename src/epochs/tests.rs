@@ -448,6 +448,22 @@ async fn configuration_waits_for_the_exact_cutoff_block() {
 }
 
 #[tokio::test]
+async fn the_epoch_at_the_next_bitcoin_block_is_the_epoch_of_the_state() {
+    let f = Fixture::new().await;
+    for n in 1..=4 {
+        f.collateral(n, 2000, true, false);
+    }
+    let params = genesis().create_subnet_msg;
+    let h_0 = f.state().h_0.unwrap();
+    for p in h_0..=h_0 + 3 * params.epoch_length {
+        f.cutoff(p);
+        let state = f.state();
+        assert_eq!(params.epoch_at(state.h_0, p + 1), state.epoch, "after {p}");
+    }
+    assert_eq!(params.epoch_at(None, h_0 + 1), 0);
+}
+
+#[tokio::test]
 async fn a_bootstrapped_subnet_has_no_cutoffs_until_h_zero_is_known() {
     let f = Fixture::new().await;
     f.epoch_zero();
