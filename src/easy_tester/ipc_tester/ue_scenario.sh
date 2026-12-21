@@ -1148,11 +1148,37 @@ voted_both() {
     'any(.[]; .subnet_id == $a and .vote.height > $ha) and any(.[]; .subnet_id == $b and .vote.height > $hb)' "$1" >/dev/null
 }
 max_vote_height() { jq --arg s "$2" '[.[] | select(.subnet_id == $s) | .vote.height] | max' "$1"; }
-last_cp_of() { rpc getsubnet "{\"subnet_id\":\"$1\"}" | jq -e '.result.last_checkpoint_number // -1'; }
-checkpoints_after() {
-  local a b
-  a=$(last_cp_of "$SUBNET") && b=$(last_cp_of "$PAIR_B") || return 1
-  [ "$a" -gt "$1" ] && [ "$b" -gt "$2" ]
+last_cp_height() { rpc getsubnetcheckpoint "{\"subnet_id\":\"$1\"}" | jq -e '.result.checkpoint_height'; }
+# v1_signed_checkpoint <subnet> <subnet block height> <x-only key>: a checkpoint above that height whose
+# Bitcoin transaction carries a signature of the key in every input
+v1_signed_checkpoint() {
+  local n cp tx
+  n=$(rpc getsubnet "{\"subnet_id\":\"$1\"}" | jq -e '.result.last_checkpoint_number') || return 1
+  for ((; n >= 0; n--)); do
+    cp=$(rpc getsubnetcheckpoint "{\"subnet_id\":\"$1\",\"number\":$n}") || return 1
+    jq -e --argjson h "$2" '.result.checkpoint_height > $h' <<< "$cp" >/dev/null || return 1
+    tx=$(bitcoin-cli getrawtransaction "$(jq -r '.result.txid' <<< "$cp")" 1) || return 1
+    python3 - "$3" "$tx" <<'PY' && return 0
+import json
+import sys
+
+# Leaf script: OP_0 { OP_SWAP <key> OP_CHECKSIG OP_IF <power> OP_ADD OP_ENDIF }* <threshold> OP_GREATERTHANOREQUAL,
+# keys ascending; the witness holds one element per key in reverse key order, empty for a key without signature.
+def signed(witness, key):
+    items = [bytes.fromhex(item) for item in witness]
+    leaf, keys, i = items[-2], [], 1
+    while leaf[i] == 0x7C:
+        keys.append(leaf[i + 2:i + 34])
+        i += 36
+        i += 1 + (leaf[i] if 1 <= leaf[i] <= 0x4B else 0)
+        i += 2
+    return key in keys and len(items[len(keys) - 1 - keys.index(key)]) == 64
+
+key, tx = bytes.fromhex(sys.argv[1]), json.loads(sys.argv[2])
+sys.exit(0 if tx["vin"] and all(signed(vin["txinwitness"], key) for vin in tx["vin"]) else 1)
+PY
+  done
+  return 1
 }
 validator1_holds_keys() {
   jq -e --arg a "$SUBNET" --arg b "$PAIR_B" 'has($a) and has($b)' /root/.ipc/validator1/validator_keys.json >/dev/null \
@@ -1162,7 +1188,7 @@ validator1_holds_keys() {
 
 step_one_provider_two_subnets() {
   say "one provider per validator: validator1's provider serves subnets A and B"
-  local n subnet pubkey keys_a keys_b cp_a cp_b ha hb votes="$LOGS/one-provider-votes.json" pid restarted
+  local n pubkey keys_a keys_b h_a ha hb votes="$LOGS/one-provider-votes.json" pid restarted
   require_check "read-only sign-record reader starts" sign_record_reader_ok
   step_bootstrap_b
   echo "+ spin_up_subnet_b_from_container.sh $PAIR_B"
@@ -1176,24 +1202,21 @@ step_one_provider_two_subnets() {
       '[$a.result[] | select(.pubkey == $k) | .pk_eots] as $ea | [$b.result[] | select(.pubkey == $k) | .pk_eots] as $eb
        | ($ea | length == 1) and ($eb | length == 1) and $ea[0] != $eb[0]'
   check "validator1's provider holds the validator keys, EOTS keys and nonce seeds of both subnets" validator1_holds_keys
-  cp_a=$(last_cp_of "$SUBNET") || fail "subnet A has no state"
+  h_a=$(last_cp_height "$SUBNET") || fail "subnet A has no checkpoint"
   wait_for "subnet B finalizes subnet blocks through height $CHECK_PERIOD on validators 1-4" 0 \
     eots_prefix_final 27657 eots-subnet-b
   wait_for "validator1's provider signs EOTS votes of both subnets" 0 voted_both "$votes" 0 0
-  wait_for "subnet B lands a checkpoint and subnet A another one" 0 checkpoints_after "$cp_a" -1
-  for subnet in "$SUBNET" "$PAIR_B"; do
-    check "validator1's provider received Bitcoin signature requests for the checkpoints of $subnet" \
-      grep -qF "gen_checkpoint_psbt: IpcCheckpointSubnetMsg { subnet_id: SubnetId($subnet)" "$LOGS/provider-validator1.log"
-  done
+  wait_for "a checkpoint of subnet A above subnet height $h_a carries validator1's Bitcoin signature" 0 \
+    v1_signed_checkpoint "$SUBNET" "$h_a" "$pubkey"
+  wait_for "a checkpoint of subnet B carries validator1's Bitcoin signature" 0 v1_signed_checkpoint "$PAIR_B" 0 "$pubkey"
 
   say "validator1's provider restarts and keeps the keys of both subnets"
-  validator1_votes "$votes" || fail "read validator1's EOTS votes"
-  ha=$(max_vote_height "$votes" "$SUBNET"); hb=$(max_vote_height "$votes" "$PAIR_B")
-  cp_a=$(last_cp_of "$SUBNET"); cp_b=$(last_cp_of "$PAIR_B")
   pid=$(component_pid provider 1) || fail "cannot identify exactly one provider1 process"
   STOPPED_PROVIDER=1
   kill -TERM "$pid"
   wait_for "provider1 process has stopped" 0 provider_stopped 1
+  validator1_votes "$votes" || fail "read validator1's EOTS votes"
+  ha=$(max_vote_height "$votes" "$SUBNET"); hb=$(max_vote_height "$votes" "$PAIR_B")
   start_provider 1
   restarted=$!
   wait_for "provider1 restarted" 0 provider_restarted "$restarted" 1
@@ -1202,7 +1225,10 @@ step_one_provider_two_subnets() {
   check "validator1's provider still holds the keys and nonce seeds of both subnets" validator1_holds_keys
   wait_for "the restarted provider signs EOTS votes of subnet A above $ha and subnet B above $hb" 0 \
     voted_both "$votes" "$ha" "$hb"
-  wait_for "both subnets land another checkpoint" 0 checkpoints_after "$cp_a" "$cp_b"
+  wait_for "a checkpoint of subnet A above subnet height $ha carries validator1's Bitcoin signature" 0 \
+    v1_signed_checkpoint "$SUBNET" "$ha" "$pubkey"
+  wait_for "a checkpoint of subnet B above subnet height $hb carries validator1's Bitcoin signature" 0 \
+    v1_signed_checkpoint "$PAIR_B" "$hb" "$pubkey"
 }
 
 verify_bootstrap_subnet() {
@@ -1456,7 +1482,7 @@ def main():
     assert checkpoints, "no checkpoint recorded by the snapshot height"
     # Logs identify the two stated limits. Count attempts PER provider, never
     # by adding identical messages from different providers. A provider log holds
-    # the messages of every subnet; a rotation line belongs to the preceding request.
+    # the messages of every subnet; each line names its subnet.
     logs = pathlib.Path(logdir)
     missing = set()
     for path in logs.glob("monitor*.log"):
@@ -1472,20 +1498,17 @@ def main():
                               and cp["block_height"] <= h0 + epoch*k for cp in checkpoints))
     duplicate_epochs, attempted_epochs, attempted_heights = set(), collections.defaultdict(set), set()
     for path in sorted(logs.glob("provider-validator[1-6].log")):
-        counts, height, ours = collections.Counter(), None, False
+        counts = collections.Counter()
         for line in path.read_text(errors="replace").splitlines():
-            if "gen_checkpoint_psbt:" in line:
-                ours = f"subnet_id: SubnetId({subnet})" in line
+            if "gen_checkpoint_psbt:" in line and f"subnet_id: SubnetId({subnet})," in line:
                 match = re.search(r"checkpoint_height: (\d+)", line)
-                height = int(match[1]) if match and ours else None
-                if height is not None:
-                    attempted_heights.add(height)
-            match = re.search(r"Rotation checkpoint of epoch (\d+)\b", line)
-            if match and ours:
+                if match:
+                    attempted_heights.add(int(match[1]))
+            match = re.search(r"Rotation checkpoint of epoch (\d+) of subnet (\S+) at subnet height (\d+) ", line)
+            if match and match[2] == subnet:
                 epoch = int(match[1])
                 counts[epoch] += 1
-                if height is not None:
-                    attempted_epochs[height].add(epoch)
+                attempted_epochs[int(match[3])].add(epoch)
         duplicate_epochs.update(epoch for epoch, count in counts.items() if count >= 2)
     if missing:
         first_missing_rotation = min(missing)

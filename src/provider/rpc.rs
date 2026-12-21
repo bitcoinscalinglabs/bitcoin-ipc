@@ -1353,8 +1353,8 @@ fn gen_checkpoint_psbt_blocking(
             rotation_unstakes(&unconfirmed_stake_changes, &subnet.committee, &ue_members);
 
         info!(
-            "Rotation checkpoint of epoch {} to multisig address {}",
-            subnet.epoch, plan.change_address
+            "Rotation checkpoint of epoch {} of subnet {} at subnet height {} to multisig address {}",
+            subnet.epoch, msg.subnet_id, msg.checkpoint_height, plan.change_address
         );
         info!("Processing {} unstakes.", msg.unstakes.len());
     }
