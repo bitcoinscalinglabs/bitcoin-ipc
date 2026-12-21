@@ -31,8 +31,24 @@ rand_in_range() {
 MIN_VAL=10000000
 MAX_VAL=40000000
 
+# Runs curl with the given arguments against the provider. A refusal while the provider's monitor
+# has not processed the Bitcoin block at tip - CONFIRMATIONS (-32004) is sent again once a second,
+# until 30 seconds after the first request, as ipc-cli does.
+provider_post() {
+  local deadline=$((SECONDS + 30)) resp status
+  while :; do
+    status=0
+    resp=$(curl "$@") || status=$?
+    if [ "$(jq -r '.error.code? // empty' <<<"$resp" 2>/dev/null)" != "-32004" ] || [ "$SECONDS" -ge "$deadline" ]; then
+      printf '%s\n' "$resp"
+      return "$status"
+    fi
+    sleep 1
+  done
+}
+
 # 1. Create the subnet and record the subnet ID in a variable
-CREATE_OUTPUT=$(curl -s -X POST "$API_URL" \
+CREATE_OUTPUT=$(provider_post -s -X POST "$API_URL" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $BEARER_TOKEN" \
   -d "{
@@ -85,7 +101,7 @@ if [ -n "$IMPORT_ERROR" ]; then
 fi
 # Validator 1
 COLLATERAL1=$(rand_in_range $MIN_VAL $MAX_VAL)
-curl -s -X POST "$API_URL" \
+provider_post -s -X POST "$API_URL" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $BEARER_TOKEN" \
   -d "{
@@ -103,7 +119,7 @@ curl -s -X POST "$API_URL" \
 
 # Validator 2
 COLLATERAL2=$(rand_in_range $MIN_VAL $MAX_VAL)
-curl -s -X POST "$API_URL" \
+provider_post -s -X POST "$API_URL" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $BEARER_TOKEN" \
   -d "{
@@ -121,7 +137,7 @@ curl -s -X POST "$API_URL" \
 
 # Validator 3
 COLLATERAL3=$(rand_in_range $MIN_VAL $MAX_VAL)
-curl -s -X POST "$API_URL" \
+provider_post -s -X POST "$API_URL" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $BEARER_TOKEN" \
   -d "{
@@ -139,7 +155,7 @@ curl -s -X POST "$API_URL" \
 
 # Validator 4
 COLLATERAL4=$(rand_in_range $MIN_VAL $MAX_VAL)
-curl -s -X POST "$API_URL" \
+provider_post -s -X POST "$API_URL" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $BEARER_TOKEN" \
   -d "{
@@ -170,7 +186,7 @@ fund_subnet() {
     local eth_address=$2
     local amount=$(rand_in_range $MIN_FUND_VAL $MAX_FUND_VAL)
 
-    curl -s -X POST "$API_URL" \
+    provider_post -s -X POST "$API_URL" \
       -H "Content-Type: application/json" \
       -H "Authorization: Bearer $BEARER_TOKEN" \
       -d "{

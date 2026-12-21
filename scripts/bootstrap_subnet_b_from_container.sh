@@ -39,6 +39,22 @@ FUND3=230000000
 FUND4=240000000
 FUND_USER=200000000
 
+# Runs curl with the given arguments against the provider. A refusal while the provider's monitor
+# has not processed the Bitcoin block at tip - CONFIRMATIONS (-32004) is sent again once a second,
+# until 30 seconds after the first request, as ipc-cli does.
+provider_post() {
+  local deadline=$((SECONDS + 30)) resp status
+  while :; do
+    status=0
+    resp=$(curl "$@") || status=$?
+    if [ "$(jq -r '.error.code? // empty' <<<"$resp" 2>/dev/null)" != "-32004" ] || [ "$SECONDS" -ge "$deadline" ]; then
+      printf '%s\n' "$resp"
+      return "$status"
+    fi
+    sleep 1
+  done
+}
+
 rpc_post_raw_or_die() {
   local label="$1"
   local api_url="$2"
@@ -46,7 +62,7 @@ rpc_post_raw_or_die() {
   local payload="$4"
 
   local resp=""
-  if ! resp=$(curl -sS --fail-with-body -X POST "$api_url" \
+  if ! resp=$(provider_post -sS --fail-with-body -X POST "$api_url" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer $bearer" \
     -d "$payload"); then
