@@ -1849,6 +1849,7 @@ async fn a_checkpoint_is_refused_until_the_monitor_has_processed_its_parent_fina
     set_processed(&data, 1095);
     let checkpoint = |params| gen_checkpoint_psbt(Data::new(data.clone()), Params(params));
     assert_monitor_behind(checkpoint(checkpoint_request(&request, Some(1090), 1096)).await);
+    assert!(wallet.0.lock().unwrap().calls.is_empty(), "no Bitcoin RPC");
 
     let mut without = checkpoint_request(&request, Some(1090), 1091);
     without
@@ -3224,4 +3225,409 @@ async fn join_ue_is_refused_when_an_accepted_join_carries_its_eots_key() {
         "{refused}"
     );
     assert_eq!(submitted(&wallet), 0);
+}
+
+/// `H_0` and `K` of `SubnetFixture`
+const H_0: u64 = 1_000;
+const K: u64 = 100;
+
+/// The configuration of validators 1, 2, 3 and `last`, each of power 1, with threshold 3.
+fn configuration_with(id: SubnetId, last: u8) -> SubnetCommittee {
+    let validators: Vec<_> = [1, 2, 3, last]
+        .into_iter()
+        .map(|n| SubnetValidator {
+            pubkey: pubkey(n),
+            subnet_address: alloy_primitives::Address::repeat_byte(n),
+            power: 1,
+            collateral: Amount::from_sat(1_000),
+            backup_address: backup_address().into_unchecked(),
+            ip: "127.0.0.1:26656".parse().unwrap(),
+            join_txid: Txid::from_byte_array([n; 32]),
+        })
+        .collect();
+    let keys: Vec<_> = validators.iter().map(|v| (v.pubkey, v.power)).collect();
+    let address =
+        multisig::create_subnet_multisig_address(&Secp256k1::new(), &id, &keys, 3, network())
+            .unwrap();
+    SubnetCommittee {
+        configuration_number: 0,
+        threshold: 3,
+        validators,
+        multisig_address: address.into_unchecked(),
+    }
+}
+
+fn backup_address() -> Address {
+    Address::p2tr(&Secp256k1::new(), pubkey(50), None, network())
+}
+
+/// A provider for a subnet with `K = 100`, `min_timeout = 1` and `max_timeout = 4`, the node's tip
+/// at `tip` and the monitor at `processed`. Without `h_0`, the subnet has not bootstrapped. With
+/// `h_0`, the subnet is active and the database holds a configuration for each of epochs 1 to 5
+/// (and up to the monitor's epoch), each with its own multisig unless `equal_multisigs`.
+struct SubnetFixture {
+    data: Arc<ServerData>,
+    wallet: WalletRpc,
+    id: SubnetId,
+    _dir: tempfile::TempDir,
+}
+
+impl SubnetFixture {
+    async fn new(tip: u64, processed: u64, h_0: Option<u64>, equal_multisigs: bool) -> Self {
+        let (dir, db) = database().await;
+        let id = subnet(90);
+        let genesis = crate::db::SubnetGenesisInfo {
+            subnet_id: id,
+            create_subnet_msg: IpcCreateSubnetMsg {
+                min_validator_stake: Amount::from_sat(1_000),
+                power_unit_exponent: 3,
+                min_validators: 4,
+                bottomup_check_period: 10,
+                active_validators_limit: 100,
+                min_cross_msg_fee: Amount::from_sat(546),
+                whitelist: (1..=4).map(pubkey).collect(),
+                epoch_length: K,
+                min_timeout: 1,
+                max_timeout: 4,
+                min_deposit: Amount::from_sat(546),
+                kill_vote_period: 10,
+                kill_delay_period: 2,
+            },
+            create_msg_block_height: 900,
+            bootstrapped: h_0.is_some(),
+            genesis_block_height: h_0.map(|_| 950),
+            genesis_validators: configuration_with(id, 4).validators,
+        };
+        let epoch = h_0.map_or(0, |h| processed.saturating_sub(h) / K + 1);
+        let last_key = |e: u64| if equal_multisigs { 4 } else { 4 + e as u8 };
+        let state = crate::db::SubnetState {
+            id,
+            committee_number: if epoch == 0 { 0 } else { 10 + epoch },
+            committee: configuration_with(id, if epoch == 0 { 4 } else { last_key(epoch) }),
+            waiting_committee: None,
+            last_checkpoint_number: None,
+            killed: crate::db::SubnetKillState::NotKilled,
+            marked_for_kill_checkpoint_number: None,
+            epoch,
+            h_0,
+            last_rotation_epoch: 0,
+            pending_multisig_changes: vec![],
+        };
+        let mut txn = db.write_txn().unwrap();
+        db.save_subnet_genesis_info(&mut txn, id, &genesis).unwrap();
+        if h_0.is_some() {
+            db.save_subnet_state(&mut txn, id, &state).unwrap();
+        }
+        db.save_committee(&mut txn, id, 0, &configuration_with(id, 4))
+            .unwrap();
+        db.save_epoch_committee_number(&mut txn, id, 0, 0).unwrap();
+        for e in 1..=epoch.max(5) {
+            db.save_committee(&mut txn, id, 10 + e, &configuration_with(id, last_key(e)))
+                .unwrap();
+            db.save_epoch_committee_number(&mut txn, id, e, 10 + e)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        let wallet = WalletRpc::default();
+        let data = Arc::new(provider_with_keys(db, dir.path(), &wallet));
+        hold_validator_key(&data, id, 1);
+        set_processed(&data, processed);
+        wallet.0.lock().unwrap().tip = tip;
+        Self {
+            data,
+            wallet,
+            id,
+            _dir: dir,
+        }
+    }
+
+    fn genesis(&self) -> crate::db::SubnetGenesisInfo {
+        self.data
+            .db
+            .get_subnet_genesis_info(self.id)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn state(&self) -> crate::db::SubnetState {
+        self.data.db.get_subnet_state(self.id).unwrap().unwrap()
+    }
+
+    fn join(&self, collateral: u64) -> IpcJoinSubnetMsg {
+        IpcJoinSubnetMsg {
+            subnet_id: self.id,
+            collateral: Amount::from_sat(collateral),
+            ip: "127.0.0.1:26656".parse().unwrap(),
+            backup_address: backup_address().into_unchecked(),
+            pubkey: pubkey(20),
+        }
+    }
+
+    fn plan(&self, previous: Option<u64>, p_h: u64) -> CheckpointPlan {
+        let finalities = ParentFinalities {
+            parent_finality_height: p_h,
+            previous_parent_finality_height: previous,
+        };
+        CheckpointPlan::of_finalities(&self.data.db, &self.genesis(), &self.state(), finalities)
+            .unwrap_or_else(|e| panic!("{}", refusal(e)))
+    }
+
+    /// The multisig of the configuration of `epoch`, `MS(C_wlist)` for epoch 0.
+    fn epoch_address(&self, epoch: u64) -> Address {
+        if epoch == 0 {
+            self.genesis()
+                .create_subnet_msg
+                .multisig_address_from_whitelist(&self.id)
+                .unwrap()
+        } else {
+            self.data
+                .db
+                .get_committee(self.id, 10 + epoch)
+                .unwrap()
+                .unwrap()
+                .address_checked()
+        }
+    }
+
+    /// Records an unspent collateral UTXO of validator `owner`.
+    fn add_collateral(&self, owner: u8, value: u64, timeout: u32) -> OutPoint {
+        let outpoint = OutPoint::new(Txid::from_byte_array([owner + 100; 32]), 1);
+        let record = UeCollateral {
+            subnet_id: self.id,
+            pubkey: pubkey(owner),
+            outpoint,
+            value: Amount::from_sat(value),
+            timeout,
+            pk_eots: pubkey(owner + 60),
+            committee_number: self
+                .data
+                .db
+                .get_subnet_state(self.id)
+                .unwrap()
+                .map_or(0, |s| s.committee_number),
+            ip: "127.0.0.1:26656".parse().unwrap(),
+            backup_address: backup_address().into_unchecked(),
+            join_txid: Txid::from_byte_array([owner; 32]),
+            spent: false,
+        };
+        let mut txn = self.data.db.write_txn().unwrap();
+        self.data.db.add_ue_collateral(&mut txn, &record).unwrap();
+        txn.commit().unwrap();
+        outpoint
+    }
+
+    fn submitted(&self) -> Vec<bitcoin::Transaction> {
+        self.wallet.0.lock().unwrap().submitted.clone()
+    }
+}
+
+/// `error` is the refusal for Bitcoin height `requested`, with the monitor at `processed`.
+fn assert_monitor_behind_at(error: JsonRpcError, requested: u64, processed: u64) {
+    let actual = serde_json::to_value(error).unwrap();
+    let expected = RpcError::MonitorBehind {
+        requested,
+        processed,
+    };
+    assert_eq!(actual["code"], expected.code());
+    assert_eq!(actual["message"], expected.message());
+}
+
+/// The next Bitcoin block is `tip + 1` once the monitor has processed `tip − CONFIRMATIONS`. One
+/// Bitcoin block below, the provider refuses after reading the tip only.
+#[tokio::test]
+async fn next_block_height_waits_for_the_monitor_at_tip_minus_confirmations() {
+    let tip = 1_000 + crate::confirmations();
+    for (processed, next) in [(999, None), (1_000, Some(tip + 1)), (tip, Some(tip + 1))] {
+        let f = SubnetFixture::new(tip, processed, None, true).await;
+        let calls_before = f.wallet.0.lock().unwrap().calls.len();
+        match (next_block_height(&f.data), next) {
+            (Ok(height), Some(next)) => assert_eq!(height, next),
+            (Err(error), None) => {
+                assert_monitor_behind_at(error, 1_000, 999);
+                let calls = f.wallet.0.lock().unwrap().calls.clone();
+                assert!(calls[calls_before..].iter().all(|m| m == "getblockcount"));
+            }
+            (result, _) => panic!("monitor at {processed}: {:?}", result.map_err(refusal)),
+        }
+    }
+}
+
+/// A deposit pays the configuration of the last processed Bitcoin block, also when the next
+/// Bitcoin block is in the next epoch.
+#[tokio::test]
+async fn fundsubnet_pays_the_configuration_of_the_last_processed_bitcoin_block() {
+    let processed = 1_100 - crate::confirmations().min(1);
+    let f = SubnetFixture::new(1_100, processed, Some(H_0), false).await;
+    let expected = f.state().committee.address_checked();
+    let deposit = IpcFundSubnetMsg {
+        subnet_id: f.id,
+        amount: Amount::from_sat(10_000),
+        address: alloy_primitives::Address::repeat_byte(70),
+    };
+    succeeded(fund_subnet(Data::new(f.data.clone()), Params(deposit)).await);
+    let sent = f.submitted();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].output.iter().any(
+        |o| o.script_pubkey == expected.script_pubkey() && o.value == Amount::from_sat(10_000)
+    ));
+}
+
+/// The join context has the epoch of the next Bitcoin block, from which the timeout counts.
+#[tokio::test]
+async fn join_context_and_timeout_take_the_epoch_of_the_next_bitcoin_block() {
+    let f = SubnetFixture::new(1_100, 1_099, Some(H_0), false).await;
+    for (next_height, epoch, timeout) in [(1_100, 1, 1_500), (1_101, 2, 1_600)] {
+        let context = join_context(&f.data, f.id, next_height)
+            .map_err(refusal)
+            .unwrap();
+        assert_eq!(context.epoch, epoch, "next Bitcoin height {next_height}");
+        assert_eq!(
+            join_timeout(&f.genesis(), &context, 1, next_height).ok(),
+            Some(timeout),
+            "next Bitcoin height {next_height}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn join_context_names_the_configurations_of_the_last_processed_bitcoin_block() {
+    let f = SubnetFixture::new(1_100, 1_099, Some(H_0), false).await;
+    let context = join_context(&f.data, f.id, 1_101).map_err(refusal).unwrap();
+    let named: Vec<_> = context.named.iter().map(|(_, c)| c.keys.clone()).collect();
+    assert!(named.contains(&f.state().committee.configuration().keys));
+    let epoch_2 = f.data.db.get_committee(f.id, 12).unwrap().unwrap();
+    assert!(!named.contains(&epoch_2.configuration().keys));
+}
+
+#[tokio::test]
+async fn join_timeout_accepts_epochs_from_min_timeout_to_max_timeout() {
+    for h_0 in [None, Some(H_0)] {
+        let f = SubnetFixture::new(1_100, 1_099, h_0, true).await;
+        let context = join_context(&f.data, f.id, 1_101).map_err(refusal).unwrap();
+        for (epochs, accepted) in [(0, false), (1, true), (4, true), (5, false)] {
+            assert_eq!(
+                join_timeout(&f.genesis(), &context, epochs, 1_101).is_ok(),
+                accepted,
+                "H_0={h_0:?}, epochs={epochs}"
+            );
+        }
+    }
+}
+
+/// The total power at a join, with the collaterals of the epoch of the next Bitcoin block, is at
+/// most `MAX_TOTAL_POWER`. A collateral that times out by `H_{e+3}` does not count.
+#[tokio::test]
+async fn join_total_power_at_the_next_bitcoin_block_is_at_most_the_maximum() {
+    let max = u64::from(crate::multisig::MAX_TOTAL_POWER);
+    // (H_0, timeout of the collaterals, power of validator 1, next Bitcoin height, collateral
+    // of the join, accepted)
+    for (h_0, timeout, power, next_height, collateral, accepted) in [
+        (None, 10_000, max - 4, 1_101, 1_000, true),
+        (None, 10_000, max - 4, 1_101, 2_000, false),
+        (Some(H_0), 10_000, max - 4, 1_101, 1_000, true),
+        (Some(H_0), 10_000, max - 4, 1_101, 2_000, false),
+        (Some(H_0), 1_500, max - 3, 1_100, 1_000, false),
+        (Some(H_0), 1_500, max - 3, 1_101, 1_000, true),
+    ] {
+        let f = SubnetFixture::new(1_100, 1_099, h_0, true).await;
+        for owner in 1..=4 {
+            let power = if owner == 1 { power } else { 1 };
+            f.add_collateral(owner, power * 1_000, timeout);
+        }
+        let join = f.join(collateral);
+        assert_eq!(
+            check_total_power(&f.data, &f.genesis(), &join, next_height).is_ok(),
+            accepted,
+            "H_0={h_0:?}, timeout {timeout}, next Bitcoin height {next_height}, collateral={collateral}"
+        );
+    }
+}
+
+/// An exit spends the collateral whose timeout is at most the node's tip, to its backup address.
+#[tokio::test]
+async fn unstakeue_spends_the_collateral_whose_timeout_is_at_most_the_tip() {
+    let tip = 2_000 + crate::confirmations();
+    for (timeout, accepted) in [(tip - 1, true), (tip, true), (tip + 1, false)] {
+        let f = SubnetFixture::new(tip, 2_000, Some(H_0), true).await;
+        let outpoint = f.add_collateral(1, 100_000, timeout as u32);
+        let result = unstake_ue_blocking(&f.data, GetSubnetParams { subnet_id: f.id });
+        assert_eq!(result.is_ok(), accepted, "timeout {timeout}");
+        let sent = f.submitted();
+        if accepted {
+            assert_eq!(sent.len(), 1);
+            let inputs: Vec<_> = sent[0].input.iter().map(|i| i.previous_output).collect();
+            assert_eq!(inputs, vec![outpoint]);
+            assert_eq!(
+                sent[0].output[0].script_pubkey,
+                backup_address().script_pubkey()
+            );
+        } else {
+            assert!(sent.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_parent_finality_is_accepted_up_to_the_last_processed_bitcoin_height() {
+    let f = SubnetFixture::new(2_000, 1_200, Some(H_0), false).await;
+    for (p_h, accepted) in [(1_199, true), (1_200, true), (1_201, false)] {
+        let result = ParentFinalities {
+            parent_finality_height: p_h,
+            previous_parent_finality_height: Some(1_099),
+        }
+        .check_processed(&f.data.db);
+        assert_eq!(result.is_ok(), accepted, "parent finality {p_h}");
+        if let Err(error) = result {
+            assert!(matches!(
+                error,
+                RpcError::MonitorBehind {
+                    requested: 1_201,
+                    processed: 1_200
+                }
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_checkpoint_request_carries_the_parent_finality_and_the_previous_one() {
+    for previous in [None, Some(1_099), Some(1_100)] {
+        let params = serde_json::json!({
+            "parent_finality_height": 1_150,
+            "previous_parent_finality_height": previous
+        });
+        let finalities = ParentFinalities::of_request(&params).unwrap();
+        assert_eq!(finalities.parent_finality_height, 1_150);
+        assert_eq!(finalities.previous_parent_finality_height, previous);
+    }
+}
+
+/// The epoch of a checkpoint is that of `P_h + 1`: `H_{e−1} ≤ P_h < H_e`. It is a rotation
+/// checkpoint when this epoch is after that of `P_{h'}`. Its inputs are locked under the
+/// configuration of the epoch of `P_{h'}`, and it spends every fund UTXO when its change goes to
+/// another multisig.
+#[tokio::test]
+async fn checkpoint_plan_of_the_parent_finalities_at_the_cutoffs() {
+    let f = SubnetFixture::new(1_400, 1_400, Some(H_0), false).await;
+    // (P_{h'}, P_h, epoch, rotation, epoch of the inputs, epoch of the change, sweep)
+    for (previous, p_h, epoch, rotation, inputs, change, sweep) in [
+        (None, 999, 0, false, 0, 0, false),
+        (Some(1_000), 1_099, 1, false, 1, 1, false),
+        (Some(1_000), 1_100, 2, true, 1, 2, true),
+        (Some(1_000), 1_199, 2, true, 1, 2, true),
+        (Some(1_000), 1_200, 3, true, 1, 3, true),
+        (Some(1_099), 1_150, 2, true, 1, 2, true),
+        (Some(1_100), 1_150, 2, false, 2, 2, false),
+        (Some(1_149), 1_150, 2, false, 2, 2, false),
+    ] {
+        let plan = f.plan(previous, p_h);
+        let case = format!("P_h' = {previous:?}, P_h = {p_h}");
+        assert_eq!(
+            (plan.epoch, plan.rotation, plan.sweep),
+            (epoch, rotation, sweep),
+            "{case}"
+        );
+        assert_eq!(plan.signer.address, f.epoch_address(inputs), "{case}");
+        assert_eq!(plan.change_address, f.epoch_address(change), "{case}");
+    }
 }

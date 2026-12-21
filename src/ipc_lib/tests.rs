@@ -1200,13 +1200,52 @@ fn collateral_power_keeps_the_remainder_below_a_power_unit() {
     }
 }
 
+/// `H_e = H_0 + e·K`, also above the largest `u32`.
 #[test]
-fn cutoff_heights_keep_the_full_bitcoin_height_width() {
+fn cutoff_height_is_h_0_plus_the_epoch_times_the_epoch_length() {
     let mut p = create_parameters();
-    p.epoch_length = 10;
-    assert_eq!(p.cutoff_height(4_294_967_290, 0), 4_294_967_290);
-    assert_eq!(p.cutoff_height(4_294_967_290, 1), 4_294_967_300);
-    assert_eq!(p.cutoff_height(4_294_967_290, 3), 4_294_967_320);
+    for (k, h_0, epoch, expected) in [
+        (10, 4_294_967_290, 0, 4_294_967_290),
+        (10, 4_294_967_290, 1, 4_294_967_300),
+        (10, 4_294_967_290, 3, 4_294_967_320),
+        (100, 1_000, 0, 1_000),
+        (100, 1_000, 1, 1_100),
+        (100, 1_000, 2, 1_200),
+        (100, 1_000, 7, 1_700),
+    ] {
+        p.epoch_length = k;
+        assert_eq!(
+            p.cutoff_height(h_0, epoch),
+            expected,
+            "K={k}, epoch {epoch}"
+        );
+    }
+}
+
+/// The cutoff `H_e` belongs to epoch `e`; every Bitcoin height is in epoch 0 before activation.
+#[test]
+fn epoch_at_a_bitcoin_height() {
+    let mut p = create_parameters();
+    p.epoch_length = 100;
+    for (height, expected) in [
+        (999, 0),
+        (1_000, 0),
+        (1_001, 1),
+        (1_099, 1),
+        (1_100, 1),
+        (1_101, 2),
+        (1_200, 2),
+        (1_201, 3),
+    ] {
+        assert_eq!(
+            p.epoch_at(Some(1_000), height),
+            expected,
+            "Bitcoin height {height}"
+        );
+    }
+    for height in [0, 999, 1_000, 1_101, 50_000] {
+        assert_eq!(p.epoch_at(None, height), 0, "Bitcoin height {height}");
+    }
 }
 
 #[test]
