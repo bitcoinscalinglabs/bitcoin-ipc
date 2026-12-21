@@ -221,9 +221,18 @@ impl EotsKeys {
 mod tests {
     use super::*;
     use crate::test_utils::subnet;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use std::os::unix::fs::PermissionsExt;
 
     fn pk_of(signer: &SharedSigner) -> XOnlyPublicKey {
         signer.lock().unwrap().pk_eots()
+    }
+
+    fn public_key(key: [u8; 32]) -> XOnlyPublicKey {
+        SecretKey::from_slice(&key)
+            .unwrap()
+            .x_only_public_key(&Secp256k1::new())
+            .0
     }
 
     fn file_names(dir: &Path) -> Vec<String> {
@@ -236,6 +245,25 @@ mod tests {
         names
     }
 
+    /// Every path under `dir` with the contents of its files.
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                if path.is_dir() {
+                    out.insert(relative, None);
+                    visit(root, &path, out);
+                } else {
+                    out.insert(relative, Some(std::fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        visit(dir, dir, &mut out);
+        out
+    }
+
     /// An EOTS key file and a nonce seed file made for the import, outside the key directory.
     fn made(dir: &Path, n: u8) -> (PathBuf, PathBuf) {
         let made = dir.join("made");
@@ -244,6 +272,23 @@ mod tests {
         std::fs::write(&key, format!("{}\n", hex::encode([n; 32]))).unwrap();
         std::fs::write(&seed, hex::encode([n + 100; 32])).unwrap();
         (key, seed)
+    }
+
+    /// Writes `key` and `seed` as 64 hex characters to `source.sk` and `source.seed` in `dir`.
+    fn source_files(dir: &Path, key: [u8; 32], seed: [u8; 32]) -> (PathBuf, PathBuf) {
+        let (key_path, seed_path) = (dir.join("source.sk"), dir.join("source.seed"));
+        std::fs::write(&key_path, hex::encode(key)).unwrap();
+        std::fs::write(&seed_path, hex::encode(seed)).unwrap();
+        (key_path, seed_path)
+    }
+
+    /// The provider holds the secret key `key` and the nonce seed `seed` for `id`.
+    fn assert_material(keys: &EotsKeys, id: SubnetId, key: [u8; 32], seed: [u8; 32]) {
+        let signer = keys.signer_of(id).unwrap();
+        let signer = signer.lock().unwrap();
+        assert_eq!(signer.pk_eots(), public_key(key));
+        assert_eq!(signer.secret_key().secret_bytes(), key);
+        assert_eq!(signer.seed().as_bytes(), &seed);
     }
 
     #[test]
@@ -259,6 +304,17 @@ mod tests {
         );
         assert_eq!(subnets_with_file(Path::new(""), "sk").unwrap(), vec![]);
         assert!(subnets_with_file(Path::new("."), "sk").is_ok());
+    }
+
+    #[test]
+    fn loading_an_empty_key_directory_generates_no_key() {
+        crate::eth_utils::set_fvm_network();
+        let dir = tempfile::tempdir().unwrap();
+        let keys = EotsKeys::load(dir.path().to_path_buf()).unwrap();
+
+        assert!(keys.signer_of(subnet(1)).is_err());
+        assert!(keys.signers().is_empty());
+        assert!(snapshot(dir.path()).is_empty());
     }
 
     #[test]
@@ -278,7 +334,7 @@ mod tests {
         for (n, pk) in [(1, pk_first), (2, pk_second)] {
             let signer = keys.signer_of(subnet(n)).unwrap();
             assert_eq!(pk_of(&signer), pk);
-            assert_eq!(*signer.lock().unwrap().seed().as_bytes(), [n + 100; 32]);
+            assert_material(&keys, subnet(n), [n; 32], [n + 100; 32]);
             let files = EotsKeyFiles::of_subnet(dir.path(), subnet(n));
             assert_eq!(
                 files.key,
@@ -288,6 +344,7 @@ mod tests {
             assert!(files.seed.exists());
         }
         assert_eq!(keys.signers().len(), 2);
+        assert!(keys.signer_of(subnet(3)).is_err());
         // One vote database opens once per process: the keys are dropped before the restart
         drop(keys);
 
@@ -309,13 +366,35 @@ mod tests {
         // The imported files are copies: their sources may go
         std::fs::remove_dir_all(dir.path().join("made")).unwrap();
         drop(restarted);
-        assert_eq!(
-            EotsKeys::load(dir.path().to_path_buf())
-                .unwrap()
-                .signers()
-                .len(),
-            2
-        );
+        let restarted = EotsKeys::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(restarted.signers().len(), 2);
+        for n in [1, 2] {
+            assert_material(&restarted, subnet(n), [n; 32], [n + 100; 32]);
+        }
+    }
+
+    #[test]
+    fn import_accepts_64_hex_characters_in_either_case() {
+        crate::eth_utils::set_fvm_network();
+        for (uppercase, key_bytes, seed_bytes) in
+            [(false, [0x12; 32], [0; 32]), (true, [0xab; 32], [0xff; 32])]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sources = tempfile::tempdir().unwrap();
+            let (key, seed) = source_files(sources.path(), key_bytes, seed_bytes);
+            if uppercase {
+                for path in [&key, &seed] {
+                    let contents = std::fs::read_to_string(path).unwrap().to_uppercase();
+                    std::fs::write(path, contents).unwrap();
+                }
+            }
+            let keys = EotsKeys::load(dir.path().to_path_buf()).unwrap();
+
+            let pk_eots = keys.import(subnet(1), &key, &seed).unwrap();
+
+            assert_eq!(pk_eots, public_key(key_bytes));
+            assert_material(&keys, subnet(1), key_bytes, seed_bytes);
+        }
     }
 
     #[test]
@@ -337,6 +416,7 @@ mod tests {
             );
         }
         assert_eq!(pk_of(&keys.signer_of(subnet(1)).unwrap()), pk_eots);
+        assert_material(&keys, subnet(1), [1; 32], [101; 32]);
         assert_eq!(file_names(dir.path()), before);
         assert_eq!(
             (contents("sk"), contents("seed")),
@@ -350,62 +430,88 @@ mod tests {
             Err(EotsKeysError::Held(_))
         ));
         assert_eq!(pk_of(&restarted.signer_of(subnet(1)).unwrap()), pk_eots);
+        assert_material(&restarted, subnet(1), [1; 32], [101; 32]);
     }
 
     #[test]
     fn missing_unreadable_or_invalid_files_are_refused_and_change_nothing() {
         crate::eth_utils::set_fvm_network();
-        let dir = tempfile::tempdir().unwrap();
-        let keys = EotsKeys::load(dir.path().to_path_buf()).unwrap();
-        let (key, seed) = made(dir.path(), 1);
-        let bad = dir.path().join("bad");
-        std::fs::create_dir(&bad).unwrap();
-        let write = |name: &str, text: &str| {
-            let path = bad.join(name);
-            std::fs::write(&path, text).unwrap();
-            path
-        };
-        let missing = bad.join("missing");
-        let unreadable = bad.clone(); // a directory reads as an error
-        let not_hex = write("not_hex", &"zz".repeat(32));
-        let short = write("short", &hex::encode([1u8; 31]));
-        // Zero and the group order are no valid secret key
-        let zero = write("zero", &hex::encode([0u8; 32]));
-        let order = write(
-            "order",
-            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
-        );
-        for (k, s) in [
-            (&missing, &seed),
-            (&key, &missing),
-            (&unreadable, &seed),
-            (&key, &unreadable),
-            (&not_hex, &seed),
-            (&key, &not_hex),
-            (&short, &seed),
-            (&key, &short),
-            (&zero, &seed),
-            (&order, &seed),
-        ] {
-            let refused = keys.import(subnet(1), k, s);
+        let write = |text: String| move |path: &Path| std::fs::write(path, &text).unwrap();
+        // The name, whether the key file (else the seed file) is changed, and the change
+        type Case = (&'static str, bool, Box<dyn Fn(&Path)>);
+        let cases: Vec<Case> = vec![
+            (
+                "missing",
+                true,
+                Box::new(|p| std::fs::remove_file(p).unwrap()),
+            ),
+            ("unreadable", true, Box::new(make_unreadable)),
+            ("a directory", true, Box::new(replace_by_a_directory)),
+            ("62 hex characters", true, Box::new(write("1".repeat(62)))),
+            ("63 hex characters", true, Box::new(write("1".repeat(63)))),
+            ("65 hex characters", true, Box::new(write("1".repeat(65)))),
+            ("not hex", true, Box::new(write("zz".repeat(32)))),
+            // Zero and the group order are no valid secret key
+            ("zero", true, Box::new(write("0".repeat(64)))),
+            (
+                "the group order",
+                true,
+                Box::new(write(
+                    "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141".into(),
+                )),
+            ),
+            (
+                "missing",
+                false,
+                Box::new(|p| std::fs::remove_file(p).unwrap()),
+            ),
+            ("unreadable", false, Box::new(make_unreadable)),
+            ("a directory", false, Box::new(replace_by_a_directory)),
+            ("62 hex characters", false, Box::new(write("1".repeat(62)))),
+            ("63 hex characters", false, Box::new(write("1".repeat(63)))),
+            ("65 hex characters", false, Box::new(write("1".repeat(65)))),
+            ("not hex", false, Box::new(write("zz".repeat(32)))),
+        ];
+        for (name, key_file, prepare) in cases {
+            let case = format!("{} file {name}", if key_file { "key" } else { "seed" });
+            let dir = tempfile::tempdir().unwrap();
+            let sources = tempfile::tempdir().unwrap();
+            let keys = EotsKeys::load(dir.path().to_path_buf()).unwrap();
+            let (key, seed) = source_files(sources.path(), [1; 32], [2; 32]);
+            keys.import(subnet(2), &key, &seed).unwrap();
+            prepare(if key_file { &key } else { &seed });
+            let before = snapshot(dir.path());
+
+            let refused = keys.import(subnet(1), &key, &seed);
+
             assert!(
                 matches!(refused, Err(EotsKeysError::Signer(_))),
-                "{} {}: {refused:?}",
-                k.display(),
-                s.display()
+                "{case}: {refused:?}"
             );
-            assert!(keys.signer_of(subnet(1)).is_err());
-            assert!(keys.signers().is_empty());
-            assert!(
-                !file_names(dir.path())
-                    .iter()
-                    .any(|n| n.ends_with(".sk") || n.ends_with(".seed")),
-                "{:?}",
-                file_names(dir.path())
-            );
+            assert_eq!(snapshot(dir.path()), before, "{case}");
+            assert!(keys.signer_of(subnet(1)).is_err(), "{case}");
+            assert_material(&keys, subnet(2), [1; 32], [2; 32]);
+            drop(keys);
+            let reloaded = EotsKeys::load(dir.path().to_path_buf()).unwrap();
+            assert!(reloaded.signer_of(subnet(1)).is_err(), "{case}");
+            assert_material(&reloaded, subnet(2), [1; 32], [2; 32]);
+            // The valid files import afterwards
+            let (key, seed) = made(sources.path(), 3);
+            reloaded.import(subnet(1), &key, &seed).unwrap();
         }
-        // The valid files import afterwards
-        keys.import(subnet(1), &key, &seed).unwrap();
+    }
+
+    fn make_unreadable(path: &Path) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            std::fs::read(path).is_err(),
+            "the file must be unreadable by the test user"
+        );
+    }
+
+    fn replace_by_a_directory(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
     }
 
     #[test]

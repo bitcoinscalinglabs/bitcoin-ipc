@@ -622,6 +622,8 @@ struct WalletState {
     fail_next_send: bool,
     /// The next `sendrawtransaction` waits at this gate
     gate: Option<Arc<Gate>>,
+    /// The methods called, in order
+    calls: Vec<String>,
 }
 
 impl WalletState {
@@ -693,6 +695,11 @@ struct WalletRpc(Arc<Mutex<WalletState>>);
 
 impl jsonrpc::client::Transport for WalletRpc {
     fn send_request(&self, request: jsonrpc::Request) -> Result<jsonrpc::Response, jsonrpc::Error> {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(request.method.to_string());
         let args: Vec<serde_json::Value> = request
             .params
             .map(|p| serde_json::from_str(p.get()).unwrap())
@@ -2166,6 +2173,10 @@ async fn join_ue_carries_the_imported_eots_key_and_the_commitment_of_its_seed() 
     let (pk_first, commitment_first) = pk_eots_of(&wallet, first_txid);
     let (pk_second, commitment_second) = pk_eots_of(&wallet, second_txid);
     assert_eq!([pk_first, pk_second], imported);
+    for txid in [first_txid, second_txid] {
+        let msg = join_ue_of(&wallet, txid);
+        assert_ne!(msg.pk_eots, msg.join.pubkey);
+    }
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let seed_of = |id| crate::eots::EotsSeed::from_bytes(eots_secrets(id).1);
     for (id, pk) in [(first, pk_first), (second, pk_second)] {
@@ -2226,6 +2237,9 @@ async fn join_ue_without_an_eots_key_for_the_subnet_is_refused_and_sends_nothing
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet);
     hold_validator_key(&data, id, 1);
+    let neighbor = subnet(97);
+    let pk_neighbor = hold_eots_key(&data, neighbor);
+    let neighbor_files = key_files_in(dir.path());
     let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
     let join_msg = || checked(id, 1, 22, 1).msg.join;
 
@@ -2236,8 +2250,19 @@ async fn join_ue_without_an_eots_key_for_the_subnet_is_refused_and_sends_nothing
     );
     assert!(refused.contains("--wallet-type eots"), "{refused}");
     assert_eq!(submitted(&wallet), 0);
-    assert!(key_files_in(dir.path()).is_empty(), "no EOTS key made");
+    let calls = wallet.0.lock().unwrap().calls.clone();
+    assert!(calls.iter().all(|m| m == "getblockcount"), "{calls:?}");
+    assert_eq!(key_files_in(dir.path()), neighbor_files, "no EOTS key made");
     assert!(data.eots_keys.signer_of(id).is_err());
+    assert_eq!(
+        data.eots_keys
+            .signer_of(neighbor)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .pk_eots(),
+        pk_neighbor
+    );
 
     // With the EOTS key imported, the join is sent
     hold_eots_key(&data, id);
@@ -2249,7 +2274,8 @@ async fn join_ue_without_an_eots_key_for_the_subnet_is_refused_and_sends_nothing
 async fn importeotskey_stores_the_key_once_and_refuses_bad_files() {
     let (dir, db) = database().await;
     let id = subnet(96);
-    let data = Arc::new(provider_with_keys(db, dir.path(), &WalletRpc::default()));
+    let wallet = WalletRpc::default();
+    let data = Arc::new(provider_with_keys(db, dir.path(), &wallet));
     let server = make_rpc_server(data.clone());
     let (key, seed) = (dir.path().join("made.sk"), dir.path().join("made.seed"));
     std::fs::write(&key, hex::encode(secret(24).secret_bytes())).unwrap();
@@ -2292,6 +2318,18 @@ async fn importeotskey_stores_the_key_once_and_refuses_bad_files() {
             .pk_eots(),
         pubkey(24)
     );
+    assert_eq!(
+        *data
+            .eots_keys
+            .signer_of(id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .seed()
+            .as_bytes(),
+        [0x5e; 32]
+    );
+    assert!(wallet.0.lock().unwrap().calls.is_empty());
 }
 
 #[tokio::test]
@@ -2530,6 +2568,67 @@ async fn join_ue_checks_the_validator_key_the_epochs_and_the_nonce_range() {
         );
     }
     assert_eq!(submitted(&wallet), 0);
+
+    // The smallest range is accepted and carried as requested
+    let txid = succeeded(join_subnet_ue(&data, &genesis, join(), 2, (1, 1)));
+    let (_, commitment) = pk_eots_of(&wallet, txid);
+    assert_eq!((commitment.start, commitment.count), (1, 1));
+}
+
+/// The root of a one-height commitment is the leaf hash of the public nonce whose secret nonce is
+/// HMAC-SHA256 of the nonce seed over the subnet's `txid20`, the height and the first 1-byte
+/// counter that gives a valid secret key.
+#[test]
+fn join_nonce_commitment_is_the_hmac_of_the_seed_over_the_subnet_and_height() {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+    crate::eth_utils::set_fvm_network();
+    for (n, seed, height) in [
+        (1, [3; 32], 0x0100_0000_0000_0001_u64),
+        (2, [3; 32], 0x0100_0000_0000_0001_u64),
+        (1, [4; 32], 0x0100_0000_0000_0001_u64),
+        (1, [3; 32], 0x0200_0000_0000_0002_u64),
+    ] {
+        let id = subnet(n);
+        let dir = tempfile::tempdir().unwrap();
+        let (key_path, seed_path) = (dir.path().join("made.sk"), dir.path().join("made.seed"));
+        std::fs::write(&key_path, hex::encode([2; 32])).unwrap();
+        std::fs::write(&seed_path, hex::encode(seed)).unwrap();
+        let keys = EotsKeys::load(dir.path().join("keys")).unwrap();
+        keys.import(id, &key_path, &seed_path).unwrap();
+        // These subnet heights have identical little-endian and big-endian encodings
+        assert_eq!(height.to_le_bytes(), height.to_be_bytes());
+        // k = HMAC-SHA256(s, txid20 ‖ h ‖ c) for the first counter c with 0 < k < n; k and n − k
+        // give the same x-only public nonce
+        let nonce = (0..=u8::MAX)
+            .find_map(|counter| {
+                let mut hmac = Hmac::<Sha256>::new_from_slice(&seed).unwrap();
+                hmac.update(&[n; 20]);
+                hmac.update(&height.to_le_bytes());
+                hmac.update(&[counter]);
+                let k: [u8; 32] = hmac.finalize().into_bytes().into();
+                bitcoin::secp256k1::SecretKey::from_slice(&k).ok()
+            })
+            .unwrap();
+        let nonce_x = nonce.x_only_public_key(&Secp256k1::new()).0.serialize();
+        let mut leaf = Sha256::new();
+        leaf.update([0]);
+        leaf.update(nonce_x);
+        let expected_root: [u8; 32] = leaf.finalize().into();
+
+        let msg = signed_join(
+            &keys.signer_of(id).unwrap(),
+            checked(id, 1, 22, 1).msg.join,
+            151,
+            (height, 1),
+            &secret(1),
+        )
+        .unwrap_or_else(|e| panic!("{}", refusal(e)));
+
+        assert_eq!(msg.nonce_commitment.start, height);
+        assert_eq!(msg.nonce_commitment.count, 1);
+        assert_eq!(msg.nonce_commitment.root, expected_root);
+    }
 }
 
 #[tokio::test]
