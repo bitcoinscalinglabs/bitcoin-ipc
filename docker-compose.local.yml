@@ -23,8 +23,6 @@ services:
       # Bind-mount scripts for quick subnet bootstrap
       - ./scripts/bootstrap_subnet_a_from_container.sh:/usr/local/bin/bootstrap_subnet_a_from_container.sh:ro
       - ./scripts/bootstrap_subnet_b_from_container.sh:/usr/local/bin/bootstrap_subnet_b_from_container.sh:ro
-      # ipc-cli config of a validator for subnet B, written by the entrypoint and bootstrap_subnet_b
-      - ./docker-deploy-local/subnet_b_config.sh:/usr/local/bin/subnet_b_config.sh:ro
       # Bind-mount scripts for quick validator spin-up
       - ./scripts/spin_up_subnet_a_from_container.sh:/usr/local/bin/spin_up_subnet_a_from_container.sh:ro
       - ./scripts/spin_up_subnet_b_from_container.sh:/usr/local/bin/spin_up_subnet_b_from_container.sh:ro
@@ -80,13 +78,6 @@ services:
       - "3033:3033"  # validator4
       - "3034:3034"  # validator5
       - "3035:3035"  # validator6
-      # Provider ports of subnet B (each holds the validator's EOTS key for that subnet)
-      - "3130:3130"  # validator1
-      - "3131:3131"  # validator2
-      - "3132:3132"  # validator3
-      - "3133:3133"  # validator4
-      - "3134:3134"  # validator5
-      - "3135:3135"  # validator6
       # User provider ports
       - "3040:3040"  # user1
       - "3041:3041"  # user2

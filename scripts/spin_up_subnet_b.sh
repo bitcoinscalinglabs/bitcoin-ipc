@@ -24,12 +24,11 @@ FENDERMINT_MAKEFILE_PATH="../ipc/infra/fendermint/Makefile.toml"
 NODE_NAME_SUFFIX="-subnet-b"
 CARGO_MAKE=(cargo make --makefile "$FENDERMINT_MAKEFILE_PATH")
 
-# Define hardcoded ports and auth tokens for each validator: the subnet B providers, which sign
-# the validators' EOTS votes on this subnet
-PORT_1="3130"
-PORT_2="3131"
-PORT_3="3132"
-PORT_4="3133"
+# Define hardcoded ports and auth tokens for each validator
+PORT_1="3030"
+PORT_2="3031"
+PORT_3="3032"
+PORT_4="3033"
 
 BEARER_TOKEN_1="validator1_auth_token"
 BEARER_TOKEN_2="validator2_auth_token"

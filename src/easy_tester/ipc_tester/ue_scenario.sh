@@ -39,7 +39,7 @@ V5_CONFIG=""
 V5_CP=""
 SUBNET=""
 CHECKS=()
-STOPPED_PROVIDER_ENV=""
+STOPPED_PROVIDER=""
 PAUSED_MONITOR_PID=""
 STOPPED_L2_NODE=""
 OUTAGE_LOG_NODE=""
@@ -237,9 +237,8 @@ container_running() { [ "$(docker inspect --format '{{.State.Running}}' "$1")" =
 
 # Raw replies retain JSON-RPC errors for rejection checks and use bounded HTTP requests.
 provider_reply() {
-  local n="$1" method="$2" params="$3" subnet="${4:-a}" base=3029
-  [ "$subnet" != b ] || base=3129
-  curl -fsS --connect-timeout 2 --max-time 15 "http://127.0.0.1:$((base + n))/api" \
+  local n="$1" method="$2" params="$3"
+  curl -fsS --connect-timeout 2 --max-time 15 "http://127.0.0.1:$((3029 + n))/api" \
     -H 'Content-Type: application/json' -H "Authorization: Bearer validator${n}_auth_token" \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
 }
@@ -270,6 +269,9 @@ component_pid() {
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   echo "$pid"
 }
+start_provider() { provider --env "/root/.ipc/validator$1/.env" >> "$LOGS/provider-validator$1.log" 2>&1 & }
+# Validator n runs exactly one provider, whatever its environment file.
+one_provider() { [ "$(pgrep -fc "^provider --env /root/\.ipc/validator$1/")" -eq 1 ]; }
 
 # Restore components deliberately interrupted by the scenario, including on failure.
 restore_outage_components() {
@@ -282,12 +284,10 @@ restore_outage_components() {
     done
   fi
   if [ -n "$PAUSED_MONITOR_PID" ]; then kill -CONT "$PAUSED_MONITOR_PID" || restored=1; fi
-  if [ -n "$STOPPED_PROVIDER_ENV" ]; then
-    if ! provider_ready 4 >/dev/null 2>&1; then
-      provider --env "$STOPPED_PROVIDER_ENV" >> "$LOGS/provider-validator4.log" 2>&1 &
-    fi
+  if [ -n "$STOPPED_PROVIDER" ]; then
+    if ! provider_ready "$STOPPED_PROVIDER" >/dev/null 2>&1; then start_provider "$STOPPED_PROVIDER"; fi
     local until=$((SECONDS + 60))
-    until provider_ready 4 >/dev/null 2>&1; do
+    until provider_ready "$STOPPED_PROVIDER" >/dev/null 2>&1; do
       if [ "$SECONDS" -ge "$until" ]; then restored=1; break; fi
       sleep 2
     done
@@ -408,8 +408,9 @@ sign_record_reader_ok() {
     return 1
   fi
 }
+# sign_record_snapshot <output> [database]: validator4's database of its subnet A EOTS key by default
 sign_record_snapshot() {
-  EOTS_SIGN_RECORD_DB=/root/.ipc/validator4/eots.sk.votes.db EOTS_SIGN_RECORD_OUTPUT="$1" \
+  EOTS_SIGN_RECORD_DB="${2:-/root/.ipc/validator4/eots.sk.votes.db}" EOTS_SIGN_RECORD_OUTPUT="$1" \
     "$SIGN_RECORD_READER" --ignored --exact dump_sign_record >/dev/null
 }
 sign_record_ready() {
@@ -808,10 +809,11 @@ step_checkpoint_fixture() {
   wait_for "two checkpoints exist before injecting a fault" 0 checkpoint_fixture_ready
 }
 
-provider_stopped() { ! component_pid provider 4 >/dev/null; }
+provider_stopped() { ! component_pid provider "$1" >/dev/null; }
+# provider_restarted <pid> <n>
 provider_restarted() {
-  kill -0 "$1" 2>/dev/null || { tail -15 "$LOGS/provider-validator4.log" >&2; fail "validator4's provider exited on restart with its non-empty sign record"; }
-  provider_ready 4
+  kill -0 "$1" 2>/dev/null || { tail -15 "$LOGS/provider-validator$2.log" >&2; fail "validator$2's provider exited on restart with its existing keys and sign record"; }
+  provider_ready "$2"
 }
 provider_height_reached() {
   provider_reply "$1" getconfirmedcount null | jq -e --argjson h "$2" '.error == null and .result >= $h' >/dev/null
@@ -829,19 +831,19 @@ step_provider_outage() {
   cp_before=$(cp_number); from=$(comet_height 4); since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   track_node_logs 4 "$since" provider-outage
   node_processes 4 > "$LOGS/provider-outage-processes-before.txt"
-  STOPPED_PROVIDER_ENV=/root/.ipc/validator4/.env
+  STOPPED_PROVIDER=4
   kill -TERM "$pid"
-  wait_for "provider4 process has stopped" 0 provider_stopped
+  wait_for "provider4 process has stopped" 0 provider_stopped 4
   sign_record_snapshot "$LOGS/provider-outage-votes-before.json"
   if provider_ready 4 >/dev/null 2>&1; then fail "provider4 is still reachable during its outage"; fi
   observe_outage provider-outage "$cp_before"
   sign_record_snapshot "$LOGS/provider-outage-votes-stopped.json"
   check "provider4 cannot write votes while stopped" cmp -s \
     "$LOGS/provider-outage-votes-before.json" "$LOGS/provider-outage-votes-stopped.json"
-  provider --env "$STOPPED_PROVIDER_ENV" >> "$LOGS/provider-validator4.log" 2>&1 &
+  start_provider 4
   restarted=$!
-  wait_for "provider4 restarted with its existing key and non-empty record" 0 provider_restarted "$restarted"
-  STOPPED_PROVIDER_ENV=""
+  wait_for "provider4 restarted with its existing key and non-empty record" 0 provider_restarted "$restarted" 4
+  STOPPED_PROVIDER=""
   check_recovered_node 4 1 "$from" provider-outage
   wait_for "provider4 keeps every old vote above the latest checkpointed height and signs new heights without duplicates" \
     0 sign_record_extended
@@ -1033,14 +1035,15 @@ step_commitment_queries() {
   done
 }
 
+# eots_prefix_final [CometBFT RPC port of validator1] [log name]: subnet A by default
 eots_prefix_final() {
-  local n port status
+  local base="${1:-26657}" name="${2:-eots}" n port status
   for n in 1 2 3 4; do
-    port=$((26657 + (n - 1) * 100))
+    port=$((base + (n - 1) * 100))
     status=$(curl -fsS --max-time 5 --get --data-urlencode 'path="/eots"' \
       "http://${HOST_ADDR:-host.docker.internal}:$port/abci_query" \
       | jq -er '.result.response | select((.code // 0 | tonumber) == 0) | .value | @base64d | fromjson') || return 1
-    printf '%s\n' "$status" > "$LOGS/eots-validator$n.json"
+    printf '%s\n' "$status" > "$LOGS/$name-validator$n.json"
     jq -e --argjson height "$CHECK_PERIOD" \
       '.final_height >= $height and .recorded_final_height >= $height
        and .final_height >= .recorded_final_height' <<< "$status" >/dev/null || return 1
@@ -1088,20 +1091,19 @@ step_steady() {
 }
 
 step_provider_key_isolation() {
-  say "provider isolation: twelve independent validator EOTS keys and both sets of six RPC endpoints"
-  local n subnet distinct f files=()
+  say "provider isolation: one provider per validator, six independent EOTS keys and six RPC endpoints"
+  local n distinct f files=()
   for n in 1 2 3 4 5 6; do
-    files+=("/root/.ipc/validator$n/eots.sk" "/root/.ipc/validator$n/eots-subnet-b.sk")
-    for subnet in a b; do
-      check "validator$n subnet $subnet provider answers on its assigned port" \
-        jq -e '.error == null and (.result | type == "number")' \
-        <<< "$(provider_reply "$n" getconfirmedcount null "$subnet")"
-    done
+    files+=("/root/.ipc/validator$n/eots.sk")
+    check "validator$n runs one provider" one_provider "$n"
+    check "validator$n provider answers on its port" \
+      jq -e '.error == null and (.result | type == "number")' \
+      <<< "$(provider_reply "$n" getconfirmedcount null)"
   done
   for f in "${files[@]}"; do check "persistent EOTS key $f exists" test -s "$f"; done
   # Hashes establish distinctness without printing secret keys.
   distinct=$(sha256sum "${files[@]}" | awk '{print $1}' | sort -u | wc -l)
-  check "all twelve EOTS key files are distinct" [ "$distinct" -eq 12 ]
+  check "all six EOTS key files are distinct" [ "$distinct" -eq 6 ]
 }
 
 step_bootstrap_a() {
@@ -1121,7 +1123,7 @@ step_bootstrap_pair() {
   local subnet_a="$PAIR_A" subnet_b="$PAIR_B" keys_a keys_b
   check "the bootstrap helpers created distinct subnets" test "$subnet_a" != "$subnet_b"
   keys_a=$(provider_reply 1 geteotskeys "{\"subnet_id\":\"$subnet_a\"}" | jq -e 'select(.error == null) | .result')
-  keys_b=$(provider_reply 1 geteotskeys "{\"subnet_id\":\"$subnet_b\"}" b | jq -e 'select(.error == null) | .result')
+  keys_b=$(provider_reply 1 geteotskeys "{\"subnet_id\":\"$subnet_b\"}" | jq -e 'select(.error == null) | .result')
   check "A and B each have four joiners, the same validator keys, and eight different EOTS keys" \
     jq -ne --argjson a "$keys_a" --argjson b "$keys_b" \
       '($a | length == 4) and ($b | length == 4)
@@ -1130,55 +1132,82 @@ step_bootstrap_pair() {
        and all($a[], $b[]; .pubkey != .pk_eots)'
 }
 
-subnet_b_active() { provider_reply 1 getsubnet "{\"subnet_id\":\"$PAIR_B\"}" b | jq -e '.result.h_0 != null' >/dev/null; }
+# validator1_votes <output>: the EOTS votes signed with every EOTS key of validator1's provider
+validator1_votes() {
+  local db i=0 files=()
+  for db in /root/.ipc/validator1/eots*.sk.votes.db; do
+    sign_record_snapshot "$1.$i" "$db" || return 1
+    files+=("$1.$i"); i=$((i + 1))
+  done
+  jq -s add "${files[@]}" > "$1"
+}
+# voted_both <output> <height A> <height B>: votes of subnets A and B above the given subnet block heights
+voted_both() {
+  validator1_votes "$1" || return 1
+  jq -e --arg a "$SUBNET" --arg b "$PAIR_B" --argjson ha "$2" --argjson hb "$3" \
+    'any(.[]; .subnet_id == $a and .vote.height > $ha) and any(.[]; .subnet_id == $b and .vote.height > $hb)' "$1" >/dev/null
+}
+max_vote_height() { jq --arg s "$2" '[.[] | select(.subnet_id == $s) | .vote.height] | max' "$1"; }
+last_cp_of() { rpc getsubnet "{\"subnet_id\":\"$1\"}" | jq -e '.result.last_checkpoint_number // -1'; }
+checkpoints_after() {
+  local a b
+  a=$(last_cp_of "$SUBNET") && b=$(last_cp_of "$PAIR_B") || return 1
+  [ "$a" -gt "$1" ] && [ "$b" -gt "$2" ]
+}
+validator1_holds_keys() {
+  jq -e --arg a "$SUBNET" --arg b "$PAIR_B" 'has($a) and has($b)' /root/.ipc/validator1/validator_keys.json >/dev/null \
+    && test -s /root/.ipc/validator1/eots.sk && test -s /root/.ipc/validator1/eots.seed \
+    && compgen -G '/root/.ipc/validator1/eots.*.sk' >/dev/null && compgen -G '/root/.ipc/validator1/eots.*.seed' >/dev/null
+}
 
-step_subnet_b_cli_routing() {
-  say "subnet B CLI routing: observe the request on 3130 and check a join through 3030 is refused"
-  local log_a="$LOGS/provider-validator1.log" log_b="$LOGS/provider-validator1-subnet-b.log"
-  local offset_a offset_b before after backup rc=0
-  require_check "both provider logs exist for request attribution" test -f "$log_a"
-  require_check "subnet B provider log exists for request attribution" test -f "$log_b"
-  python3 - <<'PY'
-import pathlib
-import tomllib
-for name, port in (("config.toml", 3030), ("subnet-b.config.toml", 3130)):
-    config = tomllib.loads((pathlib.Path("/root/.ipc/validator1") / name).read_text())
-    parent = [s for s in config["subnets"] if s["id"] == "/b4"]
-    assert len(parent) == 1
-    assert parent[0]["config"]["provider_http"] == f"http://127.0.0.1:{port}/api"
-PY
-  offset_a=$(stat -c %s "$log_a"); offset_b=$(stat -c %s "$log_b")
-  timeout 30 ipc-cli --config-path /root/.ipc/validator1/subnet-b.config.toml \
-    subnet list-validators --subnet "$PAIR_B" > "$LOGS/spec-subnet-b-cli.log" 2>&1
-  tail -c "+$((offset_b + 1))" "$log_b" > "$LOGS/spec-subnet-b-cli-provider-b.log"
-  tail -c "+$((offset_a + 1))" "$log_a" > "$LOGS/spec-subnet-b-cli-provider-a.log"
-  check "ipc-cli's subnet B query reached provider 3130" \
-    grep -F "getsubnet: $PAIR_B" "$LOGS/spec-subnet-b-cli-provider-b.log"
-  if grep -F "getsubnet: $PAIR_B" "$LOGS/spec-subnet-b-cli-provider-a.log"; then
-    fail "ipc-cli's subnet B query also reached provider 3030"
-  fi
-  # Subnet B must be active for the join to reach the key check.
-  CHECKPOINT_TIMEOUT=$((3 * EPOCH_LENGTH)) wait_for "subnet B's monitor has set H_0" 0 subnet_b_active
-  before=$(provider_reply 1 geteotskeys "{\"subnet_id\":\"$PAIR_B\"}" b | jq -ceS '.result | sort_by(.pubkey)')
-  timeout 30 ipc-cli --config-path /root/.ipc/validator1/config.toml \
-    wallet import --wallet-type btc --subnet "$PAIR_B" --path /root/.ipc/validator1/validator.sk \
-    || fail "import of validator1's key for subnet B into provider 3030"
-  backup=$(new_btc_address)
-  timeout 30 ipc-cli --config-path /root/.ipc/validator1/config.toml \
-    subnet join-ue --from "$(evm 1)" --subnet "$PAIR_B" --collateral "$COLLATERAL" \
-    --ip "${IP_PREFIX}0" --backup-address "$backup" --epochs "$EPOCHS_BOOTSTRAP" \
-    > "$LOGS/spec-subnet-b-join-via-3030.log" 2>&1 || rc=$?
-  check "provider 3030 refuses the subnet B join" test "$rc" -ne 0
-  check "the refusal rejects a validator key that already joined subnet B" \
-    grep -iE 'already joined|already registered in subnet|joins.*once|joined.*before|registered.*before|earlier.*join' "$LOGS/spec-subnet-b-join-via-3030.log"
-  [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] || fail "the join timed out instead of being refused"
-  after=$(provider_reply 1 geteotskeys "{\"subnet_id\":\"$PAIR_B\"}" b | jq -ceS '.result | sort_by(.pubkey)')
-  check "the refused join changes no registered subnet B identities" test "$after" = "$before"
+step_one_provider_two_subnets() {
+  say "one provider per validator: validator1's provider serves subnets A and B"
+  local n subnet pubkey keys_a keys_b cp_a cp_b ha hb votes="$LOGS/one-provider-votes.json" pid restarted
+  require_check "read-only sign-record reader starts" sign_record_reader_ok
+  step_bootstrap_b
+  echo "+ spin_up_subnet_b_from_container.sh $PAIR_B"
+  spin_up_subnet_b_from_container.sh "$PAIR_B" | tee "$LOGS/spin-up-subnet-b.log"
+  for n in 1 2 3 4 5 6; do check "validator$n runs one provider" one_provider "$n"; done
+  pubkey=$(xonly 1)
+  keys_a=$(rpc geteotskeys "{\"subnet_id\":\"$SUBNET\"}")
+  keys_b=$(rpc geteotskeys "{\"subnet_id\":\"$PAIR_B\"}")
+  check "validator1 joined both subnets with its validator key and a different EOTS key in each" \
+    jq -ne --argjson a "$keys_a" --argjson b "$keys_b" --arg k "$pubkey" \
+      '[$a.result[] | select(.pubkey == $k) | .pk_eots] as $ea | [$b.result[] | select(.pubkey == $k) | .pk_eots] as $eb
+       | ($ea | length == 1) and ($eb | length == 1) and $ea[0] != $eb[0]'
+  check "validator1's provider holds the validator keys, EOTS keys and nonce seeds of both subnets" validator1_holds_keys
+  cp_a=$(last_cp_of "$SUBNET") || fail "subnet A has no state"
+  wait_for "subnet B finalizes subnet blocks through height $CHECK_PERIOD on validators 1-4" 0 \
+    eots_prefix_final 27657 eots-subnet-b
+  wait_for "validator1's provider signs EOTS votes of both subnets" 0 voted_both "$votes" 0 0
+  wait_for "subnet B lands a checkpoint and subnet A another one" 0 checkpoints_after "$cp_a" -1
+  for subnet in "$SUBNET" "$PAIR_B"; do
+    check "validator1's provider received Bitcoin signature requests for the checkpoints of $subnet" \
+      grep -qF "gen_checkpoint_psbt: IpcCheckpointSubnetMsg { subnet_id: SubnetId($subnet)" "$LOGS/provider-validator1.log"
+  done
+
+  say "validator1's provider restarts and keeps the keys of both subnets"
+  validator1_votes "$votes" || fail "read validator1's EOTS votes"
+  ha=$(max_vote_height "$votes" "$SUBNET"); hb=$(max_vote_height "$votes" "$PAIR_B")
+  cp_a=$(last_cp_of "$SUBNET"); cp_b=$(last_cp_of "$PAIR_B")
+  pid=$(component_pid provider 1) || fail "cannot identify exactly one provider1 process"
+  STOPPED_PROVIDER=1
+  kill -TERM "$pid"
+  wait_for "provider1 process has stopped" 0 provider_stopped 1
+  start_provider 1
+  restarted=$!
+  wait_for "provider1 restarted" 0 provider_restarted "$restarted" 1
+  STOPPED_PROVIDER=""
+  check "validator1 runs one provider after the restart" one_provider 1
+  check "validator1's provider still holds the keys and nonce seeds of both subnets" validator1_holds_keys
+  wait_for "the restarted provider signs EOTS votes of subnet A above $ha and subnet B above $hb" 0 \
+    voted_both "$votes" "$ha" "$hb"
+  wait_for "both subnets land another checkpoint" 0 checkpoints_after "$cp_a" "$cp_b"
 }
 
 verify_bootstrap_subnet() {
-  local subnet="$1" side="$2" keys n pubkey pk_eots commitments outputs expected
-  keys=$(provider_reply 1 geteotskeys "{\"subnet_id\":\"$subnet\"}" "$side" | jq -e 'select(.error == null) | .result')
+  local subnet="$1" keys n pubkey pk_eots commitments outputs expected
+  keys=$(provider_reply 1 geteotskeys "{\"subnet_id\":\"$subnet\"}" | jq -e 'select(.error == null) | .result')
   SUBNET="$subnet"
   check "bootstrap $subnet seats validators 1-4" committee_is 1 2 3 4
   expected=$(for n in 1 2 3 4; do xonly "$n"; done | jq -Rsc 'split("\n") | map(select(length > 0)) | sort')
@@ -1195,8 +1224,8 @@ verify_bootstrap_subnet() {
         and (.[0].root | test("^[0-9a-f]{64}$")) and .[0].block_height > 0' <<< "$commitments"
   done
 }
-step_bootstrap_a_queries() { verify_bootstrap_subnet "$PAIR_A" a; }
-step_bootstrap_b_queries() { verify_bootstrap_subnet "$PAIR_B" b; }
+step_bootstrap_a_queries() { verify_bootstrap_subnet "$PAIR_A"; }
+step_bootstrap_b_queries() { verify_bootstrap_subnet "$PAIR_B"; }
 
 step_eots_nonce_seeds() {
   say "3c. inspect persistent nonce seeds"
@@ -1426,8 +1455,8 @@ def main():
             checkpoints.append(cp)
     assert checkpoints, "no checkpoint recorded by the snapshot height"
     # Logs identify the two stated limits. Count attempts PER provider, never
-    # by adding identical messages from different providers. The fixed-name
-    # provider logs belong to subnet A; subnet B uses separate *-subnet-b logs.
+    # by adding identical messages from different providers. A provider log holds
+    # the messages of every subnet; a rotation line belongs to the preceding request.
     logs = pathlib.Path(logdir)
     missing = set()
     for path in logs.glob("monitor*.log"):
@@ -1443,15 +1472,16 @@ def main():
                               and cp["block_height"] <= h0 + epoch*k for cp in checkpoints))
     duplicate_epochs, attempted_epochs, attempted_heights = set(), collections.defaultdict(set), set()
     for path in sorted(logs.glob("provider-validator[1-6].log")):
-        counts, height = collections.Counter(), None
+        counts, height, ours = collections.Counter(), None, False
         for line in path.read_text(errors="replace").splitlines():
             if "gen_checkpoint_psbt:" in line:
+                ours = f"subnet_id: SubnetId({subnet})" in line
                 match = re.search(r"checkpoint_height: (\d+)", line)
-                height = int(match[1]) if match else None
+                height = int(match[1]) if match and ours else None
                 if height is not None:
                     attempted_heights.add(height)
             match = re.search(r"Rotation checkpoint of epoch (\d+)\b", line)
-            if match:
+            if match and ours:
                 epoch = int(match[1])
                 counts[epoch] += 1
                 if height is not None:
@@ -1681,11 +1711,9 @@ sys.exit(1 if totals["FAIL"] else 0)
 PY
 }
 
-ALL_STEPS="create bootstrap commitment_queries spin_up eots_finality eots_nonce_seeds epoch_checkpoint_timing deposits provider_outage monitor_outage join_v5 traffic removal exit spent_commitment_queries rejoin steady l2_replay"
+ALL_STEPS="create bootstrap commitment_queries spin_up eots_finality eots_nonce_seeds epoch_checkpoint_timing deposits provider_outage monitor_outage join_v5 traffic removal exit spent_commitment_queries rejoin steady l2_replay one_provider_two_subnets"
 FIXTURE_STEPS="checkpoint_fixture checkpoint_invariants"
 PAIR_STEPS="provider_key_isolation bootstrap_a bootstrap_b bootstrap_a_queries bootstrap_b_queries bootstrap_pair"
-# Needs subnet B active: run with --step after subnet B has set H_0.
-PAIR_ACTIVE_STEPS="subnet_b_cli_routing"
 
 usage() {
   cat <<'EOF'
@@ -1704,8 +1732,6 @@ UE_EPOCH_LENGTH=90 and UE_CHECK_PERIOD=30 select K (Bitcoin blocks) and P (subne
 Both persist in the scenario state; use a fresh state/devnet for a different (P,K).
 The matrix runs --step checkpoint_invariants last; this step is excluded from group all.
 It prints PASS, FAIL, OUT_OF_SCOPE and DEFERRED rows and totals, and fails only on FAIL.
-subnet_b_cli_routing needs subnet B active: run it with --step on the bootstrap-pair state once
-subnet B's monitor has set H_0.
 EOF
 }
 
@@ -1716,10 +1742,10 @@ step_timeout() {
   case "$1" in
     spin_up) base=720; if [ "${UE_BUILD_IMAGE:-1}" = 1 ]; then overhead=1200; fi ;;
     removal) base=900 ;;
-    epoch_checkpoint_timing|provider_outage|monitor_outage|l2_replay) base=1440 ;;
+    epoch_checkpoint_timing|provider_outage|monitor_outage|l2_replay|one_provider_two_subnets) base=1440 ;;
     join_v5|exit) base=600 ;;
     deposits|checkpoint_fixture|traffic|steady) base=960 ;;
-    eots_finality|subnet_b_cli_routing) base=360 ;;
+    eots_finality) base=360 ;;
     bootstrap|bootstrap_a|bootstrap_b) base=180 ;;
     checkpoint_invariants) echo $((12 * EPOCH_LENGTH + 900)); return ;;
     *) base=60 ;;
@@ -1731,14 +1757,14 @@ dependencies() {
   case "$1" in
     bootstrap) echo create ;;
     commitment_queries|spin_up) echo bootstrap ;;
-    eots_finality|eots_nonce_seeds|epoch_checkpoint_timing|deposits|steady|checkpoint_fixture|checkpoint_invariants) echo spin_up ;;
+    eots_finality|eots_nonce_seeds|epoch_checkpoint_timing|deposits|steady|checkpoint_fixture|checkpoint_invariants|one_provider_two_subnets) echo spin_up ;;
     join_v5) echo 'deposits_sent epoch_checkpoint_timing' ;;
     provider_outage|monitor_outage|l2_replay) echo checkpoint_fixture ;;
     traffic) echo 'join_v5 deposits_sent' ;;
     removal) echo join_v5 ;;
     exit|rejoin) echo v5_context ;;
     spent_commitment_queries) echo exit_spent ;;
-    bootstrap_pair|subnet_b_cli_routing) echo 'bootstrap_a bootstrap_b' ;;
+    bootstrap_pair) echo 'bootstrap_a bootstrap_b' ;;
     bootstrap_a_queries) echo bootstrap_a ;;
     bootstrap_b_queries) echo bootstrap_b ;;
   esac
@@ -1807,13 +1833,14 @@ if [ -z "$selected$internal" ]; then
   esac
 fi
 for id in ${internal:-$selected}; do
-  case " $ALL_STEPS $PAIR_STEPS $PAIR_ACTIVE_STEPS $FIXTURE_STEPS " in *" $id "*) ;; *) fail "unknown step $id" ;; esac
+  case " $ALL_STEPS $PAIR_STEPS $FIXTURE_STEPS " in *" $id "*) ;; *) fail "unknown step $id" ;; esac
 done
 
 # Preflight: a missing prerequisite of a selected step stops the run before any step mutates the devnet.
 if [ -z "$internal" ]; then
   case " $selected " in
-    *" provider_outage "*) sign_record_reader_ok || fail "preflight: provider_outage needs the sign-record reader" ;;
+    *" provider_outage "*|*" one_provider_two_subnets "*)
+      sign_record_reader_ok || fail "preflight: provider_outage and one_provider_two_subnets need the sign-record reader" ;;
   esac
 fi
 

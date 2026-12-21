@@ -4,7 +4,7 @@ Scenarios on the full subnet (real ipc-cli, fendermint, provider, monitor, proce
 
 ## Requirements
 
-The scenario starts none of its infrastructure. It needs Docker and the `bitcoin-ipc` devnet container running (bitcoind, the miner, the monitor and the providers, subnet B providers included), started fresh with `make local-up` after `make local-delete-data && make local-build`, with the Bitcoin regtest chain past 101 blocks (mined by the devnet miner) and the subnets up. The tests are written for 1 s blocks: `BLOCK_INTERVAL=1` (default 20 s).
+The scenario starts none of its infrastructure. It needs Docker and the `bitcoin-ipc` devnet container running (bitcoind, the miner, the monitors and the providers, one per validator and user), started fresh with `make local-up` after `make local-delete-data && make local-build`, with the Bitcoin regtest chain past 101 blocks (mined by the devnet miner) and the subnets up. The tests are written for 1 s blocks: `BLOCK_INTERVAL=1` (default 20 s).
 
 The script runs inside the container, which needs Docker socket access, so that it can build `fendermint:latest` (skip with `UE_BUILD_IMAGE=0` if the image exists). `HOST_ADDR` must resolve from the containers to the host (default `host.docker.internal`). The steps `create`, `bootstrap` and similar are one-shot: repeating them needs a fresh devnet. The caller (the test-runner) provides this state.
 
@@ -19,15 +19,11 @@ docker exec -e HOST_ADDR=<host address> bitcoin-ipc ue_scenario.sh [--group GROU
 
 `ue_scenario.sh --help` lists groups and steps. Groups: `all` (default), `setup`, `deposits`, `lifecycle`, `steady`, `provider-outage`, `monitor-outage`, `replay`, `bootstrap-pair`, `pair-verify`.
 
-`all` runs every step once, in order, on one devnet: create, bootstrap, spin_up, the read-only checks, deposits, the provider and monitor outages, the lifecycle from `join_v5` to `steady`, then the validator1 crash (`l2_replay`). It is the cheapest full run. Each step has a timeout of about three times a passing run at 1 s blocks; `UE_STEP_TIMEOUT=<seconds>` sets one value for all steps.
+`all` runs every step once, in order, on one devnet: create, bootstrap, spin_up, the read-only checks, deposits, the provider and monitor outages, the lifecycle from `join_v5` to `steady`, then the validator1 crash (`l2_replay`), then subnet B on the same providers (`one_provider_two_subnets`: validator1's one provider signs the EOTS votes and Bitcoin signatures of both subnets, both land checkpoints, also after a restart of that provider). It is the cheapest full run. Each step has a timeout of about three times a passing run at 1 s blocks; `UE_STEP_TIMEOUT=<seconds>` sets one value for all steps.
 
 Missing prerequisites run automatically; completed ones reuse the saved state under `--state-dir` (default `UE_STATE_DIR`, else `/root/.ipc/test-round/ue`) on the same Bitcoin chain. A fresh devnet is required to repeat `create`, `bootstrap`, `spin_up`, `join_v5`, `exit` or a bootstrap helper. `UE_BUILD_IMAGE=0` reuses an existing `fendermint:latest` image.
 
-`bootstrap-pair` needs its own fresh devnet and runs before either L2 starts. The step `subnet_b_cli_routing` is in no group: its join check needs subnet B active, as every join is refused in epoch 0. Once subnet B's L2 runs and has its first checkpoint, it runs on the same devnet and state (it waits up to 90 s for activation):
-
-```
-docker exec -e HOST_ADDR=<host address> bitcoin-ipc ue_scenario.sh --step subnet_b_cli_routing
-```
+`bootstrap-pair` needs its own fresh devnet and runs before either L2 starts.
 
 ## Checkpoint matrix
 
@@ -47,7 +43,7 @@ make checkpoint-matrix CHECKPOINT_PERIODS=30 EPOCH_LENGTH_MULTIPLIERS=1 INCLUDE_
 
 ## Sign-record reader
 
-`dump_eots_votes.rs` is a cargo integration test (`[[test]] dump_eots_votes`) used as a read-only helper: it dumps the signed EOTS votes of a heed database (`EOTS_SIGN_RECORD_DB`, `EOTS_SIGN_RECORD_OUTPUT`). The step `provider_outage` runs it as `/tmp/dump-eots-votes` in the container, or as the executable that `UE_SIGN_RECORD_READER` names. The scenario does not build it, as the container has no source tree. A run that selects `provider_outage` stops before its first step when the reader is missing or does not start.
+`dump_eots_votes.rs` is a cargo integration test (`[[test]] dump_eots_votes`) used as a read-only helper: it dumps the signed EOTS votes of a heed database (`EOTS_SIGN_RECORD_DB`, `EOTS_SIGN_RECORD_OUTPUT`). The steps `provider_outage` and `one_provider_two_subnets` run it as `/tmp/dump-eots-votes` in the container, or as the executable that `UE_SIGN_RECORD_READER` names. The scenario does not build it, as the container has no source tree. A run that selects either step stops before its first step when the reader is missing or does not start.
 
 The caller builds it in the container after `make local-up`, from `bitcoin-ipc` on the host:
 

@@ -66,7 +66,7 @@ echo "Subnet created in block number ${BLOCK_NUM} (hash: ${BLOCK_HASH})"
 
 # 3. Join the subnet with 4 validators using random collateral amounts
 # The provider signs the joins with the validator key of the subnet, imported from the key file
-curl -s --fail-with-body -X POST "$API_URL" \
+IMPORT_OUTPUT=$(curl -s --fail-with-body -X POST "$API_URL" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $BEARER_TOKEN" \
   -d "{
@@ -77,7 +77,12 @@ curl -s --fail-with-body -X POST "$API_URL" \
           \"path\": \"$HOME/.ipc/validator1/validator.sk\"
       },
       \"id\": 1
-  }" > /dev/null
+  }")
+IMPORT_ERROR=$(echo "$IMPORT_OUTPUT" | jq -r 'if .error then (.error.message // (.error | tostring)) else empty end')
+if [ -n "$IMPORT_ERROR" ]; then
+  echo "Error: importvalidatorkey: $IMPORT_ERROR" >&2
+  exit 1
+fi
 # Validator 1
 COLLATERAL1=$(rand_in_range $MIN_VAL $MAX_VAL)
 curl -s -X POST "$API_URL" \

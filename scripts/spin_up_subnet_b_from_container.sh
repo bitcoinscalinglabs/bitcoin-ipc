@@ -120,13 +120,12 @@ if ! docker images --format '{{.Repository}}' | grep -q '^fendermint$'; then
     cd "$IPC_DIR"
 fi
 
-# Define hardcoded ports and auth tokens for each validator: the subnet B providers, which sign
-# the validators' EOTS votes on this subnet
-PORT_1="3130"
-PORT_2="3131"
-PORT_3="3132"
-PORT_4="3133"
-PORT_5="3134"
+# Define hardcoded ports and auth tokens for each validator
+PORT_1="3030"
+PORT_2="3031"
+PORT_3="3032"
+PORT_4="3033"
+PORT_5="3034"
 
 BEARER_TOKEN_1="validator1_auth_token"
 BEARER_TOKEN_2="validator2_auth_token"
@@ -284,12 +283,12 @@ write_full_peer_lists 1 2 3 4
 
 echo "All validators have been started for subnet $SUBNET_ID!"
 
-# Start relayers for validators 1-4 (logs under /root/.ipc/logs), on the subnet B provider.
+# Start relayers for validators 1-4 (logs under /root/.ipc/logs).
 # Truncate the log on each spin-up so it only reflects the current subnet.
 mkdir -p /root/.ipc/logs
 echo "Starting relayers for validators 1-4..."
 for n in 1 2 3 4; do
-    RUST_LOG=debug nohup ipc-cli --config-path "/root/.ipc/validator${n}/subnet-b.config.toml" checkpoint relayer --subnet "$SUBNET_ID" --checkpoint-interval-sec 5 > "/root/.ipc/logs/relayer-subnet-b-validator${n}.log" 2>&1 &
+    RUST_LOG=debug nohup ipc-cli --config-path "/root/.ipc/validator${n}/config.toml" checkpoint relayer --subnet "$SUBNET_ID" --checkpoint-interval-sec 5 > "/root/.ipc/logs/relayer-subnet-b-validator${n}.log" 2>&1 &
     echo "  Relayer for validator${n} started (log: /root/.ipc/logs/relayer-subnet-b-validator${n}.log)"
 done
 

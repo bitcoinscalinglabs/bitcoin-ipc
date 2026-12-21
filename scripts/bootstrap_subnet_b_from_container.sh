@@ -6,11 +6,10 @@ set -e
 
 API_HOST="127.0.0.1"
 
-# The subnet B providers: they hold the validators' EOTS keys for this subnet
-VAL1_PORT=3130
-VAL2_PORT=3131
-VAL3_PORT=3132
-VAL4_PORT=3133
+VAL1_PORT=3030
+VAL2_PORT=3031
+VAL3_PORT=3032
+VAL4_PORT=3033
 
 VAL1_BEARER_TOKEN="validator1_auth_token"
 VAL2_BEARER_TOKEN="validator2_auth_token"
@@ -162,7 +161,7 @@ join_ue() {
 JSON
 )
     # The provider signs the join with the validator key of the subnet, imported from the key file
-    ipc-cli --config-path "/root/.ipc/${name}/subnet-b.config.toml" wallet import --wallet-type btc --subnet "$SUBNET_ID" \
+    ipc-cli --config-path "/root/.ipc/${name}/config.toml" wallet import --wallet-type btc --subnet "$SUBNET_ID" \
       --path "/root/.ipc/${name}/validator.sk" || { echo "Error: import of the validator key (${name}) failed" >&2; exit 1; }
     echo "Calling joinsubnet (join-ue) for ${name}..."
     # Captured before jq so that a failed join stops the script (rpc_post_raw_or_die prints the error to stderr)
@@ -315,10 +314,6 @@ provider_http = "http://${HOST_ADDR:-host.docker.internal}:${PORT}/"
 gateway_addr = "0x77aa40b105843728088c0132e43fc44348881da8"
 registry_addr = "0x74539671a1d2f1c8f200826baba665179f53a1b7"
 EOF
-done
-# The subnet B config of each validator is derived from config.toml, so it is rewritten here.
-for n in 1 2 3 4 5; do
-  subnet_b_config.sh "$n"
 done
 echo "Configuration added successfully."
 

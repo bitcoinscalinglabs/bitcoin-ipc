@@ -20,7 +20,7 @@ Wipe the devnet data:
 make local-delete-data
 ```
 
-Start the devnet: the single `bitcoin-ipc` container. It runs bitcoind in regtest, `quickstart` once to write the configuration under `~/.ipc/`, a miner that mines one block every 20 seconds, a monitor and a provider for each of validator1–6, user1 and user2, and a second provider per validator for subnet B (ports 3130–3135). No subnet exists yet.
+Start the devnet: the single `bitcoin-ipc` container. It runs bitcoind in regtest, `quickstart` once to write the configuration under `~/.ipc/`, a miner that mines one block every 20 seconds, a monitor and a provider for each of validator1–6, user1 and user2. No subnet exists yet.
 
 `<host-addr>`: `host.docker.internal` with Docker Desktop, the host's own interface address with Docker on Linux, rootless or not.
 
@@ -35,7 +35,7 @@ Query the confirmed block count:
 ```bash
 docker exec bitcoin-ipc curl \
   -s \
-  http://127.0.0.1:3135/api \
+  http://127.0.0.1:3035/api \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer validator6_auth_token' \
   -d '{"jsonrpc":"2.0","id":1,"method":"getconfirmedcount","params":null}'
