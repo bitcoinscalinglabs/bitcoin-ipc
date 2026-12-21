@@ -536,82 +536,6 @@ fn join_request_epochs_is_optional() {
     assert_eq!(msg.collateral.to_sat(), 100_000);
 }
 
-/// The genesis information of `subnet_id`, created with `whitelist`, min 2
-fn genesis(subnet_id: SubnetId, whitelist: Vec<bitcoin::XOnlyPublicKey>) -> db::SubnetGenesisInfo {
-    db::SubnetGenesisInfo {
-        subnet_id,
-        create_subnet_msg: IpcCreateSubnetMsg {
-            min_validator_stake: bitcoin::Amount::from_sat(10_000),
-            power_unit_exponent: 4,
-            min_validators: 2,
-            bottomup_check_period: 10,
-            active_validators_limit: 10,
-            min_cross_msg_fee: bitcoin::Amount::from_sat(1),
-            whitelist,
-            epoch_length: 10,
-            min_timeout: 1,
-            max_timeout: 1000,
-            min_deposit: bitcoin::Amount::from_sat(330),
-            kill_vote_period: 36,
-            kill_delay_period: 5,
-        },
-        create_msg_block_height: 1,
-        bootstrapped: true,
-        genesis_block_height: Some(1),
-        genesis_validators: vec![],
-    }
-}
-
-fn plan(genesis: &db::SubnetGenesisInfo, subnet: &db::SubnetState) -> CheckpointPlan {
-    CheckpointPlan::of_state(genesis, subnet).unwrap_or_else(|_| panic!("no checkpoint plan"))
-}
-
-#[test]
-fn an_unchanged_epoch_gets_a_rotation_checkpoint_that_sweeps_nothing() {
-    let mut subnet = generate_subnet(3);
-    let genesis = genesis(subnet.id, generate_xonly_pubkeys(3));
-    // Epoch 2 with `C_2` = `C_1`, after the rotation checkpoint of epoch 1
-    subnet.epoch = 2;
-    subnet.last_rotation_epoch = 1;
-    subnet.waiting_committee = None;
-    let rotation = plan(&genesis, &subnet);
-    assert!(rotation.rotation);
-    assert!(!rotation.sweep);
-    assert_eq!(rotation.signer.address, subnet.committee.address_checked());
-    assert_eq!(rotation.change_address, rotation.signer.address);
-
-    // After it, the checkpoints of the epoch are regular
-    subnet.last_rotation_epoch = 2;
-    let regular = plan(&genesis, &subnet);
-    assert!(!regular.rotation);
-    assert!(!regular.sweep);
-}
-
-#[test]
-fn epoch_1_with_c_1_equal_to_c_gen_sweeps_the_whitelist_multisig() {
-    let mut subnet = generate_subnet(2);
-    let mut whitelist: Vec<_> = subnet
-        .committee
-        .validators
-        .iter()
-        .map(|v| v.pubkey)
-        .collect();
-    whitelist.extend(generate_xonly_pubkeys(1));
-    let genesis = genesis(subnet.id, whitelist);
-    // Epoch 1 with `C_1` = `C_gen`, before its rotation checkpoint: `C_wlist` holds the funds
-    subnet.epoch = 1;
-    subnet.last_rotation_epoch = 0;
-    subnet.waiting_committee = None;
-    let wlist =
-        ipc_lib::CheckpointSigner::of_configuration(&subnet.id, &genesis.whitelist_configuration())
-            .unwrap();
-    let rotation = plan(&genesis, &subnet);
-    assert!(rotation.rotation);
-    assert!(rotation.sweep);
-    assert_eq!(rotation.signer.address, wlist.address);
-    assert_eq!(rotation.change_address, subnet.committee.address_checked());
-}
-
 #[derive(Default)]
 struct WalletState {
     funds: Vec<ListUnspentResultEntry>,
@@ -898,13 +822,35 @@ fn hold_eots_key(data: &ServerData, id: SubnetId) -> bitcoin::XOnlyPublicKey {
         .unwrap()
 }
 
-async fn provider_checkpoint(data: &Arc<ServerData>, msg: IpcCheckpointSubnetMsg) -> bitcoin::Psbt {
-    provider_checkpoint_and_reveal(data, msg).await.0
+/// The request of the checkpoint `msg` with parent finality `p_h`, after a checkpoint with parent
+/// finality `previous`.
+fn checkpoint_request(
+    msg: &IpcCheckpointSubnetMsg,
+    previous: Option<u64>,
+    p_h: u64,
+) -> serde_json::Value {
+    let mut params = serde_json::to_value(msg).unwrap();
+    params["parent_finality_height"] = p_h.into();
+    params["previous_parent_finality_height"] = previous.into();
+    params
+}
+
+async fn provider_checkpoint(
+    data: &Arc<ServerData>,
+    msg: IpcCheckpointSubnetMsg,
+    previous: Option<u64>,
+    p_h: u64,
+) -> bitcoin::Psbt {
+    provider_checkpoint_and_reveal(data, msg, previous, p_h)
+        .await
+        .0
 }
 
 async fn provider_checkpoint_and_reveal(
     data: &Arc<ServerData>,
     msg: IpcCheckpointSubnetMsg,
+    previous: Option<u64>,
+    p_h: u64,
 ) -> (bitcoin::Psbt, Option<bitcoin::Transaction>) {
     // The slash pre-signatures go to the handler as posted on the subnet, without their signers
     let posted: Vec<_> = msg
@@ -917,7 +863,7 @@ async fn provider_checkpoint_and_reveal(
             )
         })
         .collect();
-    let mut params = serde_json::to_value(&msg).unwrap();
+    let mut params = checkpoint_request(&msg, previous, p_h);
     params["slash_pre_signatures"] = serde_json::to_value(&posted).unwrap();
     let response = gen_checkpoint_psbt(Data::new(data.clone()), Params(params))
         .await
@@ -955,7 +901,7 @@ async fn checkpoint_to_finalize(
     let wallet = WalletRpc::default();
     wallet.0.lock().unwrap().funds = fund_utxos(&f.signer().address, 3);
     let (dir, data) = provider(f, &wallet);
-    let psbt = provider_checkpoint(&data, request).await;
+    let psbt = provider_checkpoint(&data, request, None, 0).await;
     let secp = Secp256k1::new();
     let posted = signers
         .iter()
@@ -1090,7 +1036,7 @@ async fn checkpoint_carrying_slash_pre_signatures_without_them_is_rejected() {
     let request = f.message(&[]);
     let wallet = WalletRpc::default();
     let (_dir, data) = provider(f, &wallet);
-    let mut params = serde_json::to_value(&request).unwrap();
+    let mut params = checkpoint_request(&request, None, 0);
     params["slash_pre_signature_count"] = 2.into();
     let err = gen_checkpoint_psbt(Data::new(data), Params(params))
         .await
@@ -1133,6 +1079,7 @@ async fn checkpoint_epochs_across_periods_and_epoch_lengths() {
         let mut configurations = std::collections::BTreeMap::<u64, SubnetCommittee>::new();
         let mut saw_entry = false;
         let mut saw_departure = false;
+        let mut previous_parent_finality = None;
 
         for height in h_boot + 1..=end {
             let hash = BlockHash::from_byte_array([height as u8; 32]);
@@ -1175,7 +1122,17 @@ async fn checkpoint_epochs_across_periods_and_epoch_lengths() {
                 request.next_committee_configuration_number =
                     before.latest_committee().configuration_number;
                 let funds = wallet.0.lock().unwrap().funds.clone();
-                let (psbt, reveal) = provider_checkpoint_and_reveal(&data, request.clone()).await;
+                // The parent finality is the last Bitcoin block that the monitor processed
+                let parent_finality = height - 1;
+                set_processed(&data, parent_finality);
+                let (psbt, reveal) = provider_checkpoint_and_reveal(
+                    &data,
+                    request.clone(),
+                    previous_parent_finality,
+                    parent_finality,
+                )
+                .await;
+                previous_parent_finality = Some(parent_finality);
                 let tx = psbt.unsigned_tx;
                 let parsed =
                     IpcCheckpointSubnetMsg::from_checkpoint_tx(db, &db.read_txn().unwrap(), &tx)
@@ -1454,7 +1411,9 @@ async fn epoch_one_sweeps_whitelist_funds_and_routes_deposits_to_c_1() {
         );
     }
 
-    let psbt = provider_checkpoint(&data, request).await;
+    // The first checkpoint with `P_h ≥ H_0 = 111`, after the checkpoint accepted at 110
+    set_processed(&data, 111);
+    let psbt = provider_checkpoint(&data, request, Some(110), 111).await;
     let tx = &psbt.unsigned_tx;
     assert_eq!(
         tx.output[0].script_pubkey.as_bytes().last().copied(),
@@ -1553,7 +1512,9 @@ async fn unchanged_epoch_has_a_flagged_rotation_without_updates_or_a_fund_sweep(
     request.next_committee_configuration_number = 4;
     request.change_address = None;
     let (_dir, data) = provider(f, &wallet);
-    let psbt = provider_checkpoint(&data, request).await;
+    // The first checkpoint with `P_h ≥ H_1 = 121`, after the rotation checkpoint of epoch 1
+    set_processed(&data, 121);
+    let psbt = provider_checkpoint(&data, request, Some(111), 121).await;
     let tx = &psbt.unsigned_tx;
     assert_eq!(
         tx.output[0].script_pubkey.as_bytes().last().copied(),
@@ -1602,6 +1563,296 @@ async fn unchanged_epoch_has_a_flagged_rotation_without_updates_or_a_fund_sweep(
         .get_unconfirmed_stake_changes(id)
         .unwrap()
         .is_empty());
+}
+
+/// Sets `K = 90` and activates the epoch zero fixture at `H_0 = 1000`: epoch 1 is `(1000, 1090]`.
+fn activate_at_1000(f: &EpochZeroFixture) {
+    let mut genesis = f.db.get_subnet_genesis_info(f.id).unwrap().unwrap();
+    genesis.create_subnet_msg.epoch_length = 90;
+    let mut txn = f.db.write_txn().unwrap();
+    f.db.save_subnet_genesis_info(&mut txn, f.id, &genesis)
+        .unwrap();
+    txn.commit().unwrap();
+    let first = f.message(&[1, 2, 3, 4]);
+    let (tx, reveal) = f.transactions(&first);
+    f.accept(&first, &tx, 999);
+    f.reveal(&reveal, 1000).unwrap();
+    f.cutoff(1000);
+    assert_eq!(f.state().h_0, Some(1000));
+}
+
+/// Records the rotation checkpoint of the monitor's current epoch in the Bitcoin block at `height`.
+fn record_rotation(f: &EpochZeroFixture, height: u64) {
+    let msg = rotation(f, f.state().latest_committee().configuration_number);
+    let mut txn = f.db.write_txn().unwrap();
+    msg.save_to_db(
+        &f.db,
+        &mut txn,
+        height,
+        BlockHash::from_byte_array([height as u8; 32]),
+        Txid::from_byte_array([height as u8; 32]),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+}
+
+/// `activate_at_1000`, the rotation checkpoint of epoch 1 recorded at 1001 and the cutoff
+/// `H_1 = 1090` processed: the monitor is in epoch 2 and has not recorded its rotation checkpoint.
+fn in_epoch_2(f: &EpochZeroFixture) {
+    activate_at_1000(f);
+    record_rotation(f, 1001);
+    f.cutoff(1090);
+    let state = f.state();
+    assert_eq!((state.epoch, state.last_rotation_epoch), (2, 1));
+}
+
+/// The multisig of the configuration of epoch `epoch` (1 or later).
+fn multisig_of_epoch(f: &EpochZeroFixture, epoch: u64) -> Address {
+    let txn = f.db.read_txn().unwrap();
+    let number = crate::epochs::epoch_committee_number(&f.db, &txn, f.id, epoch)
+        .unwrap()
+        .unwrap();
+    f.db.get_committee_txn(&txn, f.id, number)
+        .unwrap()
+        .unwrap()
+        .address_checked()
+}
+
+/// `count` fund UTXOs at each of `addresses`, each at its own outpoint.
+fn funds_at(addresses: &[&Address], count: u8) -> Vec<ListUnspentResultEntry> {
+    addresses
+        .iter()
+        .zip(1..)
+        .flat_map(|(address, vout)| {
+            fund_utxos(address, count).into_iter().map(move |mut fund| {
+                fund.vout = vout;
+                fund
+            })
+        })
+        .collect()
+}
+
+/// Asserts the rotation flag of `psbt`, that every input is locked under `inputs`, and that the
+/// change pays `change`.
+fn assert_checkpoint(psbt: &bitcoin::Psbt, rotation: bool, inputs: &Address, change: &Address) {
+    let tx = &psbt.unsigned_tx;
+    let flags = tx.output[0].script_pubkey.as_bytes().last().unwrap();
+    assert_eq!(flags & 0x04 != 0, rotation, "rotation flag");
+    assert!(!psbt.inputs.is_empty());
+    assert!(
+        psbt.inputs
+            .iter()
+            .all(|i| i.witness_utxo.as_ref().unwrap().script_pubkey == inputs.script_pubkey()),
+        "inputs locked under {inputs}"
+    );
+    assert_eq!(
+        tx.output.last().unwrap().script_pubkey,
+        change.script_pubkey(),
+        "change to {change}"
+    );
+}
+
+/// A checkpoint request of the fixture `f`, without a change address.
+fn request_of(f: &EpochZeroFixture) -> IpcCheckpointSubnetMsg {
+    let mut request = f.message(&[]);
+    request.change_address = None;
+    request
+}
+
+/// The monitor at 1096 in epoch 2 has not recorded the rotation checkpoint of epoch 2, and
+/// `C_2 = C_1`. The checkpoint after it (`P_{h'} = 1090`, `P_h = 1091`) is a regular checkpoint
+/// that pays its change to `MS(C_2)`.
+#[tokio::test]
+async fn the_checkpoint_after_the_rotation_checkpoint_of_an_unchanged_multisig_is_regular() {
+    let f = EpochZeroFixture::new([9000; 4]).await;
+    in_epoch_2(&f);
+    let c_2 = multisig_of_epoch(&f, 2);
+    assert_eq!(c_2, multisig_of_epoch(&f, 1));
+    let request = request_of(&f);
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().funds = fund_utxos(&c_2, 3);
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 1096);
+    let psbt = provider_checkpoint(&data, request, Some(1090), 1091).await;
+    assert_checkpoint(&psbt, false, &c_2, &c_2);
+}
+
+/// The monitor at 1096 in epoch 2 has not recorded the rotation checkpoint of epoch 2, and
+/// `MS(C_2) ≠ MS(C_1)`. The checkpoint after it (`P_{h'} = 1090`, `P_h = 1091`) spends the change
+/// of the rotation checkpoint under `C_2` and pays its change to `MS(C_2)`, without the flag.
+#[tokio::test]
+async fn the_checkpoint_after_the_rotation_checkpoint_spends_its_change_under_the_new_configuration(
+) {
+    // Validator 4 times out before `H_4`: it is in `C_1` but not in `C_2`
+    let f = EpochZeroFixture::new([9000, 9000, 9000, 1300]).await;
+    in_epoch_2(&f);
+    let c_2 = multisig_of_epoch(&f, 2);
+    assert_ne!(c_2, multisig_of_epoch(&f, 1));
+    let request = request_of(&f);
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().funds = fund_utxos(&c_2, 1);
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 1096);
+    let psbt = provider_checkpoint(&data, request, Some(1090), 1091).await;
+    assert_checkpoint(&psbt, false, &c_2, &c_2);
+}
+
+/// Two providers build the same checkpoints from `P_{h'}` and `P_h`: one whose monitor has not
+/// recorded the rotation checkpoint of epoch 2 (processed 1095), one whose monitor recorded it at
+/// 1093 (processed 1105).
+#[tokio::test]
+async fn providers_with_and_without_the_recorded_rotation_checkpoint_build_the_same_checkpoints() {
+    let wallet = WalletRpc::default();
+    let mut providers = Vec::new();
+    let mut multisigs = None;
+    let mut request = None;
+    for (recorded, processed) in [(false, 1095), (true, 1105)] {
+        let f = EpochZeroFixture::new([9000, 9000, 9000, 1300]).await;
+        in_epoch_2(&f);
+        if recorded {
+            record_rotation(&f, 1093);
+        }
+        let (c_1, c_2) = (multisig_of_epoch(&f, 1), multisig_of_epoch(&f, 2));
+        assert_ne!(c_1, c_2);
+        wallet.0.lock().unwrap().funds = funds_at(&[&c_1, &c_2], 3);
+        multisigs = Some((c_1, c_2));
+        request = Some(request_of(&f));
+        let (dir, data) = provider(f, &wallet);
+        set_processed(&data, processed);
+        providers.push((dir, data));
+    }
+    let (c_1, c_2) = multisigs.unwrap();
+    let request = request.unwrap();
+    for (previous, p_h, rotation, inputs, change) in [
+        (1089, 1090, true, &c_1, &c_2),
+        (1088, 1089, false, &c_1, &c_1),
+        (1090, 1095, false, &c_2, &c_2),
+    ] {
+        let mut built = Vec::new();
+        for (_, data) in &providers {
+            let psbt = provider_checkpoint(data, request.clone(), Some(previous), p_h).await;
+            assert_checkpoint(&psbt, rotation, inputs, change);
+            if rotation {
+                assert_eq!(psbt.unsigned_tx.input.len(), 3, "every fund UTXO of C_1");
+            }
+            built.push(psbt.unsigned_tx);
+        }
+        assert_eq!(built[0], built[1], "(P_h', P_h) = ({previous}, {p_h})");
+    }
+}
+
+/// The monitor at 1005 in epoch 1 has not recorded the rotation checkpoint of epoch 1. The first
+/// checkpoint (`P_h = 999`) is a regular checkpoint of `C_wlist`. The next (`P_h = 1000`) is the
+/// rotation checkpoint of epoch 1: it spends every fund UTXO of `C_wlist` and pays its change to
+/// `MS(C_1)`.
+#[tokio::test]
+async fn the_rotation_checkpoint_of_epoch_1_is_the_first_with_a_parent_finality_of_h_0() {
+    let f = EpochZeroFixture::new([9000; 4]).await;
+    activate_at_1000(&f);
+    let wlist = f.signer().address;
+    let c_1 = multisig_of_epoch(&f, 1);
+    assert_ne!(wlist, c_1);
+    let request = request_of(&f);
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().funds = fund_utxos(&wlist, 3);
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 1005);
+    let regular = provider_checkpoint(&data, request.clone(), None, 999).await;
+    assert_checkpoint(&regular, false, &wlist, &wlist);
+    let psbt = provider_checkpoint(&data, request, Some(999), 1000).await;
+    assert_checkpoint(&psbt, true, &wlist, &c_1);
+    assert_eq!(
+        psbt.unsigned_tx.input.len(),
+        3,
+        "every fund UTXO of C_wlist"
+    );
+}
+
+/// With `MS(C_1) = MS(C_wlist)`, the rotation checkpoint of epoch 1 spends every fund UTXO of
+/// `C_wlist` and pays its change to `MS(C_1)`.
+#[tokio::test]
+async fn the_rotation_checkpoint_of_epoch_1_spends_every_fund_utxo_when_ms_c_1_equals_ms_c_wlist() {
+    let f = EpochZeroFixture::new([9000; 4]).await;
+    activate_at_1000(&f);
+    let wlist = f.signer().address;
+    // `C_1` gets the multisig of `C_wlist`
+    let mut state = f.state();
+    let mut txn = f.db.write_txn().unwrap();
+    let number = crate::epochs::epoch_committee_number(&f.db, &txn, f.id, 1)
+        .unwrap()
+        .unwrap();
+    let mut c_1 = f.db.get_committee_txn(&txn, f.id, number).unwrap().unwrap();
+    c_1.multisig_address = wlist.as_unchecked().clone();
+    f.db.save_committee(&mut txn, f.id, number, &c_1).unwrap();
+    for committee in std::iter::once(&mut state.committee).chain(state.waiting_committee.as_mut()) {
+        if committee.configuration_number == number {
+            *committee = c_1.clone();
+        }
+    }
+    f.db.save_subnet_state(&mut txn, f.id, &state).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(multisig_of_epoch(&f, 1), wlist);
+
+    let request = request_of(&f);
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().funds = fund_utxos(&wlist, 3);
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 1005);
+    let psbt = provider_checkpoint(&data, request, Some(999), 1000).await;
+    assert_checkpoint(&psbt, true, &wlist, &wlist);
+    assert_eq!(
+        psbt.unsigned_tx.input.len(),
+        3,
+        "every fund UTXO of C_wlist"
+    );
+}
+
+/// The parent finality passes `H_1` and `H_2` between two checkpoints (`P_{h'} = 1089`,
+/// `P_h = 1180`): the checkpoint is the rotation checkpoint of epoch 3. It spends every fund UTXO
+/// of `C_1` and pays its change to `MS(C_3)`.
+#[tokio::test]
+async fn a_parent_finality_past_two_cutoffs_gives_one_rotation_checkpoint_of_the_later_epoch() {
+    let f = EpochZeroFixture::new([9000, 9000, 9000, 1300]).await;
+    in_epoch_2(&f);
+    f.cutoff(1180);
+    assert_eq!(f.state().epoch, 3);
+    let (c_1, c_3) = (multisig_of_epoch(&f, 1), multisig_of_epoch(&f, 3));
+    assert_ne!(c_1, c_3);
+    let request = request_of(&f);
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().funds = funds_at(&[&c_1, &c_3], 3);
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 1180);
+    let psbt = provider_checkpoint(&data, request, Some(1089), 1180).await;
+    assert_checkpoint(&psbt, true, &c_1, &c_3);
+    assert_eq!(psbt.unsigned_tx.input.len(), 3, "every fund UTXO of C_1");
+}
+
+/// The monitor at 1095: a checkpoint with `P_h = 1096` is refused as the monitor has not
+/// processed it, one without `P_h` or with `P_{h'} > P_h` as invalid.
+#[tokio::test]
+async fn a_checkpoint_is_refused_until_the_monitor_has_processed_its_parent_finality() {
+    let f = EpochZeroFixture::new([9000; 4]).await;
+    in_epoch_2(&f);
+    let c_1 = multisig_of_epoch(&f, 1);
+    let request = request_of(&f);
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().funds = fund_utxos(&c_1, 3);
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 1095);
+    let checkpoint = |params| gen_checkpoint_psbt(Data::new(data.clone()), Params(params));
+    assert_monitor_behind(checkpoint(checkpoint_request(&request, Some(1090), 1096)).await);
+
+    let mut without = checkpoint_request(&request, Some(1090), 1091);
+    without
+        .as_object_mut()
+        .unwrap()
+        .remove("parent_finality_height");
+    let after = checkpoint_request(&request, Some(1092), 1091);
+    for params in [without, after] {
+        let error = refusal(checkpoint(params).await.err().expect("refused"));
+        assert!(error.contains("-32602"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -1991,7 +2242,7 @@ async fn checkpoint_signatures_use_the_validator_key_of_the_subnet() {
         hold_validator_key(&data, id, n);
         hold_validator_key(&data, subnet(92), 3 - n);
         let checkpoint = |msg: &IpcCheckpointSubnetMsg| {
-            gen_checkpoint_psbt_blocking(&data, serde_json::to_value(msg).unwrap())
+            gen_checkpoint_psbt_blocking(&data, checkpoint_request(msg, None, 0))
         };
 
         let response = succeeded(checkpoint(&request));

@@ -561,64 +561,118 @@ fn send_join(
     Ok(txid)
 }
 
+/// The parent finality `P_h` of a checkpoint and `P_{h'}` of the previous checkpoint, none for the
+/// first checkpoint.
+#[derive(Deserialize, Debug, Clone, Copy)]
+struct ParentFinalities {
+    parent_finality_height: u64,
+    previous_parent_finality_height: Option<u64>,
+}
+
+impl ParentFinalities {
+    fn of_request(params: &serde_json::Value) -> Result<Self, RpcError> {
+        let finalities =
+            Self::deserialize(params).map_err(|e| RpcError::InvalidParams(e.to_string()))?;
+        if finalities.previous_parent_finality_height > Some(finalities.parent_finality_height) {
+            return Err(RpcError::InvalidParams(format!(
+                "{finalities:?}: the previous parent finality is above the parent finality"
+            )));
+        }
+        Ok(finalities)
+    }
+
+    /// Refused with `RpcError::MonitorBehind` while the monitor has not processed `P_h`.
+    fn check_processed(&self, db: &db::HeedDb) -> Result<(), RpcError> {
+        let processed = last_processed_height(db)?;
+        if processed < self.parent_finality_height {
+            return Err(RpcError::MonitorBehind {
+                requested: self.parent_finality_height,
+                processed,
+            });
+        }
+        Ok(())
+    }
+}
+
 struct CheckpointPlan {
+    /// The configuration of the previous checkpoint, which locks the fund inputs
     signer: ipc_lib::CheckpointSigner,
     change_address: bitcoin::Address,
     unspent: Vec<bitcoincore_rpc::json::ListUnspentResultEntry>,
+    epoch: u64,
     rotation: bool,
-    /// Spends every fund UTXO, as the change goes to another multisig
+    /// Spends every fund UTXO
     sweep: bool,
 }
 
 impl CheckpointPlan {
-    /// The plan from the recorded state of the subnet, without the unspent outputs.
-    fn of_state(
+    /// The plan of the checkpoint with `finalities`, without the unspent outputs. Its epoch is
+    /// the epoch at `P_h + 1`, that of the previous checkpoint the epoch at `P_{h'} + 1`.
+    fn of_finalities(
+        db: &db::HeedDb,
         genesis_info: &db::SubnetGenesisInfo,
         subnet: &db::SubnetState,
+        finalities: ParentFinalities,
     ) -> Result<Self, JsonRpcError> {
-        let signer = signing_configuration(genesis_info, subnet)?;
-        let rotation = subnet.last_rotation_epoch < subnet.epoch;
-        let change_address = if rotation {
-            subnet.latest_committee().address_checked()
-        } else {
-            signer.address.clone()
-        };
-        let sweep = change_address != signer.address;
+        let epoch_of = |p: u64| genesis_info.create_subnet_msg.epoch_at(subnet.h_0, p + 1);
+        let epoch = epoch_of(finalities.parent_finality_height);
+        let previous_epoch = finalities
+            .previous_parent_finality_height
+            .map_or(0, epoch_of);
+        let txn = db.read_txn().map_err(RpcError::DbError)?;
+        let signer = epoch_signer(db, &txn, genesis_info, previous_epoch)?;
+        let change_address = epoch_signer(db, &txn, genesis_info, epoch)?.address;
+        let rotation = epoch > previous_epoch;
+        // The rotation checkpoint of epoch 1 spends the fund UTXOs of `C_wlist` also when
+        // `MS(C_1)` equals `MS(C_wlist)`
+        let sweep = change_address != signer.address || (rotation && previous_epoch == 0);
         Ok(Self {
             signer,
             change_address,
             unspent: Vec::new(),
+            epoch,
             rotation,
             sweep,
         })
     }
 }
 
-/// `C_wlist` until the rotation checkpoint of epoch 1, then the current configuration.
-fn signing_configuration(
+/// The configuration of epoch `epoch`, `C_wlist` for epoch 0.
+fn epoch_signer(
+    db: &db::HeedDb,
+    txn: &heed::RoTxn,
     genesis_info: &db::SubnetGenesisInfo,
-    subnet: &db::SubnetState,
+    epoch: u64,
 ) -> Result<ipc_lib::CheckpointSigner, JsonRpcError> {
-    if subnet.last_rotation_epoch == 0 {
-        ipc_lib::CheckpointSigner::of_configuration(
-            &subnet.id,
+    let subnet_id = genesis_info.subnet_id;
+    match epochs::epoch_committee_number(db, txn, subnet_id, epoch).map_err(RpcError::DbError)? {
+        Some(epochs::WHITELIST_COMMITTEE_NUMBER) => ipc_lib::CheckpointSigner::of_configuration(
+            &subnet_id,
             &genesis_info.whitelist_configuration(),
         )
-        .map_err(|e| RpcError::InternalError(e.to_string()).into())
-    } else {
-        Ok(ipc_lib::CheckpointSigner::of_committee(&subnet.committee))
+        .map_err(|e| RpcError::InternalError(e.to_string()).into()),
+        Some(number) => db
+            .get_committee_txn(txn, subnet_id, number)
+            .map_err(RpcError::DbError)?
+            .map(|c| ipc_lib::CheckpointSigner::of_committee(&c))
+            .ok_or_else(|| {
+                RpcError::InternalError(format!(
+                    "configuration {number} of subnet {subnet_id} not found"
+                ))
+                .into()
+            }),
+        None => Err(RpcError::InternalError(format!(
+            "no configuration of epoch {epoch} of subnet {subnet_id}"
+        ))
+        .into()),
     }
 }
 
 fn check_checkpoint_signer(
-    genesis_info: &db::SubnetGenesisInfo,
-    subnet: &db::SubnetState,
+    signer: &ipc_lib::CheckpointSigner,
     validator: &bitcoin::XOnlyPublicKey,
 ) -> Result<(), JsonRpcError> {
-    let signs = signing_configuration(genesis_info, subnet)?
-        .keys
-        .iter()
-        .any(|(key, _)| key == validator);
+    let signs = signer.keys.iter().any(|(key, _)| key == validator);
     if !signs {
         error!("Configured validator isn't a validator in the specified subnet.");
         return Err(RpcError::InvalidParams(
@@ -633,9 +687,10 @@ fn plan_checkpoint(
     data: &ServerData,
     genesis_info: &db::SubnetGenesisInfo,
     subnet: &db::SubnetState,
+    finalities: ParentFinalities,
     msg: &mut IpcCheckpointSubnetMsg,
 ) -> Result<CheckpointPlan, JsonRpcError> {
-    let mut plan = CheckpointPlan::of_state(genesis_info, subnet)?;
+    let mut plan = CheckpointPlan::of_finalities(&data.db, genesis_info, subnet, finalities)?;
     msg.is_rotation_checkpoint = plan.rotation;
     plan.unspent = wallet::get_unspent_for_address(&data.btc_watchonly_rpc, &plan.signer.address)
         .map_err(|e| JsonRpcError::from(RpcError::InternalError(e.to_string())))?;
@@ -1205,12 +1260,14 @@ fn gen_checkpoint_psbt_blocking(
         }
         None => vec![],
     };
+    let finalities = ParentFinalities::of_request(&params)?;
     let mut msg: IpcCheckpointSubnetMsg =
         serde_json::from_value(params).map_err(|e| RpcError::InvalidParams(e.to_string()))?;
     info!(
-        "gen_checkpoint_psbt: {:?} slash pre-signatures of {:?}",
-        msg, posted
+        "gen_checkpoint_psbt: {:?} slash pre-signatures of {:?} {:?}",
+        msg, posted, finalities
     );
+    finalities.check_processed(&data.db)?;
 
     let (validator_xonly_pubkey, validator_sk) = validator_key(data, msg.subnet_id)?;
 
@@ -1259,7 +1316,8 @@ fn gen_checkpoint_psbt_blocking(
             "Subnet {} not found.",
             msg.subnet_id
         )))?;
-    check_checkpoint_signer(&genesis_info, &subnet, &validator_xonly_pubkey)?;
+    let plan = plan_checkpoint(data, &genesis_info, &subnet, finalities, &mut msg)?;
+    check_checkpoint_signer(&plan.signer, &validator_xonly_pubkey)?;
 
     if subnet.is_killed() {
         error!(
@@ -1283,7 +1341,6 @@ fn gen_checkpoint_psbt_blocking(
 
     let fee_rate = bitcoin_utils::get_fee_rate(&data.btc_watchonly_rpc, None, None);
 
-    let plan = plan_checkpoint(data, &genesis_info, &subnet, &mut msg)?;
     let unspent = &plan.unspent;
     let mut exhaust_unspent = plan.sweep;
 
@@ -1351,7 +1408,7 @@ fn gen_checkpoint_psbt_blocking(
 
         info!(
             "Rotation checkpoint of epoch {} of subnet {} at subnet height {} to multisig address {}",
-            subnet.epoch, msg.subnet_id, msg.checkpoint_height, plan.change_address
+            plan.epoch, msg.subnet_id, msg.checkpoint_height, plan.change_address
         );
         info!("Processing {} unstakes.", msg.unstakes.len());
     }
@@ -1449,10 +1506,10 @@ fn gen_checkpoint_psbt_blocking(
 #[cfg(feature = "dev")]
 pub async fn dev_gen_checkpoint_psbt(
     data: Data<Arc<ServerData>>,
-    Params(msg): Params<IpcCheckpointSubnetMsg>,
+    Params(params): Params<serde_json::Value>,
 ) -> Result<GenCheckpointPsbtResponse, JsonRpcError> {
     run_blocking(&data, move |data| {
-        dev_gen_checkpoint_psbt_blocking(data, msg)
+        dev_gen_checkpoint_psbt_blocking(data, params)
     })
     .await
 }
@@ -1460,9 +1517,16 @@ pub async fn dev_gen_checkpoint_psbt(
 #[cfg(feature = "dev")]
 fn dev_gen_checkpoint_psbt_blocking(
     data: &ServerData,
-    mut msg: IpcCheckpointSubnetMsg,
+    params: serde_json::Value,
 ) -> Result<GenCheckpointPsbtResponse, JsonRpcError> {
-    info!("dev_gen_checkpoint_psbt (no balance check): {:?}", msg);
+    let finalities = ParentFinalities::of_request(&params)?;
+    let mut msg: IpcCheckpointSubnetMsg =
+        serde_json::from_value(params).map_err(|e| RpcError::InvalidParams(e.to_string()))?;
+    info!(
+        "dev_gen_checkpoint_psbt (no balance check): {:?} {:?}",
+        msg, finalities
+    );
+    finalities.check_processed(&data.db)?;
 
     let (validator_xonly_pubkey, validator_sk) = validator_key(data, msg.subnet_id)?;
 
@@ -1505,7 +1569,8 @@ fn dev_gen_checkpoint_psbt_blocking(
             "Subnet {} not found.",
             msg.subnet_id
         )))?;
-    check_checkpoint_signer(&genesis_info, &subnet, &validator_xonly_pubkey)?;
+    let plan = plan_checkpoint(data, &genesis_info, &subnet, finalities, &mut msg)?;
+    check_checkpoint_signer(&plan.signer, &validator_xonly_pubkey)?;
 
     if subnet.is_killed() {
         error!(
@@ -1525,8 +1590,6 @@ fn dev_gen_checkpoint_psbt_blocking(
     })?;
 
     let fee_rate = bitcoin_utils::get_fee_rate(&data.btc_watchonly_rpc, None, None);
-
-    let plan = plan_checkpoint(data, &genesis_info, &subnet, &mut msg)?;
 
     // balance check intentionally omitted
 

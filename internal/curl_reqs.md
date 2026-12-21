@@ -338,6 +338,8 @@ curl -X POST http://localhost:3030/api \
     "params": {
         "subnet_id": "/b4/t420fc4dyqkfru6jk5ybusvp7ybs4mn5arkajawoiv5bkb4wfssegugslaeixmm",
         "checkpoint_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+        "parent_finality_height": 1090,
+        "previous_parent_finality_height": 1089,
         "withdrawals": [
             {
                 "amount": 25000,
@@ -371,6 +373,8 @@ curl -X POST http://localhost:3030/api \
     "params": {
         "subnet_id": "/b4/t420fc4dyqkfru6jk5ybusvp7ybs4mn5arkajawoiv5bkb4wfssegugslaeixmm",
         "checkpoint_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+        "parent_finality_height": 1090,
+        "previous_parent_finality_height": 1089,
         "withdrawals": [
             {
                 "amount": 25000,
@@ -392,7 +396,9 @@ curl -X POST http://localhost:3030/api \
     "method": "gencheckpointpsbt",
     "params": {
         "subnet_id": "/b4/t420fc4dyqkfru6jk5ybusvp7ybs4mn5arkajawoiv5bkb4wfssegugslaeixmm",
-        "checkpoint_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+        "checkpoint_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+        "parent_finality_height": 1090,
+        "previous_parent_finality_height": 1089
     },
     "id": 1
 }' | jq

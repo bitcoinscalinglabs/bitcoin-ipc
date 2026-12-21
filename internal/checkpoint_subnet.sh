@@ -22,12 +22,14 @@ API_URL="http://localhost:${PORT}/api"
 
 # Check if a subnet ID is provided as an argument
 if [ -z "$1" ]; then
-  echo "Usage: $0 <subnet_id> [configuration_number]"
+  echo "Usage: $0 <subnet_id> [configuration_number] [previous_parent_finality_height]"
   exit 1
 fi
 
 SUBNET_ID="$1"
 CONFIGURATION_NUMBER="${2:-0}"
+# The parent finality of the previous checkpoint, null for the first checkpoint
+PREVIOUS_PARENT_FINALITY_HEIGHT="${3:-null}"
 echo "Working with subnet: $SUBNET_ID"
 echo "Configuration number: $CONFIGURATION_NUMBER"
 
@@ -48,7 +50,14 @@ BLOCK_HASH=$(bitcoin-cli getblockhash "$CURRENT_BLOCK")
 
 DESTINATION_SUBNET_ID_1="/b4/t410flvvhb2htwqlujcxras5v5wludcmruhvxfueyiji"
 
+# The parent finality: the last Bitcoin block that the monitor processed
+PARENT_FINALITY_HEIGHT=$(curl -s -X POST "$API_URL" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $BEARER_TOKEN" \
+  -d '{"jsonrpc": "2.0", "method": "getconfirmedcount", "params": null, "id": 1}' | jq -r '.result')
+
 echo "Current block: $CURRENT_BLOCK ($BLOCK_HASH)"
+echo "Parent finality: $PARENT_FINALITY_HEIGHT, previous: $PREVIOUS_PARENT_FINALITY_HEIGHT"
 echo "Using checkpoint hash: $RANDOM_HASH"
 
 CHECKPOINT_RESPONSE=$(curl -s -X POST "$API_URL" \
@@ -62,6 +71,8 @@ CHECKPOINT_RESPONSE=$(curl -s -X POST "$API_URL" \
         \"checkpoint_hash\": \"$RANDOM_HASH\",
         \"checkpoint_height\": 50,
         \"next_committee_configuration_number\": $CONFIGURATION_NUMBER,
+        \"parent_finality_height\": $PARENT_FINALITY_HEIGHT,
+        \"previous_parent_finality_height\": $PREVIOUS_PARENT_FINALITY_HEIGHT,
         \"withdrawals\": [
             {
                 \"amount\": 25000,

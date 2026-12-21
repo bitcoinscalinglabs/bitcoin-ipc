@@ -489,6 +489,8 @@ pub struct MonitorTester {
     last_token_balance: Option<alloy_primitives::U256>,
     last_reward_results: Option<LastRewardResults>,
     checkpoint_heights: HashMap<String, u64>,
+    /// The parent finality passed with the last checkpoint of each subnet
+    parent_finalities: HashMap<String, u64>,
     all_sk_hex: HashMap<String, String>,
     /// Directory where log files are written.
     log_dir: PathBuf,
@@ -750,6 +752,7 @@ impl MonitorTester {
             last_token_balance: None,
             last_reward_results: None,
             checkpoint_heights: HashMap::new(),
+            parent_finalities: HashMap::new(),
             all_sk_hex: started.all_sk_hex,
             log_dir,
             db_url: started.db_url,
@@ -1079,8 +1082,18 @@ impl MonitorTester {
             is_rotation_checkpoint,
         };
 
+        // The parent finality is the last Bitcoin block that the signer's monitor processed
+        let parent_finality: u64 =
+            self.rpc_call_as(&signer_name, "getconfirmedcount", serde_json::Value::Null)?;
+        let mut params = serde_json::to_value(&msg)
+            .map_err(|e| EasyTesterError::runtime(format!("checkpoint request: {e}")))?;
+        params["parent_finality_height"] = parent_finality.into();
+        params["previous_parent_finality_height"] =
+            self.parent_finalities.get(subnet_name).copied().into();
         let gen_resp: GenCheckpointPsbtResult =
-            self.rpc_call_as(&signer_name, "dev_gencheckpointpsbt", msg)?;
+            self.rpc_call_as(&signer_name, "dev_gencheckpointpsbt", params)?;
+        self.parent_finalities
+            .insert(subnet_name.to_string(), parent_finality);
 
         let sign_params = DevMultisignPsbtParams {
             unsigned_psbt_base64: gen_resp.unsigned_psbt_base64.clone(),
