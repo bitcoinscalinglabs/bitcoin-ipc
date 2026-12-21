@@ -2570,13 +2570,39 @@ async fn a_lagging_monitor_does_not_refuse_a_join() {
 
     let txid = join(&data, id, (7, 50)).unwrap();
     assert_eq!(submitted(&wallet), 2, "commit and reveal");
-    // Before activation the timeout counts from the node's latest final Bitcoin block
+    // Before activation the timeout counts from the next Bitcoin block
     let reveal = wallet.0.lock().unwrap().submitted[1].clone();
     assert_eq!(reveal.compute_txid(), txid);
     let [(_, IpcMessage::JoinUe { msg, .. })] = &IpcMessage::from_reveal_inputs(&reveal)[..] else {
         panic!("the reveal carries one join-ue message");
     };
-    assert_eq!(u64::from(msg.timeout), 100 - confirmations() + (2 + 3) * 10);
+    assert_eq!(u64::from(msg.timeout), 100 + 1 + (2 + 3) * 10);
+}
+
+#[tokio::test]
+async fn before_activation_the_join_timeout_counts_from_the_next_bitcoin_block() {
+    let (dir, db) = database().await;
+    let id = subnet(66);
+    create(&db, id);
+    // CONFIRMATIONS + 1 >= K with epochs of one Bitcoin block
+    let mut genesis = db.get_subnet_genesis_info(id).unwrap().unwrap();
+    genesis.create_subnet_msg.epoch_length = 1;
+    let mut txn = db.write_txn().unwrap();
+    db.save_subnet_genesis_info(&mut txn, id, &genesis).unwrap();
+    txn.commit().unwrap();
+    let wallet = WalletRpc::default();
+    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    hold_validator_key(&data, id, 1);
+    let n = genesis.create_subnet_msg.min_timeout;
+
+    let txid = join_subnet_ue(&data, &genesis, checked(id, 1, 22, 1).msg.join, n, (7, 50))
+        .map_err(refusal)
+        .unwrap();
+
+    let timeout = join_ue_of(&wallet, txid).timeout;
+    assert_eq!(u64::from(timeout), 100 + 1 + (u64::from(n) + 3));
+    let context = join_context(&data, id).map_err(refusal).unwrap();
+    assert!(context.check_timeout(timeout, 100 + 1).is_ok());
 }
 
 #[tokio::test]

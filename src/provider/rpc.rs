@@ -1,5 +1,5 @@
 use crate::{
-    bitcoin_utils, collateral, confirmations,
+    bitcoin_utils, collateral,
     db::{self, DatabaseCore, StakingChange},
     eots, epochs,
     ipc_lib::{
@@ -428,7 +428,7 @@ fn join_context(
 }
 
 /// The timeout `T` for `epochs` epochs from the current one, `min_timeout ≤ epochs ≤ max_timeout`,
-/// which the monitor accepts at the next Bitcoin block height (rule 2.6). Before activation the latest final Bitcoin block takes
+/// which the monitor accepts at the next Bitcoin block height (rule 2.6). Before activation the next Bitcoin block height takes
 /// the place of `H_0`.
 fn join_timeout(
     genesis_info: &db::SubnetGenesisInfo,
@@ -442,9 +442,7 @@ fn join_timeout(
             context.min_timeout, context.max_timeout
         )));
     }
-    let origin = context
-        .h_0
-        .unwrap_or_else(|| tip.saturating_sub(confirmations()));
+    let origin = context.h_0.unwrap_or(tip + 1);
     let end = genesis_info
         .create_subnet_msg
         .cutoff_height(origin, context.epoch + u64::from(epochs) + 3);
