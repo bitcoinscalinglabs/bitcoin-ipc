@@ -881,6 +881,20 @@ impl MonitorTester {
         Ok(())
     }
 
+    /// The provider of `provider` imports an EOTS key and a nonce seed made for `subnet_id`.
+    fn import_eots_key(&self, provider: &str, subnet_id: SubnetId) -> Result<(), EasyTesterError> {
+        let name = format!("{provider}.{}.eots", hex::encode(subnet_id.txid20()));
+        let secret_key = bitcoin::secp256k1::SecretKey::new(&mut rand::thread_rng());
+        let dir = self.tmpdir.path();
+        let path = write_hex32(dir, &format!("{name}.sk"), &secret_key.secret_bytes())?;
+        let nonce_seed_path = write_hex32(dir, &format!("{name}.seed"), &rand::random())?;
+        let params = serde_json::json!({
+            "subnet_id": subnet_id, "path": path, "nonce_seed_path": nonce_seed_path,
+        });
+        let _: serde_json::Value = self.rpc_call_as(provider, "importeotskey", params)?;
+        Ok(())
+    }
+
     /// The validator whose provider holds `validator_name`'s key for the subnet: its own, unless
     /// `import-key` gave the key to another provider.
     fn provider_of<'a>(&'a self, subnet_name: &str, validator_name: &'a str) -> &'a str {
@@ -1359,6 +1373,7 @@ impl Tester for MonitorTester {
         }
         for name in self.validator_provider_urls.keys() {
             self.import_validator_key(name, subnet_id, name)?;
+            self.import_eots_key(name, subnet_id)?;
         }
         Ok(())
     }

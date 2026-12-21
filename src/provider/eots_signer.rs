@@ -147,28 +147,21 @@ impl EotsKeyFiles {
         self.signer(key, seed).map(Some)
     }
 
-    /// The signer of the EOTS key held in the files, generating the key and its nonce seed when
-    /// neither file exists. The seed file is written first, so a key file never exists without
-    /// it: a seed file alone, left by an interrupted generation, gets its key. An existing file
-    /// is never replaced.
-    pub fn load_or_create(&self) -> Result<EotsSigner, EotsSignerError> {
-        if self.key.exists() {
-            return self.load()?.ok_or_else(|| EotsSignerError::KeyFile {
-                path: self.key.clone(),
-                reason: "the file disappeared".to_string(),
-            });
-        }
-        let mut rng = rand::thread_rng();
-        let seed = if self.seed.exists() {
-            read_hex32(&self.seed)?
-        } else {
-            let seed = *EotsSeed::new(&mut rng).as_bytes();
-            write_secret_hex32(&self.seed, &seed)?;
-            seed
-        };
-        let key = SecretKey::new(&mut rng).secret_bytes();
-        write_secret_hex32(&self.key, &key)?;
-        self.signer(key, seed)
+    /// Copies the EOTS key of the file `key` and the nonce seed of the file `seed` into these
+    /// files and returns the signer. Both are checked first, and the seed file is written before
+    /// the key file, so a key file never exists without it.
+    pub fn import(&self, key: &Path, seed: &Path) -> Result<EotsSigner, EotsSignerError> {
+        let key_bytes = read_hex32(key)?;
+        let seed_bytes = read_hex32(seed)?;
+        let secret_key =
+            SecretKey::from_slice(&key_bytes).map_err(|e| EotsSignerError::KeyFile {
+                path: key.to_path_buf(),
+                reason: e.to_string(),
+            })?;
+        let signer = EotsSigner::load(secret_key, EotsSeed::from_bytes(seed_bytes), &self.key)?;
+        write_secret_hex32(&self.seed, &seed_bytes)?;
+        write_secret_hex32(&self.key, &key_bytes)?;
+        Ok(signer)
     }
 
     fn signer(&self, key: [u8; 32], seed: [u8; 32]) -> Result<EotsSigner, EotsSignerError> {
@@ -204,7 +197,7 @@ fn write_secret_hex32(path: &Path, bytes: &[u8; 32]) -> Result<(), EotsSignerErr
             reason: e.to_string(),
         },
     )?;
-    info!("Generated {}", path.display());
+    info!("Wrote {}", path.display());
     Ok(())
 }
 
@@ -578,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn key_files_are_generated_once_and_never_replaced() {
+    fn an_imported_key_and_seed_are_copied_owner_only_and_load_again() {
         crate::eth_utils::set_fvm_network();
         let dir = tempfile::tempdir().unwrap();
         let files =
@@ -591,7 +584,12 @@ mod tests {
         );
         assert!(files.load().unwrap().is_none(), "no key file, no signer");
 
-        let created = files.load_or_create().unwrap();
+        let (key, seed_file) = (dir.path().join("made.sk"), dir.path().join("made.seed"));
+        std::fs::write(&key, hex::encode(secret_key().secret_bytes())).unwrap();
+        std::fs::write(&seed_file, hex::encode(seed().as_bytes())).unwrap();
+        let imported = files.import(&key, &seed_file).unwrap();
+        assert_eq!(imported.secret_key(), secret_key());
+        assert_eq!(imported.seed(), seed());
         for path in [&files.key, &files.seed] {
             let text = std::fs::read_to_string(path).unwrap();
             assert_eq!(text.trim().len(), 64, "{}", path.display());
@@ -600,37 +598,17 @@ mod tests {
                 0o600
             );
         }
-        assert_eq!(
-            read_hex32(&files.key).unwrap(),
-            created.secret_key().secret_bytes()
-        );
-        assert_eq!(read_hex32(&files.seed).unwrap(), *created.seed().as_bytes());
-        drop(created);
-
+        let pk_eots = imported.pk_eots();
         // One vote database opens once per process: each signer is dropped before the next.
+        drop(imported);
         let loaded = files.load().unwrap().expect("the key file exists");
-        let (pk_eots, seed) = (loaded.pk_eots(), loaded.seed());
+        assert_eq!(loaded.pk_eots(), pk_eots);
+        assert_eq!(loaded.seed(), seed());
         drop(loaded);
-        let again = files.load_or_create().unwrap();
-        assert_eq!(again.pk_eots(), pk_eots);
-        assert_eq!(again.seed(), seed);
-        drop(again);
 
-        // A seed file without its key file, left by an interrupted generation, gets its key
-        // and keeps the seed. A key file without its seed file is an error, never a new seed.
-        let (key_before, seed_before) = (
-            read_hex32(&files.key).unwrap(),
-            read_hex32(&files.seed).unwrap(),
-        );
-        std::fs::remove_file(&files.key).unwrap();
-        let seed_only = files.load_or_create().unwrap();
-        assert_eq!(*seed_only.seed().as_bytes(), seed_before);
-        assert_ne!(seed_only.secret_key().secret_bytes(), key_before);
-        drop(seed_only);
+        // A key file without its seed file is an error
         std::fs::remove_file(&files.seed).unwrap();
         assert!(files.load().is_err(), "a key file without its seed file");
-        assert!(files.load_or_create().is_err());
-        assert!(read_hex32(&files.seed).is_err(), "no new seed");
     }
 
     #[test]

@@ -109,6 +109,15 @@ ipc-cli --config-path ~/.ipc/validator1/config.toml wallet import \
   --wallet-type btc \
   --subnet "$SUBNET_ID" \
   --path ~/.ipc/validator1/validator.sk
+ipc-cli wallet new \
+  --wallet-type eots \
+  --path ~/.ipc/validator1/subnet-a.eots.sk \
+  --nonce-seed-path ~/.ipc/validator1/subnet-a.eots.seed
+ipc-cli --config-path ~/.ipc/validator1/config.toml wallet import \
+  --wallet-type eots \
+  --subnet "$SUBNET_ID" \
+  --path ~/.ipc/validator1/subnet-a.eots.sk \
+  --nonce-seed-path ~/.ipc/validator1/subnet-a.eots.seed
 ipc-cli --config-path ~/.ipc/validator1/config.toml subnet join-ue \
   --from 0x27B60D9f71D6806cCa7D5A92b391093FE100f8e8 \
   --subnet "$SUBNET_ID" \
@@ -127,6 +136,15 @@ ipc-cli --config-path ~/.ipc/validator2/config.toml wallet import \
   --wallet-type btc \
   --subnet "$SUBNET_ID" \
   --path ~/.ipc/validator2/validator.sk
+ipc-cli wallet new \
+  --wallet-type eots \
+  --path ~/.ipc/validator2/subnet-a.eots.sk \
+  --nonce-seed-path ~/.ipc/validator2/subnet-a.eots.seed
+ipc-cli --config-path ~/.ipc/validator2/config.toml wallet import \
+  --wallet-type eots \
+  --subnet "$SUBNET_ID" \
+  --path ~/.ipc/validator2/subnet-a.eots.sk \
+  --nonce-seed-path ~/.ipc/validator2/subnet-a.eots.seed
 ipc-cli --config-path ~/.ipc/validator2/config.toml subnet join-ue \
   --from 0xd9c4C92CA843a53bff146C79B5D32Ca4b9321414 \
   --subnet "$SUBNET_ID" \
@@ -145,6 +163,15 @@ ipc-cli --config-path ~/.ipc/validator3/config.toml wallet import \
   --wallet-type btc \
   --subnet "$SUBNET_ID" \
   --path ~/.ipc/validator3/validator.sk
+ipc-cli wallet new \
+  --wallet-type eots \
+  --path ~/.ipc/validator3/subnet-a.eots.sk \
+  --nonce-seed-path ~/.ipc/validator3/subnet-a.eots.seed
+ipc-cli --config-path ~/.ipc/validator3/config.toml wallet import \
+  --wallet-type eots \
+  --subnet "$SUBNET_ID" \
+  --path ~/.ipc/validator3/subnet-a.eots.sk \
+  --nonce-seed-path ~/.ipc/validator3/subnet-a.eots.seed
 ipc-cli --config-path ~/.ipc/validator3/config.toml subnet join-ue \
   --from 0x646Aed5404567ae15648E9b9B0004cbAfb126949 \
   --subnet "$SUBNET_ID" \
@@ -163,6 +190,15 @@ ipc-cli --config-path ~/.ipc/validator4/config.toml wallet import \
   --wallet-type btc \
   --subnet "$SUBNET_ID" \
   --path ~/.ipc/validator4/validator.sk
+ipc-cli wallet new \
+  --wallet-type eots \
+  --path ~/.ipc/validator4/subnet-a.eots.sk \
+  --nonce-seed-path ~/.ipc/validator4/subnet-a.eots.seed
+ipc-cli --config-path ~/.ipc/validator4/config.toml wallet import \
+  --wallet-type eots \
+  --subnet "$SUBNET_ID" \
+  --path ~/.ipc/validator4/subnet-a.eots.sk \
+  --nonce-seed-path ~/.ipc/validator4/subnet-a.eots.seed
 ipc-cli --config-path ~/.ipc/validator4/config.toml subnet join-ue \
   --from 0xbce2f194e9628e6ae06fa0d85dd57cd5579213bf \
   --subnet "$SUBNET_ID" \

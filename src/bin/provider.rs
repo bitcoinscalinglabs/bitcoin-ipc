@@ -155,24 +155,14 @@ fn key_dir() -> Result<PathBuf, std::io::Error> {
     })
 }
 
-/// The EOTS keys: the key of `EOTS_SK_PATH` and `EOTS_SEED_PATH`, if set, and one per subnet in
-/// `dir`, where a join-ue generates them.
+/// The EOTS key of each subnet, imported into `dir`.
 fn eots_keys(dir: PathBuf) -> Result<provider::eots_keys::EotsKeys, std::io::Error> {
-    let configured = match (env_path("EOTS_SK_PATH"), env_path("EOTS_SEED_PATH")) {
-        (Some(key), Some(seed)) => Some(provider::eots_signer::EotsKeyFiles { key, seed }),
-        (Some(_), None) => {
-            error!("EOTS_SEED_PATH is empty: an EOTS key needs the seed of its nonces");
-            return Err(std::io::Error::other("EOTS_SEED_PATH is empty"));
-        }
-        (None, _) => None,
-    };
-    let keys =
-        provider::eots_keys::EotsKeys::load(dir.clone(), configured.as_ref()).map_err(|e| {
-            error!("EOTS keys: {e}");
-            std::io::Error::other(format!("EOTS keys: {e}"))
-        })?;
+    let keys = provider::eots_keys::EotsKeys::load(dir.clone()).map_err(|e| {
+        error!("EOTS keys: {e}");
+        std::io::Error::other(format!("EOTS keys: {e}"))
+    })?;
     info!(
-        "EOTS keys: {} held, a join-ue generates the key of a new subnet in {}",
+        "EOTS keys: {} held in {}",
         keys.signers().len(),
         dir.display()
     );

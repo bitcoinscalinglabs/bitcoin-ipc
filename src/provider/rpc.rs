@@ -103,28 +103,6 @@ fn validator_key(
         .map_err(|e| RpcError::InvalidParams(e.to_string()))
 }
 
-/// The subnet of the accepted join that carries an EOTS key, from the recorded EOTS nonce
-/// commitments.
-fn accepted_subnet_of(
-    db: &db::HeedDb,
-) -> impl FnOnce(&bitcoin::XOnlyPublicKey) -> Result<Option<SubnetId>, String> + '_ {
-    move |pk_eots| {
-        db.get_eots_commitments_of_key(pk_eots)
-            .map(|records| records.first().map(|r| r.subnet_id))
-            .map_err(|e| e.to_string())
-    }
-}
-
-/// The EOTS key of `subnet_id`, `None` when the provider holds none for the subnet.
-fn eots_signer_of(
-    data: &ServerData,
-    subnet_id: SubnetId,
-) -> Result<Option<SharedSigner>, JsonRpcError> {
-    data.eots_keys
-        .signer_of(subnet_id, accepted_subnet_of(&data.db))
-        .map_err(|e| RpcError::InternalError(format!("EOTS key: {e}")).into())
-}
-
 fn node_tip(data: &ServerData) -> Result<u64, JsonRpcError> {
     data.btc_rpc
         .get_block_count()
@@ -351,7 +329,10 @@ fn join_subnet_ue(
         .validator_keys
         .of_subnet(join.subnet_id)
         .map_err(|e| refuse_join(e.to_string()))?;
-    let keys = &data.eots_keys;
+    let eots_signer = data
+        .eots_keys
+        .signer_of(join.subnet_id)
+        .map_err(|e| refuse_join(e.to_string()))?;
     let tip = node_tip(data)?;
     check_validator_key(&join, validator_xpk)
         .map_err(refuse("set --from to the address of that key"))?;
@@ -361,9 +342,8 @@ fn join_subnet_ue(
     let timeout = join_timeout(genesis_info, &context, epochs, tip)?;
     check_total_power(data, genesis_info, &join, tip)
         .map_err(refuse("join with a smaller --collateral"))?;
-    let msg = signed_join(data, keys, join, timeout, nonce_range, &validator_sk)?;
-    check_eots_key_unused(data, &msg)
-        .map_err(refuse("configure another EOTS key with EOTS_SK_PATH"))?;
+    let msg = signed_join(&eots_signer, join, timeout, nonce_range, &validator_sk)?;
+    check_eots_key_unused(data, &msg).map_err(refuse_join)?;
 
     let (start, count) = nonce_range;
     info!(
@@ -384,10 +364,6 @@ fn refuse_join(m: String) -> JsonRpcError {
 /// The refusal of a join-ue for a failed check, with what the validator can do.
 fn refuse(advice: &'static str) -> impl FnOnce(String) -> JsonRpcError {
     move |reason| refuse_join(format!("{reason}: {advice}"))
-}
-
-fn eots_key_error(e: crate::provider::eots_keys::EotsKeysError) -> JsonRpcError {
-    RpcError::InternalError(format!("EOTS key: {e}")).into()
 }
 
 /// The join carries the validator key held for its subnet, the only key it signs with.
@@ -501,19 +477,15 @@ fn check_total_power(
     .map_err(|e| e.to_string())
 }
 
-/// The join-ue message of `join`, signed with the validator key and the subnet's EOTS key, which
-/// the first join to the subnet generates, with the EOTS nonce commitment of `nonce_range`.
+/// The join-ue message of `join`, signed with the validator key and the subnet's EOTS key, with
+/// the EOTS nonce commitment of `nonce_range`.
 fn signed_join(
-    data: &ServerData,
-    keys: &EotsKeys,
+    eots_signer: &SharedSigner,
     join: IpcJoinSubnetMsg,
     timeout: u32,
     (start, count): (u64, u32),
     validator_sk: &bitcoin::secp256k1::SecretKey,
 ) -> Result<IpcJoinUeMsg, JsonRpcError> {
-    let eots_signer = keys
-        .signer_for_join(join.subnet_id, accepted_subnet_of(&data.db))
-        .map_err(eots_key_error)?;
     let (eots_sk, eots_seed) = {
         let signer = eots_signer.lock().expect("EOTS signer lock");
         (signer.secret_key(), signer.seed())
@@ -1923,6 +1895,41 @@ pub async fn import_validator_key(
     .await
 }
 
+// Import an EOTS key
+
+#[derive(Serialize, Deserialize)]
+pub struct ImportEotsKeyParams {
+    pub subnet_id: SubnetId,
+    /// The file of the EOTS secret key, 64 hex characters
+    pub path: std::path::PathBuf,
+    /// The file of the nonce seed, 64 hex characters
+    pub nonce_seed_path: std::path::PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ImportEotsKeyResponse {
+    pub pk_eots: bitcoin::XOnlyPublicKey,
+}
+
+/// `importeotskey`: stores the EOTS key and the nonce seed of a subnet, refused when the provider
+/// holds an EOTS key for the subnet.
+pub async fn import_eots_key(
+    data: Data<Arc<ServerData>>,
+    Params(params): Params<ImportEotsKeyParams>,
+) -> Result<ImportEotsKeyResponse, JsonRpcError> {
+    run_blocking(&data, move |data| {
+        let pk_eots = data
+            .eots_keys
+            .import(params.subnet_id, &params.path, &params.nonce_seed_path)
+            .map_err(|e| {
+                error!("importeotskey refused: {e}");
+                RpcError::InvalidParams(e.to_string())
+            })?;
+        Ok(ImportEotsKeyResponse { pk_eots })
+    })
+    .await
+}
+
 // Unstake collateral
 
 #[derive(Serialize, Deserialize)]
@@ -2672,13 +2679,10 @@ fn sign_eots_vote_blocking(
     data: &ServerData,
     params: SignEotsVoteParams,
 ) -> Result<EotsVoteJson, JsonRpcError> {
-    let Some(signer) = eots_signer_of(data, params.subnet_id)? else {
-        return Err(RpcError::InternalError(format!(
-            "No EOTS key of subnet {}: a join-ue generates it",
-            params.subnet_id
-        ))
-        .into());
-    };
+    let signer = data
+        .eots_keys
+        .signer_of(params.subnet_id)
+        .map_err(|e| RpcError::InternalError(e.to_string()))?;
     let block_hash = hex32("block_hash", &params.block_hash)?;
     let mut signer = signer.lock().expect("EOTS signer lock");
     let already_signed = signer
@@ -2937,6 +2941,7 @@ pub fn make_rpc_server(server_data: Arc<ServerData>) -> RpcServer {
         .with_method("unstakecollateral", unstake_collateral)
         .with_method("unstakeue", unstake_ue)
         .with_method("importvalidatorkey", import_validator_key)
+        .with_method("importeotskey", import_eots_key)
         .with_method("geteotskeys", get_eots_keys)
         .with_method("geteotscommitments", get_eots_commitments)
         .with_method("geteotsrecords", get_eots_records)

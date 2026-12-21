@@ -22,6 +22,15 @@ ipc-cli wallet import --wallet-type btc --subnet <id> --path <key file>
 - Parameters: `--path` is the file of the validator's secret key for the subnet, 64 hex characters.
 - Action: passes the absolute path of the key file to the running provider for the subnet ([keys of the provider](modules.md#keys-of-the-provider)). The provider reads and checks the file, stores the key for the subnet durably in its key directory and signs for the subnet at once, without a restart. A second import for the same subnet replaces its key. A missing or unreadable file, or one that holds no valid secret key, gives an error and leaves the provider as it was. Two providers must not share a key directory.
 
+### Import an EOTS key
+
+```
+ipc-cli wallet import --wallet-type eots --subnet <id> --path <key file> --nonce-seed-path <seed file>
+```
+
+- Parameters: `--path` is the file of the EOTS secret key and `--nonce-seed-path` the file of the nonce seed, both written by [generate an EOTS key](#generate-an-eots-key).
+- Action: passes the absolute paths of both files to the running provider for the subnet ([keys of the provider](modules.md#keys-of-the-provider)). The provider reads and checks the files, and stores the EOTS key and the nonce seed for the subnet durably in its key directory. It refuses the import when it holds an EOTS key for the subnet. A missing or unreadable file, a file without 64 hex characters, or a key file that holds no valid secret key gives an error and leaves the provider as it was.
+
 ## Commands that act on Bitcoin L1
 
 ### Create a subnet
@@ -37,11 +46,11 @@ ipc-cli subnet create --parent <prefix> --min-validators <n> --bottomup-check-pe
 ### Join
 
 ```
-ipc-cli subnet join-ue [--from <address>] --subnet <id> --collateral <sats> --ip <ip:port> --backup-address <address> --epochs <n> [--fee-rate <sat/vB>]
+ipc-cli subnet join-ue [--from <address>] --subnet <id> --collateral <sats> --ip <ip:port> --backup-address <address> --epochs <n> [--eots-nonce-start <height>] [--eots-nonce-count <n>] [--fee-rate <sat/vB>]
 ```
 
-- Parameters: `--from` is the validator's EVM key, whose x-only key is `pk` and must be the provider's validator key of the subnet. `--ip` is the validator's network address. `--backup-address` is the Bitcoin L1 address to which the exit transaction pays the collateral. `--epochs` is the number of epochs for which the collateral UTXO seats the validator, from `min_timeout` to `max_timeout`.
-- Action: submits a [join transaction](transactions/join.md) that names the current configuration, with the timeout `T` set from `--epochs`. The provider does not wait for its monitor. It refuses the join, without any transaction, when a check of [creating the transaction](transactions/join.md#creating-the-transaction) fails, for example when its validator key or its EOTS key joined before or when the total power would exceed its maximum. Otherwise, a provider that holds no [EOTS key](slashing.md#eots-key-and-eots-nonce-commitments) for the subnet generates one and its nonce seed, and keeps both for the subnet's EOTS votes.
+- Parameters: `--from` is the validator's EVM key, whose x-only key is `pk` and must be the provider's validator key of the subnet. `--ip` is the validator's network address. `--backup-address` is the Bitcoin L1 address to which the exit transaction pays the collateral. `--epochs` is the number of epochs for which the collateral UTXO seats the validator, from `min_timeout` to `max_timeout`. `--eots-nonce-start` and `--eots-nonce-count` are the `start` and `count` of the [EOTS nonce commitment](encoding.md#eots-nonce-commitment), 1 and 100,000 by default.
+- Action: submits a [join transaction](transactions/join.md) that names the current configuration, with the timeout `T` set from `--epochs`. The provider does not wait for its monitor. It refuses the join, without any transaction, when a check of [creating the transaction](transactions/join.md#creating-the-transaction) fails, for example when it holds no [EOTS key](slashing.md#eots-key-and-eots-nonce-commitments) for the subnet, when its validator key or its EOTS key joined before, or when the total power would exceed its maximum.
 - Returns: `join-ue transaction submitted at height: <n>`.
 
 ### Multisig join, stake and unstake
@@ -273,10 +282,14 @@ ipc-cli wallet balances --subnet <id> --wallet-type <type>
 
 These commands need neither the provider nor the subnet.
 
-### Generate the EOTS key
+### Generate an EOTS key
 
-- Parameters: the paths of the two files to write.
-- Action: generates a validator's EOTS key and its nonce seed ([EOTS key](slashing.md#eots-key-and-eots-nonce-commitments)), each a random 32-byte secret, and writes each to its file as 64 hex characters: the secret key of the EOTS key to the file that the provider loads from `EOTS_SK_PATH`, and the nonce seed to the file that it loads from `EOTS_SEED_PATH` (command **unimplemented**: the provider generates both at a [join](#join) when it holds no EOTS key for the subnet, into `eots.<txid20>.sk` and `eots.<txid20>.seed` in its key directory with the subnet's validator key, with `txid20` the subnet's, and never replaces an existing file; `EOTS_SK_PATH` and `EOTS_SEED_PATH` name one more key, the key of the subnet whose join carries it).
+```
+ipc-cli wallet new --wallet-type eots --path <key file> --nonce-seed-path <seed file>
+```
+
+- Parameters: the files to write.
+- Action: generates an EOTS key and a nonce seed ([EOTS key](slashing.md#eots-key-and-eots-nonce-commitments)), each a random 32-byte secret. It writes the secret key of the EOTS key to `--path` and the nonce seed to `--nonce-seed-path`, each as 64 hex characters, readable by its owner only. It refuses, and writes nothing, when either file exists.
 - Returns: the EOTS key `pk_eots`, an x-only key, as 64 hex characters.
 
 The other `wallet` commands, `wallet import` without `--subnet`, the `util` commands and `config init` are local.

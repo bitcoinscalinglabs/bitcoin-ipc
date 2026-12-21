@@ -850,7 +850,7 @@ fn provider(f: EpochZeroFixture, wallet: &WalletRpc) -> (tempfile::TempDir, Arc<
         btc_rpc: client.clone(),
         btc_watchonly_rpc: client,
         validator_keys: Arc::new(ValidatorKeys::load(f._dir.path()).unwrap()),
-        eots_keys: Arc::new(EotsKeys::load(f._dir.path().to_path_buf(), None).unwrap()),
+        eots_keys: Arc::new(EotsKeys::load(f._dir.path().to_path_buf()).unwrap()),
     };
     hold_validator_key(&data, f.id, 1);
     (f._dir, Arc::new(data))
@@ -861,6 +861,34 @@ fn hold_validator_key(data: &ServerData, id: SubnetId, n: u8) {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), hex::encode(secret(n).secret_bytes())).unwrap();
     data.validator_keys.import(id, file.path()).unwrap();
+}
+
+/// The EOTS key and the nonce seed made for `id`: its `txid20` followed by 12 bytes.
+fn eots_secrets(id: SubnetId) -> ([u8; 32], [u8; 32]) {
+    let with = |fill: u8| {
+        let mut bytes = [fill; 32];
+        bytes[..20].copy_from_slice(&id.txid20());
+        bytes
+    };
+    (with(0xee), with(0x5e))
+}
+
+/// Imports the EOTS key and the nonce seed of `eots_secrets(id)` for `id`, unless the provider
+/// holds an EOTS key for it; returns the subnet's `pk_eots`.
+fn hold_eots_key(data: &ServerData, id: SubnetId) -> bitcoin::XOnlyPublicKey {
+    if let Ok(signer) = data.eots_keys.signer_of(id) {
+        return signer.lock().unwrap().pk_eots();
+    }
+    let (key, seed) = eots_secrets(id);
+    let files = [
+        tempfile::NamedTempFile::new().unwrap(),
+        tempfile::NamedTempFile::new().unwrap(),
+    ];
+    std::fs::write(files[0].path(), hex::encode(key)).unwrap();
+    std::fs::write(files[1].path(), hex::encode(seed)).unwrap();
+    data.eots_keys
+        .import(id, files[0].path(), files[1].path())
+        .unwrap()
 }
 
 async fn provider_checkpoint(data: &Arc<ServerData>, msg: IpcCheckpointSubnetMsg) -> bitcoin::Psbt {
@@ -1754,12 +1782,7 @@ fn collateral_of(
 #[tokio::test]
 async fn importvalidatorkey_lets_the_provider_sign_for_the_subnet_without_a_restart() {
     let EpochZeroFixture { _dir: dir, db, id } = EpochZeroFixture::new([1000; 4]).await;
-    let data = Arc::new(provider_with_keys(
-        db,
-        dir.path(),
-        &WalletRpc::default(),
-        None,
-    ));
+    let data = Arc::new(provider_with_keys(db, dir.path(), &WalletRpc::default()));
     let (record, _) = collateral_of(&data, id, 3);
     let server = make_rpc_server(data.clone());
     let slash = serde_json::json!({
@@ -1799,7 +1822,7 @@ async fn join_ue_uses_the_validator_key_of_the_subnet() {
         create(&db, subnet(n));
     }
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    let data = provider_with_keys(db, dir.path(), &wallet);
     let join_to = |n: u8, owner: u8| {
         let genesis = data.db.get_subnet_genesis_info(subnet(n)).unwrap().unwrap();
         join_subnet_ue(
@@ -1812,6 +1835,7 @@ async fn join_ue_uses_the_validator_key_of_the_subnet() {
     };
     for n in [1, 2] {
         hold_validator_key(&data, subnet(n), n);
+        hold_eots_key(&data, subnet(n));
         let message = join_ue_of(&wallet, succeeded(join_to(n, n)));
         assert_eq!(message.join.subnet_id, subnet(n));
         assert_eq!(message.join.pubkey, pubkey(n));
@@ -1988,7 +2012,6 @@ fn provider_with_keys(
     db: crate::db::HeedDb,
     dir: &std::path::Path,
     wallet: &WalletRpc,
-    configured: Option<&crate::provider::eots_signer::EotsKeyFiles>,
 ) -> ServerData {
     let mut txn = db.write_txn().unwrap();
     db.set_last_processed_block(&mut txn, 100).unwrap();
@@ -2002,7 +2025,7 @@ fn provider_with_keys(
         btc_rpc: client.clone(),
         btc_watchonly_rpc: client,
         validator_keys: Arc::new(ValidatorKeys::load(dir).unwrap()),
-        eots_keys: Arc::new(EotsKeys::load(dir.to_path_buf(), configured).unwrap()),
+        eots_keys: Arc::new(EotsKeys::load(dir.to_path_buf()).unwrap()),
     }
 }
 
@@ -2035,6 +2058,7 @@ fn pk_eots_of(
 fn join(data: &ServerData, id: SubnetId, nonces: (u64, u32)) -> Result<bitcoin::Txid, String> {
     let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
     hold_validator_key(data, id, 1);
+    hold_eots_key(data, id);
     join_subnet_ue(data, &genesis, checked(id, 1, 22, 1).msg.join, 2, nonces)
         .map_err(|e| serde_json::to_string(&e).unwrap())
 }
@@ -2053,50 +2077,29 @@ fn key_files_in(dir: &std::path::Path) -> Vec<String> {
     names
 }
 
-/// A join that finds no EOTS key generates the key and the nonce seed files beside the validator
-/// keys, which a provider started again on the same files loads.
+/// A join carries the EOTS key imported for its subnet and the EOTS nonce commitment of the
+/// imported nonce seed; a provider started again on the same files signs with the same key.
 #[tokio::test]
-async fn join_ue_generates_an_eots_key_and_seed_per_subnet() {
+async fn join_ue_carries_the_imported_eots_key_and_the_commitment_of_its_seed() {
     let (dir, db) = database().await;
     let (first, second) = (subnet(93), subnet(94));
     create(&db, first);
     create(&db, second);
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, None);
-    assert!(key_files_in(dir.path()).is_empty());
-    let no_join = |_: &bitcoin::XOnlyPublicKey| Ok(None);
-    for id in [first, second] {
-        assert!(data.eots_keys.signer_of(id, no_join).unwrap().is_none());
-    }
+    let data = provider_with_keys(db, dir.path(), &wallet);
+    let imported = [first, second].map(|id| hold_eots_key(&data, id));
+    assert_ne!(imported[0], imported[1]);
 
     let first_txid = join(&data, first, (7, 50)).unwrap();
     let second_txid = join(&data, second, (3, 40)).unwrap();
     let (pk_first, commitment_first) = pk_eots_of(&wallet, first_txid);
     let (pk_second, commitment_second) = pk_eots_of(&wallet, second_txid);
-    assert_ne!(pk_first, pk_second);
-    let keys = &data.eots_keys;
-    let files_of = |id| crate::provider::eots_signer::EotsKeyFiles::of_subnet(dir.path(), id);
-    let hex20 = |n: u8| hex::encode([n; 20]);
-    assert_eq!(
-        key_files_in(dir.path()),
-        [
-            format!("eots.{}.seed", hex20(93)),
-            format!("eots.{}.sk", hex20(93)),
-            format!("eots.{}.seed", hex20(94)),
-            format!("eots.{}.sk", hex20(94)),
-        ]
-    );
-    let seed_of = |id| {
-        crate::eots::EotsSeed::from_bytes(
-            crate::provider::eots_signer::read_hex32(&files_of(id).seed).unwrap(),
-        )
-    };
-    assert_ne!(seed_of(first), seed_of(second));
-    for id in [first, second] {
-        assert_ne!(
-            std::fs::read(files_of(id).key).unwrap(),
-            std::fs::read(files_of(id).seed).unwrap()
-        );
+    assert_eq!([pk_first, pk_second], imported);
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let seed_of = |id| crate::eots::EotsSeed::from_bytes(eots_secrets(id).1);
+    for (id, pk) in [(first, pk_first), (second, pk_second)] {
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&eots_secrets(id).0).unwrap();
+        assert_eq!(key.x_only_public_key(&secp).0, pk);
     }
     assert_eq!(
         commitment_first,
@@ -2110,72 +2113,114 @@ async fn join_ue_generates_an_eots_key_and_seed_per_subnet() {
             .unwrap()
             .0
     );
-    for (id, pk) in [(first, pk_first), (second, pk_second)] {
-        let signer = keys.signer_of(id, no_join).unwrap().unwrap();
-        let signer = signer.lock().unwrap();
-        assert_eq!(signer.pk_eots(), pk);
-        assert_ne!(
-            signer.pk_eots(),
-            pubkey(1),
-            "the EOTS key is the validator key"
-        );
-        assert_eq!(signer.key_path(), files_of(id).key);
-    }
-    assert!(keys.signer_of(subnet(95), no_join).unwrap().is_none());
-    // A subnet without a validator key gets no EOTS key
-    create(&data.db, subnet(95));
-    let genesis = data
-        .db
-        .get_subnet_genesis_info(subnet(95))
-        .unwrap()
-        .unwrap();
-    assert_keyless(
-        join_subnet_ue(
-            &data,
-            &genesis,
-            checked(subnet(95), 1, 22, 1).msg.join,
-            2,
-            (7, 50),
-        ),
-        subnet(95),
+    let hex20 = |n: u8| hex::encode([n; 20]);
+    assert_eq!(
+        key_files_in(dir.path()),
+        [
+            format!("eots.{}.seed", hex20(93)),
+            format!("eots.{}.sk", hex20(93)),
+            format!("eots.{}.seed", hex20(94)),
+            format!("eots.{}.sk", hex20(94)),
+        ]
     );
-    assert!(!files_of(subnet(95)).key.exists());
-    assert!(!files_of(subnet(95)).seed.exists());
 
     // The vote databases stay open in `data`: the restart loads a copy of the files
     let again = tempfile::tempdir().unwrap();
     for name in key_files_in(dir.path()) {
         std::fs::copy(dir.path().join(&name), again.path().join(&name)).unwrap();
     }
-    let restarted =
-        crate::provider::eots_keys::EotsKeys::load(again.path().to_path_buf(), None).unwrap();
+    let restarted = crate::provider::eots_keys::EotsKeys::load(again.path().to_path_buf()).unwrap();
     assert_eq!(restarted.signers().len(), 2);
-    for (id, pk) in [(first, pk_first), (second, pk_second)] {
-        let signer = restarted.signer_of(id, no_join).unwrap().unwrap();
+    for (id, pk, commitment) in [
+        (first, pk_first, commitment_first),
+        (second, pk_second, commitment_second),
+    ] {
+        let signer = restarted.signer_of(id).unwrap();
         let mut signer = signer.lock().unwrap();
         assert_eq!(signer.pk_eots(), pk);
-        assert_eq!(
-            signer.secret_key(),
-            keys.signer_of(id, no_join)
-                .unwrap()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .secret_key()
-        );
         assert_eq!(signer.seed(), seed_of(id));
         // The vote at a committed height is signed by the subnet's key
-        let commitment = if id == first {
-            commitment_first
-        } else {
-            commitment_second
-        };
         let vote = signer
             .sign(id, &[commitment], commitment.start, &[0x1b; 32])
             .unwrap();
         assert_eq!(vote.pk_eots, pk.serialize());
     }
-    assert!(restarted.signer_of(subnet(95), no_join).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn join_ue_without_an_eots_key_for_the_subnet_is_refused_and_sends_nothing() {
+    let (dir, db) = database().await;
+    let id = subnet(95);
+    create(&db, id);
+    let wallet = WalletRpc::default();
+    let data = provider_with_keys(db, dir.path(), &wallet);
+    hold_validator_key(&data, id, 1);
+    let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
+    let join_msg = || checked(id, 1, 22, 1).msg.join;
+
+    let refused = refusal(join_subnet_ue(&data, &genesis, join_msg(), 2, (7, 50)).unwrap_err());
+    assert!(
+        refused.contains(&format!("no EOTS key for subnet {id}")),
+        "{refused}"
+    );
+    assert!(refused.contains("--wallet-type eots"), "{refused}");
+    assert_eq!(submitted(&wallet), 0);
+    assert!(key_files_in(dir.path()).is_empty(), "no EOTS key made");
+    assert!(data.eots_keys.signer_of(id).is_err());
+
+    // With the EOTS key imported, the join is sent
+    hold_eots_key(&data, id);
+    assert!(join_subnet_ue(&data, &genesis, join_msg(), 2, (7, 50)).is_ok());
+    assert_eq!(submitted(&wallet), 2);
+}
+
+#[tokio::test]
+async fn importeotskey_stores_the_key_once_and_refuses_bad_files() {
+    let (dir, db) = database().await;
+    let id = subnet(96);
+    let data = Arc::new(provider_with_keys(db, dir.path(), &WalletRpc::default()));
+    let server = make_rpc_server(data.clone());
+    let (key, seed) = (dir.path().join("made.sk"), dir.path().join("made.seed"));
+    std::fs::write(&key, hex::encode(secret(24).secret_bytes())).unwrap();
+    std::fs::write(&seed, hex::encode([0x5e; 32])).unwrap();
+    let import = |path: &std::path::Path, nonce_seed_path: &std::path::Path| {
+        rpc(
+            &server,
+            "importeotskey",
+            serde_json::json!({"subnet_id": id, "path": path, "nonce_seed_path": nonce_seed_path}),
+        )
+    };
+
+    let missing = dir.path().join("missing.seed");
+    let refused = import(&key, &missing).await;
+    assert!(refused.to_string().contains("missing.seed"), "{refused}");
+    assert!(data.eots_keys.signer_of(id).is_err());
+
+    let imported = import(&key, &seed).await;
+    assert_eq!(
+        imported["result"]["pk_eots"],
+        serde_json::json!(pubkey(24)),
+        "{imported}"
+    );
+    let signer = data.eots_keys.signer_of(id).unwrap();
+    assert_eq!(*signer.lock().unwrap().seed().as_bytes(), [0x5e; 32]);
+
+    // A second import for the subnet is refused and changes nothing
+    std::fs::write(&key, hex::encode(secret(25).secret_bytes())).unwrap();
+    let refused = import(&key, &seed).await;
+    assert!(
+        refused["error"].to_string().contains("holds an EOTS key"),
+        "{refused}"
+    );
+    assert_eq!(
+        data.eots_keys
+            .signer_of(id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .pk_eots(),
+        pubkey(24)
+    );
 }
 
 #[tokio::test]
@@ -2196,165 +2241,20 @@ async fn join_ue_is_refused_after_an_accepted_join_of_the_subnet() {
     .unwrap();
     txn.commit().unwrap();
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    let data = provider_with_keys(db, dir.path(), &wallet);
 
     let refused = join(&data, id, (7, 50)).unwrap_err();
     assert!(refused.contains("a key joins a subnet once"), "{refused}");
     assert_eq!(submitted(&wallet), 0, "no transaction");
-    assert!(key_files_in(dir.path()).is_empty(), "no new key");
     // Another subnet is open to the validator
     create(&data.db, subnet(90));
     assert!(join(&data, subnet(90), (7, 50)).is_ok());
-}
-
-#[tokio::test]
-async fn a_configured_eots_key_joins_and_votes_as_before() {
-    let (dir, db) = database().await;
-    let id = subnet(89);
-    create(&db, id);
-    let configured = crate::provider::eots_signer::EotsKeyFiles {
-        key: dir.path().join("configured").join("eots.sk"),
-        seed: dir.path().join("configured").join("eots.seed"),
-    };
-    std::fs::create_dir_all(dir.path().join("configured")).unwrap();
-    std::fs::write(&configured.key, hex::encode(secret(21).secret_bytes())).unwrap();
-    std::fs::write(&configured.seed, hex::encode([0x5e; 32])).unwrap();
-    let seed = crate::eots::EotsSeed::from_bytes([0x5e; 32]);
-    let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, Some(&configured));
-    let keys = &data.eots_keys;
-
-    let txid = join(&data, id, (7, 50)).unwrap();
-    let (pk_eots, commitment) = pk_eots_of(&wallet, txid);
-    assert_eq!(pk_eots, pubkey(21));
-    assert_eq!(
-        commitment,
-        crate::eots::commit_nonces(&seed, &id, 7, 50).unwrap().0
-    );
-    assert!(key_files_in(dir.path()).is_empty(), "no key generated");
-    // The join accepted, the vote of the subnet is signed with the configured key
-    let mut txn = data.db.write_txn().unwrap();
-    process_join_ue(
-        &*data.db,
-        &mut txn,
-        &checked(id, 1, 21, 1),
-        txid,
-        99,
-        BlockHash::from_byte_array([99; 32]),
-    )
-    .unwrap();
-    txn.commit().unwrap();
-    let signer = eots_signer_of(&data, id)
-        .unwrap_or_else(|e| panic!("{}", serde_json::to_string(&e).unwrap()))
-        .expect("the key of the subnet");
-    assert_eq!(signer.lock().unwrap().pk_eots(), pubkey(21));
-    // Another subnet gets its own key, and the join to it is not refused
-    let other = subnet(88);
-    create(&data.db, other);
-    let other_txid = join(&data, other, (7, 50)).unwrap();
-    assert_ne!(pk_eots_of(&wallet, other_txid).0, pubkey(21));
-    assert_eq!(key_files_in(dir.path()).len(), 2);
-    assert_eq!(
-        keys.signer_of(other, |_| Ok(None))
-            .unwrap()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .pk_eots(),
-        pk_eots_of(&wallet, other_txid).0
-    );
-    assert!(eots_signer_of(&data, subnet(87))
-        .unwrap_or_else(|e| panic!("{}", serde_json::to_string(&e).unwrap()))
-        .is_none());
 }
 
 fn set_processed(data: &ServerData, height: u64) {
     let mut txn = data.db.write_txn().unwrap();
     data.db.set_last_processed_block(&mut txn, height).unwrap();
     txn.commit().unwrap();
-}
-
-fn configured_key(dir: &std::path::Path) -> crate::provider::eots_signer::EotsKeyFiles {
-    let files = crate::provider::eots_signer::EotsKeyFiles {
-        key: dir.join("configured").join("eots.sk"),
-        seed: dir.join("configured").join("eots.seed"),
-    };
-    drop(files.load_or_create().unwrap());
-    files
-}
-
-/// Two joins at once: `a` and `b` start together, each returns the result of its join.
-fn join_both(
-    data: &Arc<ServerData>,
-    a: SubnetId,
-    b: SubnetId,
-) -> [Result<bitcoin::Txid, String>; 2] {
-    let barrier = Arc::new(std::sync::Barrier::new(2));
-    std::thread::scope(|scope| {
-        let threads = [a, b].map(|id| {
-            let (data, barrier) = (data.clone(), barrier.clone());
-            scope.spawn(move || {
-                barrier.wait();
-                join(&data, id, (7, 50))
-            })
-        });
-        threads.map(|t| t.join().unwrap())
-    })
-}
-
-#[tokio::test]
-async fn joins_at_the_same_time_to_two_subnets_never_share_a_key() {
-    // With an unused configured key: one join carries it, the other a new key
-    let (dir, db) = database().await;
-    let (first, second) = (subnet(88), subnet(87));
-    create(&db, first);
-    create(&db, second);
-    let wallet = WalletRpc::default();
-    let configured = configured_key(dir.path());
-    let data = Arc::new(provider_with_keys(
-        db,
-        dir.path(),
-        &wallet,
-        Some(&configured),
-    ));
-    let pk_configured = data.eots_keys.signers()[0].lock().unwrap().pk_eots();
-    let [a, b] = join_both(&data, first, second);
-    let (pk_a, _) = pk_eots_of(&wallet, a.unwrap());
-    let (pk_b, _) = pk_eots_of(&wallet, b.unwrap());
-    assert_eq!(submitted(&wallet), 4);
-    assert_ne!(pk_a, pk_b, "one EOTS key in joins to two subnets");
-    assert!(pk_a == pk_configured || pk_b == pk_configured);
-}
-
-#[tokio::test]
-async fn the_configured_key_stays_with_the_subnet_it_was_chosen_for_after_a_failed_send() {
-    let (dir, db) = database().await;
-    let (first, second) = (subnet(86), subnet(85));
-    create(&db, first);
-    create(&db, second);
-    let wallet = WalletRpc::default();
-    let configured = configured_key(dir.path());
-    let data = provider_with_keys(db, dir.path(), &wallet, Some(&configured));
-    let keys = &data.eots_keys;
-    let pk_configured = keys.signers()[0].lock().unwrap().pk_eots();
-
-    // The node refuses the commit transaction of the first join
-    wallet.0.lock().unwrap().fail_next_send = true;
-    let failed = join(&data, first, (7, 50)).unwrap_err();
-    assert!(failed.contains("connection lost"), "{failed}");
-    assert_eq!(submitted(&wallet), 0);
-    assert_eq!(
-        keys.join_record(first).unwrap().unwrap().pk_eots,
-        pk_configured,
-        "the configured key is bound to the first subnet"
-    );
-
-    // A join to another subnet gets a new key, and the retry keeps the configured key
-    let (pk_second, _) = pk_eots_of(&wallet, join(&data, second, (7, 50)).unwrap());
-    assert_ne!(pk_second, pk_configured);
-    let (pk_first, _) = pk_eots_of(&wallet, join(&data, first, (7, 50)).unwrap());
-    assert_eq!(pk_first, pk_configured);
-    assert_eq!(submitted(&wallet), 4);
 }
 
 /// Joins `id` from a wallet that has sent nothing before and processes the join as accepted
@@ -2409,7 +2309,7 @@ async fn a_stalled_join_leaves_signeotsvote_and_a_read_only_method_answering() {
     create(&db, joined);
     create(&db, joining);
     let wallet = WalletRpc::default();
-    let data = Arc::new(provider_with_keys(db, dir.path(), &wallet, None));
+    let data = Arc::new(provider_with_keys(db, dir.path(), &wallet));
     let accepted = accepted_join(&data, &wallet, joined);
 
     // A join to `joining` stalls at the node while sending, on this single-threaded runtime
@@ -2417,6 +2317,7 @@ async fn a_stalled_join_leaves_signeotsvote_and_a_read_only_method_answering() {
     wallet.0.lock().unwrap().gate = Some(gate.clone());
     let genesis = data.db.get_subnet_genesis_info(joining).unwrap().unwrap();
     hold_validator_key(&data, joining, 1);
+    hold_eots_key(&data, joining);
     let stalled = tokio::spawn(spawn_join_subnet_ue(
         data.clone(),
         genesis,
@@ -2463,11 +2364,11 @@ async fn signeotsvote_waiting_for_the_eots_key_leaves_a_read_only_method_answeri
     let id = subnet(74);
     create(&db, id);
     let wallet = WalletRpc::default();
-    let data = Arc::new(provider_with_keys(db, dir.path(), &wallet, None));
+    let data = Arc::new(provider_with_keys(db, dir.path(), &wallet));
     accepted_join(&data, &wallet, id);
-    let signer = eots_signer_of(&data, id)
-        .ok()
-        .flatten()
+    let signer = data
+        .eots_keys
+        .signer_of(id)
         .expect("the EOTS key of the subnet");
 
     let gate = Arc::new(Gate::default());
@@ -2531,8 +2432,9 @@ async fn join_ue_checks_the_validator_key_the_epochs_and_the_nonce_range() {
     db.save_subnet_genesis_info(&mut txn, id, &genesis).unwrap();
     txn.commit().unwrap();
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    let data = provider_with_keys(db, dir.path(), &wallet);
     hold_validator_key(&data, id, 1);
+    hold_eots_key(&data, id);
     let request = |join: IpcJoinSubnetMsg, epochs, nonces| {
         refusal(join_subnet_ue(&data, &genesis, join, epochs, nonces).unwrap_err())
     };
@@ -2565,7 +2467,7 @@ async fn a_lagging_monitor_does_not_refuse_a_join() {
     let id = subnet(61);
     create(&db, id);
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    let data = provider_with_keys(db, dir.path(), &wallet);
     set_processed(&data, 60);
 
     let txid = join(&data, id, (7, 50)).unwrap();
@@ -2591,8 +2493,9 @@ async fn before_activation_the_join_timeout_counts_from_the_next_bitcoin_block()
     db.save_subnet_genesis_info(&mut txn, id, &genesis).unwrap();
     txn.commit().unwrap();
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    let data = provider_with_keys(db, dir.path(), &wallet);
     hold_validator_key(&data, id, 1);
+    hold_eots_key(&data, id);
     let n = genesis.create_subnet_msg.min_timeout;
 
     let txid = join_subnet_ue(&data, &genesis, checked(id, 1, 22, 1).msg.join, n, (7, 50))
@@ -2611,8 +2514,9 @@ async fn join_ue_is_refused_when_the_key_is_not_in_the_whitelist() {
     let id = subnet(62);
     create(&db, id);
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    let data = provider_with_keys(db, dir.path(), &wallet);
     hold_validator_key(&data, id, 1);
+    hold_eots_key(&data, id);
     let mut genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
     let join_msg = checked(id, 1, 22, 1).msg.join;
     genesis
@@ -2631,7 +2535,7 @@ async fn join_ue_is_refused_when_the_timeout_is_not_a_bitcoin_block_height() {
     let id = subnet(63);
     create(&db, id);
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    let data = provider_with_keys(db, dir.path(), &wallet);
     wallet.0.lock().unwrap().tip = u64::from(collateral::LOCKTIME_THRESHOLD) - 10;
 
     let refused = join(&data, id, (7, 50)).unwrap_err();
@@ -2645,8 +2549,9 @@ async fn join_ue_is_refused_with_a_collateral_above_the_maximum_power() {
     let id = subnet(64);
     create(&db, id);
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, None);
+    let data = provider_with_keys(db, dir.path(), &wallet);
     hold_validator_key(&data, id, 1);
+    hold_eots_key(&data, id);
     let genesis = data.db.get_subnet_genesis_info(id).unwrap().unwrap();
     let mut join_msg = checked(id, 1, 22, 1).msg.join;
     let unit = genesis.create_subnet_msg.power_unit().to_sat();
@@ -2657,7 +2562,6 @@ async fn join_ue_is_refused_with_a_collateral_above_the_maximum_power() {
     assert!(refused.contains("collateral too high"), "{refused}");
     assert!(refused.contains("smaller --collateral"), "{refused}");
     assert_eq!(submitted(&wallet), 0);
-    assert!(key_files_in(dir.path()).is_empty(), "no EOTS key");
 }
 
 #[tokio::test]
@@ -2665,7 +2569,7 @@ async fn join_ue_is_refused_when_an_accepted_join_carries_its_eots_key() {
     let (dir, db) = database().await;
     let id = subnet(65);
     create(&db, id);
-    // Validator 2 joined the subnet with the EOTS key configured for validator 1
+    // Validator 2 joined the subnet with the EOTS key imported for validator 1
     let mut txn = db.write_txn().unwrap();
     process_join_ue(
         &db,
@@ -2677,17 +2581,17 @@ async fn join_ue_is_refused_when_an_accepted_join_carries_its_eots_key() {
     )
     .unwrap();
     txn.commit().unwrap();
-    let configured = crate::provider::eots_signer::EotsKeyFiles {
-        key: dir.path().join("configured").join("eots.sk"),
-        seed: dir.path().join("configured").join("eots.seed"),
-    };
-    std::fs::create_dir_all(dir.path().join("configured")).unwrap();
-    std::fs::write(&configured.key, hex::encode(secret(23).secret_bytes())).unwrap();
-    std::fs::write(&configured.seed, hex::encode([0x5e; 32])).unwrap();
+    let (key, seed) = (dir.path().join("made.sk"), dir.path().join("made.seed"));
+    std::fs::write(&key, hex::encode(secret(23).secret_bytes())).unwrap();
+    std::fs::write(&seed, hex::encode([0x5e; 32])).unwrap();
     let wallet = WalletRpc::default();
-    let data = provider_with_keys(db, dir.path(), &wallet, Some(&configured));
+    let data = provider_with_keys(db, dir.path(), &wallet);
+    data.eots_keys.import(id, &key, &seed).unwrap();
 
     let refused = join(&data, id, (7, 50)).unwrap_err();
-    assert!(refused.contains("EOTS_SK_PATH"), "{refused}");
+    assert!(
+        refused.contains(&format!("EOTS key {} was registered", pubkey(23))),
+        "{refused}"
+    );
     assert_eq!(submitted(&wallet), 0);
 }

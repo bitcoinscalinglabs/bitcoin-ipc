@@ -408,13 +408,24 @@ sign_record_reader_ok() {
     return 1
   fi
 }
-# sign_record_snapshot <output> [database]: validator4's database of its subnet A EOTS key by default
+# eots_votes_db <n> <subnet>: the vote database of validator n's EOTS key of the subnet, next to
+# eots.<txid20>.sk in its key directory; txid20 is the payload of the subnet's t410 address
+eots_votes_db() {
+  local txid20
+  txid20=$(python3 -c 'import base64, sys
+a = sys.argv[1].rsplit("/", 1)[1][5:].upper()
+print(base64.b32decode(a + "=" * (-len(a) % 8))[:20].hex())' "$2") || return 1
+  echo "/root/.ipc/validator$1/eots.$txid20.sk.votes.db"
+}
+# sign_record_snapshot <output> [database]: validator4's database of its EOTS key of the subnet by default
 sign_record_snapshot() {
-  EOTS_SIGN_RECORD_DB="${2:-/root/.ipc/validator4/eots.sk.votes.db}" EOTS_SIGN_RECORD_OUTPUT="$1" \
+  local db="${2:-}"
+  [ -n "$db" ] || db=$(eots_votes_db 4 "$SUBNET") || return 1
+  EOTS_SIGN_RECORD_DB="$db" EOTS_SIGN_RECORD_OUTPUT="$1" \
     "$SIGN_RECORD_READER" --ignored --exact dump_sign_record >/dev/null
 }
 sign_record_ready() {
-  [ -s /root/.ipc/validator4/eots.sk.votes.db/data.mdb ] || return 1
+  [ -s "$(eots_votes_db 4 "$SUBNET")/data.mdb" ] || return 1
   sign_record_snapshot "$LOGS/provider-outage-votes-ready.json" || return 1
   jq -e --arg subnet "$SUBNET" 'any(.[]; .subnet_id == $subnet)' \
     "$LOGS/provider-outage-votes-ready.json" >/dev/null
@@ -483,10 +494,17 @@ capture_node_logs() {
 }
 track_node_logs() { OUTAGE_LOG_NODE="$1"; OUTAGE_LOG_SINCE="$2"; OUTAGE_LOG_LABEL="$3"; }
 
-# import_key <n>: validator n gives its provider its validator key for the subnet
+# import_key <n>: validator n gives its provider its validator key for the subnet, and once the
+# EOTS key and nonce seed it makes for the subnet
 import_key() {
+  local eots="/root/.ipc/validator$1/${SUBNET##*/}.eots"
   cli "$1" wallet import --wallet-type btc --subnet "$SUBNET" --path "/root/.ipc/validator$1/validator.sk" \
     || fail "import of the validator key of validator$1"
+  [ -e "$eots.sk" ] && return 0
+  cli "$1" wallet new --wallet-type eots --path "$eots.sk" --nonce-seed-path "$eots.seed" \
+    || fail "EOTS key generation of validator$1"
+  cli "$1" wallet import --wallet-type eots --subnet "$SUBNET" --path "$eots.sk" --nonce-seed-path "$eots.seed" \
+    || fail "import of the EOTS key of validator$1"
 }
 
 # join_ue <n> <epochs>: validator n joins with join-ue; records its backup address and txids
@@ -1091,19 +1109,14 @@ step_steady() {
 }
 
 step_provider_key_isolation() {
-  say "provider isolation: one provider per validator, six independent EOTS keys and six RPC endpoints"
-  local n distinct f files=()
+  say "provider isolation: one provider per validator and six RPC endpoints"
+  local n
   for n in 1 2 3 4 5 6; do
-    files+=("/root/.ipc/validator$n/eots.sk")
     check "validator$n runs one provider" one_provider "$n"
     check "validator$n provider answers on its port" \
       jq -e '.error == null and (.result | type == "number")' \
       <<< "$(provider_reply "$n" getconfirmedcount null)"
   done
-  for f in "${files[@]}"; do check "persistent EOTS key $f exists" test -s "$f"; done
-  # Hashes establish distinctness without printing secret keys.
-  distinct=$(sha256sum "${files[@]}" | awk '{print $1}' | sort -u | wc -l)
-  check "all six EOTS key files are distinct" [ "$distinct" -eq 6 ]
 }
 
 step_bootstrap_a() {
@@ -1182,8 +1195,8 @@ PY
 }
 validator1_holds_keys() {
   jq -e --arg a "$SUBNET" --arg b "$PAIR_B" 'has($a) and has($b)' /root/.ipc/validator1/validator_keys.json >/dev/null \
-    && test -s /root/.ipc/validator1/eots.sk && test -s /root/.ipc/validator1/eots.seed \
-    && compgen -G '/root/.ipc/validator1/eots.*.sk' >/dev/null && compgen -G '/root/.ipc/validator1/eots.*.seed' >/dev/null
+    && [ "$(compgen -G '/root/.ipc/validator1/eots.*.sk' | wc -l)" -eq 2 ] \
+    && [ "$(compgen -G '/root/.ipc/validator1/eots.*.seed' | wc -l)" -eq 2 ]
 }
 
 step_one_provider_two_subnets() {
@@ -1259,19 +1272,16 @@ step_eots_nonce_seeds() {
 import pathlib
 seeds, signing_keys = [], []
 for n in range(1, 7):
-    env = {}
-    for line in pathlib.Path(f"/root/.ipc/validator{n}/.env").read_text().splitlines():
-        if "=" in line and not line.lstrip().startswith("#"):
-            name, value = line.removeprefix("export ").split("=", 1)
-            env[name.strip()] = value.strip().strip("\"'")
-    assert env.get("EOTS_SEED_PATH"), f"validator{n}: EOTS_SEED_PATH missing"
-    seed = bytes.fromhex(pathlib.Path(env["EOTS_SEED_PATH"]).read_text().strip())
-    key = bytes.fromhex(pathlib.Path(env["EOTS_SK_PATH"]).read_text().strip())
-    assert len(seed) == len(key) == 32 and seed != key
-    seeds.append(seed)
-    signing_keys.append(key)
-assert len(set(seeds)) == 6 and not set(seeds).intersection(signing_keys)
-print("six independent persisted nonce seeds, separate from the EOTS keys")
+    # The EOTS key and nonce seed of each subnet in the provider's key directory
+    for seed_file in pathlib.Path(f"/root/.ipc/validator{n}").glob("eots.*.seed"):
+        seed = bytes.fromhex(seed_file.read_text().strip())
+        key = bytes.fromhex(seed_file.with_suffix(".sk").read_text().strip())
+        assert len(seed) == len(key) == 32 and seed != key, seed_file
+        seeds.append(seed)
+        signing_keys.append(key)
+assert len(seeds) >= 4, f"{len(seeds)} nonce seeds: validators 1-4 joined"
+assert len(set(seeds)) == len(seeds) and not set(seeds).intersection(signing_keys)
+print(f"{len(seeds)} independent persisted nonce seeds, separate from the EOTS keys")
 PY
 }
 

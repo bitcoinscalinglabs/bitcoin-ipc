@@ -101,10 +101,12 @@ docker exec bsl-client ipc-cli wallet list --wallet-type btc | grep -v 'Secret k
 
 ```bash
 docker exec bsl-client ipc-cli wallet import --wallet-type btc --subnet <subnet-id> --path /root/.ipc/validator.sk
+docker exec bsl-client ipc-cli wallet new --wallet-type eots --path /root/.ipc/<subnet-name>.eots.sk --nonce-seed-path /root/.ipc/<subnet-name>.eots.seed
+docker exec bsl-client ipc-cli wallet import --wallet-type eots --subnet <subnet-id> --path /root/.ipc/<subnet-name>.eots.sk --nonce-seed-path /root/.ipc/<subnet-name>.eots.seed
 docker exec bsl-client ipc-cli subnet join-ue --from <validator-address> --subnet <subnet-id> --collateral <sats> --ip <ip:port> --backup-address <address> --epochs <n>
 docker exec bsl-client ipc-cli subnet unstake-ue --subnet <subnet-id>
 ```
 
-The `wallet import` gives the running provider the validator key for the subnet. It comes before the join of each subnet.
+The first `wallet import` gives the running provider the validator key for the subnet. `wallet new --wallet-type eots` makes a new EOTS key and nonce seed, and the second `wallet import` gives them to the provider for the subnet, which refuses a second EOTS key for the same subnet. All three come before the join of each subnet.
 
 Each subnet can be joined once per client; a second join of the same subnet is refused before any transaction is sent. `unstake-ue` pays the matured collateral, minus the fee, to the backup address.

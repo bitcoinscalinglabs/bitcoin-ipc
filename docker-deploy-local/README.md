@@ -83,9 +83,9 @@ the host firewall.
 
 ## Unilateral exit and EOTS keys
 
-`bootstrap_subnet_{a,b}_from_container.sh` join validators 1-4 with join-ue, each after importing its key file with `ipc-cli wallet import --wallet-type btc --subnet <subnet id> --path ~/.ipc/validator<n>/validator.sk`.
+`bootstrap_subnet_{a,b}_from_container.sh` join validators 1-4 with join-ue, each after importing its key file with `ipc-cli wallet import --wallet-type btc --subnet <subnet id> --path ~/.ipc/validator<n>/validator.sk`, and the EOTS key and nonce seed it makes for the subnet with `ipc-cli wallet new --wallet-type eots` and imports with `ipc-cli wallet import --wallet-type eots`.
 
-An EOTS key joins once across all subnets. Each validator has one provider (port 3030 + n - 1, environment `~/.ipc/validator<n>/.env`, key directory `~/.ipc/validator<n>`), which serves every subnet the validator joins, subnets A and B in the devnet. It holds one validator key per subnet in `validator_keys.json`, imported with `ipc-cli wallet import`. It uses the EOTS key of `EOTS_SK_PATH` (`~/.ipc/validator<n>/eots.sk`, created by `quickstart`) for the first subnet whose join carries it, subnet A in the devnet, and a join-ue to any other subnet generates that subnet's EOTS key and nonce seed as `eots.<txid20>.sk` and `eots.<txid20>.seed` in the key directory. All of them survive restarts until `make local-delete-data`. Next to each EOTS key, the database `<key file>.votes.db` holds the votes signed with it.
+An EOTS key joins once across all subnets. Each validator has one provider (port 3030 + n - 1, environment `~/.ipc/validator<n>/.env`, key directory `~/.ipc/validator<n>`), which serves every subnet the validator joins, subnets A and B in the devnet. It holds one validator key per subnet in `validator_keys.json`, and one EOTS key and nonce seed per subnet as `eots.<txid20>.sk` and `eots.<txid20>.seed`, all imported with `ipc-cli wallet import`. All of them survive restarts until `make local-delete-data`. Next to each EOTS key, the database `<key file>.votes.db` holds the votes signed with it.
 
 `ipc-cli` sends every request for a child of `/b4` to the provider of the `/b4` entry of its config file, so `~/.ipc/validator<n>/config.toml` serves subnets A and B.
 

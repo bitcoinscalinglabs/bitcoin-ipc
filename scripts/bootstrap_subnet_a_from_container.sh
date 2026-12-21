@@ -163,6 +163,12 @@ JSON
     # The provider signs the join with the validator key of the subnet, imported from the key file
     ipc-cli --config-path "/root/.ipc/${name}/config.toml" wallet import --wallet-type btc --subnet "$SUBNET_ID" \
       --path "/root/.ipc/${name}/validator.sk" || { echo "Error: import of the validator key (${name}) failed" >&2; exit 1; }
+    # The validator makes the EOTS key and nonce seed of the subnet and gives them to its provider
+    local eots="/root/.ipc/${name}/${SUBNET_ID##*/}.eots"
+    ipc-cli --config-path "/root/.ipc/${name}/config.toml" wallet new --wallet-type eots \
+      --path "${eots}.sk" --nonce-seed-path "${eots}.seed" || { echo "Error: EOTS key generation (${name}) failed" >&2; exit 1; }
+    ipc-cli --config-path "/root/.ipc/${name}/config.toml" wallet import --wallet-type eots --subnet "$SUBNET_ID" \
+      --path "${eots}.sk" --nonce-seed-path "${eots}.seed" || { echo "Error: import of the EOTS key (${name}) failed" >&2; exit 1; }
     echo "Calling joinsubnet (join-ue) for ${name}..."
     # Captured before jq so that a failed join stops the script (rpc_post_raw_or_die prints the error to stderr)
     local out
