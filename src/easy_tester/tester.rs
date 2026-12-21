@@ -32,6 +32,39 @@ pub trait Tester {
         raw: bool,
     ) -> Result<(), EasyTesterError>;
 
+    /// The provider's join-ue for `epochs` epochs; a refusal is logged, not fatal
+    fn exec_provider_join_ue(
+        &mut self,
+        _height: u64,
+        _subnet_name: &str,
+        _validator_name: &str,
+        _collateral_sats: u64,
+        _epochs: u32,
+    ) -> Result<(), EasyTesterError> {
+        Err(EasyTesterError::runtime(
+            "join with epochs is not supported by this tester",
+        ))
+    }
+
+    /// The provider of `provider` imports the validator key of `validator` for the subnet
+    fn exec_import_key(
+        &mut self,
+        _height: u64,
+        _subnet_name: &str,
+        _provider: &str,
+        _validator: &str,
+    ) -> Result<(), EasyTesterError> {
+        Err(EasyTesterError::runtime(
+            "import-key is not supported by this tester",
+        ))
+    }
+
+    fn exec_restart(&mut self, _height: u64, _validator_name: &str) -> Result<(), EasyTesterError> {
+        Err(EasyTesterError::runtime(
+            "restart is not supported by this tester",
+        ))
+    }
+
     /// The joins of one `join-ue` line go in one reveal transaction, in order, rebuilt in `shape`
     fn exec_join_ue(
         &mut self,

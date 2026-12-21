@@ -1,0 +1,75 @@
+# One provider with a different validator key per subnet: join-ue signed with each subnet's key, EOTS keys kept across a restart, unstake-ue to each backup address, a join refused for a subnet without a key.
+
+setup
+
+validator1
+validator2
+
+subnet1
+whitelist validator1
+min 1
+
+subnet2
+whitelist validator2
+min 1
+
+subnet3
+whitelist validator1
+min 1
+no_keys
+
+scenario
+
+# the provider of validator1 holds the key of validator1 for subnet1 and the key of validator2
+# for subnet2, and no key for subnet3
+block 105
+create subnet1
+create subnet2
+create subnet3
+import-key subnet2 validator1 validator2
+
+# both joins by the provider of validator1 bootstrap their subnets; the timeout is 107 + 4 · 10 = 147
+block 107
+join subnet1 validator1 100_000 epochs 1
+join subnet2 validator2 100_000 epochs 1
+join subnet3 validator1 100_000 epochs 1
+
+block 109
+read ue_collaterals subnet1
+expect result.count = 1
+expect result.validator1.count = 1
+expect result.validator1.timeout = 147
+read ue_collaterals subnet2
+expect result.count = 1
+expect result.validator2.count = 1
+read ue_collaterals subnet3
+expect result.count = 0
+read eots_key subnet1 validator1
+expect result.files = true
+expect result.vote = true
+read eots_key subnet2 validator2
+expect result.files = true
+expect result.vote = true
+
+restart validator1
+
+block 111
+read eots_key subnet1 validator1
+expect result.files = true
+expect result.vote = true
+read eots_key subnet2 validator2
+expect result.files = true
+expect result.vote = true
+
+# at tip 147 = T the exits are accepted; block 148 mines them
+block 148
+unstake-ue subnet1 validator1
+unstake-ue subnet2 validator2
+
+block 150
+read ue_collaterals subnet1
+expect result.validator1.spent = true
+expect result.validator1.backup_utxos = 1
+read ue_collaterals subnet2
+expect result.validator2.spent = true
+expect result.validator2.backup_utxos = 1

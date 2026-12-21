@@ -26,6 +26,8 @@ pub struct SubnetSpec {
     pub whitelist_pubkeys: Vec<XOnlyPublicKey>,
     /// `K`, the epoch length in Bitcoin blocks
     pub epoch_length: u64,
+    /// No provider gets a validator key for the subnet at `create`
+    pub no_keys: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +116,8 @@ pub enum OutputDb {
     Withdrawals,
     /// `read subnet_state <subnet>`: activation, epoch and `H_0`
     SubnetState,
+    /// `read eots_key <subnet> <validator>`: the EOTS key of the subnet in the validator's provider
+    EotsKey,
 }
 
 /// One join of a `join-ue` line: the collateral matures at `timeout`. `subnet_name` is set
@@ -137,12 +141,14 @@ pub enum ScenarioCommand {
         subnet_name: String,
         shape: RevealShape,
     },
-    /// `raw`: the transaction is hand-built and submitted without the provider
+    /// `raw`: the transaction is hand-built and submitted without the provider. `epochs`: the
+    /// provider's join-ue for that many epochs
     Join {
         subnet_name: String,
         validator_name: String,
         collateral_sats: u64,
         raw: bool,
+        epochs: Option<u32>,
     },
     /// Join under the unilateral-exit script; several joins go in one reveal, in order
     JoinUe {
@@ -162,6 +168,16 @@ pub enum ScenarioCommand {
         validator_name: String,
         amount_sats: u64,
         raw: bool,
+    },
+    /// The provider of `provider` imports the validator key of `validator` for the subnet
+    ImportKey {
+        subnet_name: String,
+        provider: String,
+        validator: String,
+    },
+    /// Stop the validator's provider and start it again
+    Restart {
+        validator_name: String,
     },
     /// Spend the validator's matured unilateral-exit collaterals to its backup address
     UnstakeUe {

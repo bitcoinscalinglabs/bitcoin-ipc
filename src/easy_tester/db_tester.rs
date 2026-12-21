@@ -1494,6 +1494,11 @@ impl Tester for DbTester {
                     "read token_metadata is not supported by DbTester",
                 ));
             }
+            OutputDb::EotsKey => {
+                return Err(EasyTesterError::runtime(
+                    "read eots_key is not supported by DbTester",
+                ));
+            }
         }
 
         Ok(())

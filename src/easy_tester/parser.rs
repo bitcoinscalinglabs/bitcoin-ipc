@@ -30,6 +30,7 @@ enum SetupBuilder {
         whitelist_names: Option<Vec<String>>,
         min_validators: Option<u16>,
         epoch_length: Option<u64>,
+        no_keys: bool,
     },
 }
 
@@ -72,6 +73,7 @@ impl SetupBuilder {
                 whitelist_names,
                 min_validators,
                 epoch_length,
+                no_keys,
             } => {
                 if setup.subnets.contains_key(&name) {
                     return Err(EasyTesterError::parse(
@@ -167,6 +169,7 @@ impl SetupBuilder {
                         whitelist_names,
                         whitelist_pubkeys,
                         epoch_length: epoch_length.unwrap_or(DEFAULT_EPOCH_LENGTH),
+                        no_keys,
                     },
                 );
                 Ok(())
@@ -263,6 +266,7 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                             whitelist_names: None,
                             min_validators: None,
                             epoch_length: None,
+                            no_keys: false,
                         });
                     }
                     continue;
@@ -294,8 +298,10 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                         whitelist_names,
                         min_validators,
                         epoch_length,
+                        no_keys,
                         ..
                     } => match tokens[0] {
+                        "no_keys" if tokens.len() == 1 => *no_keys = true,
                         "whitelist" => {
                             if tokens.len() < 2 {
                                 return Err(EasyTesterError::parse(
@@ -397,14 +403,25 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                     });
                 }
                 "join" => {
-                    let (tokens, raw) = split_raw(&tokens).map_err(|e| {
+                    let (tokens, epochs) = match tokens.as_slice() {
+                        [rest @ .., "epochs", n] => {
+                            let n = parse_u64_allow_underscores(n)
+                                .and_then(|n| u32::try_from(n).map_err(|e| e.to_string()))
+                                .map_err(|e| {
+                                    EasyTesterError::parse(path.clone(), line_no, e, original_line)
+                                })?;
+                            (rest, Some(n))
+                        }
+                        all => (all, None),
+                    };
+                    let (tokens, raw) = split_raw(tokens).map_err(|e| {
                         EasyTesterError::parse(path.clone(), line_no, e, original_line)
                     })?;
-                    if tokens.len() != 4 {
+                    if tokens.len() != 4 || (raw && epochs.is_some()) {
                         return Err(EasyTesterError::parse(
                             path.clone(),
                             line_no,
-                            "join syntax: join <subnetName> <validatorName> <collateralSats> [@raw]",
+                            "join syntax: join <subnetName> <validatorName> <collateralSats> [@raw | epochs <n>]",
                             original_line,
                         ));
                     }
@@ -419,6 +436,7 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                             validator_name: tokens[2].to_string(),
                             collateral_sats,
                             raw,
+                            epochs,
                         },
                     });
                 }
@@ -518,6 +536,42 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                             validator_name: tokens[2].to_string(),
                             amount_sats,
                             raw,
+                        },
+                    });
+                }
+                "import-key" => {
+                    if tokens.len() != 4 {
+                        return Err(EasyTesterError::parse(
+                            path.clone(),
+                            line_no,
+                            "import-key syntax: import-key <subnetName> <providerValidatorName> <validatorName>",
+                            original_line,
+                        ));
+                    }
+                    scenario_entries.push(ScenarioEntry {
+                        line_no,
+                        text: original_line.to_string(),
+                        cmd: ScenarioCommand::ImportKey {
+                            subnet_name: tokens[1].to_string(),
+                            provider: tokens[2].to_string(),
+                            validator: tokens[3].to_string(),
+                        },
+                    });
+                }
+                "restart" => {
+                    if tokens.len() != 2 {
+                        return Err(EasyTesterError::parse(
+                            path.clone(),
+                            line_no,
+                            "restart syntax: restart <validatorName>",
+                            original_line,
+                        ));
+                    }
+                    scenario_entries.push(ScenarioEntry {
+                        line_no,
+                        text: original_line.to_string(),
+                        cmd: ScenarioCommand::Restart {
+                            validator_name: tokens[1].to_string(),
                         },
                     });
                 }
@@ -1167,6 +1221,48 @@ fn validate_scenario(
                     ));
                 }
             }
+            ScenarioCommand::ImportKey {
+                subnet_name,
+                provider,
+                validator,
+            } => {
+                if !block_set {
+                    return Err(EasyTesterError::parse(
+                        path,
+                        entry.line_no,
+                        "must set 'block <height>' before actions",
+                        &entry.text,
+                    ));
+                }
+                if !created_subnets.contains(subnet_name) {
+                    return Err(EasyTesterError::parse(
+                        path,
+                        entry.line_no,
+                        format!("subnet '{subnet_name}' must be created before import-key"),
+                        &entry.text,
+                    ));
+                }
+                for name in [provider, validator] {
+                    if !setup.validators.contains_key(name) {
+                        return Err(EasyTesterError::parse(
+                            path,
+                            entry.line_no,
+                            format!("validator '{name}' was not declared in setup"),
+                            &entry.text,
+                        ));
+                    }
+                }
+            }
+            ScenarioCommand::Restart { validator_name } => {
+                if !setup.validators.contains_key(validator_name) {
+                    return Err(EasyTesterError::parse(
+                        path,
+                        entry.line_no,
+                        format!("validator '{validator_name}' was not declared in setup"),
+                        &entry.text,
+                    ));
+                }
+            }
             ScenarioCommand::Wait { .. } => {}
             ScenarioCommand::Deposit { amount_sats, .. } => {
                 if *amount_sats == 0 {
@@ -1293,6 +1389,7 @@ fn validate_scenario(
                     | OutputDb::UeCollaterals
                     | OutputDb::Withdrawals
                     | OutputDb::SubnetState
+                    | OutputDb::EotsKey
                     | OutputDb::RewardCandidates => {
                         let subnet_arg_index = if *db == OutputDb::RewardCandidates {
                             1
@@ -1375,6 +1472,7 @@ fn validate_scenario(
                         | Some(OutputDb::Withdrawals)
                         | Some(OutputDb::SubnetGenesis)
                         | Some(OutputDb::SubnetState)
+                        | Some(OutputDb::EotsKey)
                 );
                 if !valid_precursor {
                     return Err(EasyTesterError::parse(
@@ -1515,6 +1613,7 @@ fn parse_output_db(s: &str) -> Result<OutputDb, String> {
         "ue_collaterals" => Ok(OutputDb::UeCollaterals),
         "withdrawals" => Ok(OutputDb::Withdrawals),
         "subnet_state" => Ok(OutputDb::SubnetState),
+        "eots_key" => Ok(OutputDb::EotsKey),
         _ => Err(format!("unknown output db '{s}'")),
     }
 }
@@ -1602,6 +1701,11 @@ fn validate_output_args(
         OutputDb::UeCollaterals | OutputDb::Withdrawals | OutputDb::SubnetState => {
             if args.len() != 1 {
                 return Err(err("expected: read <db> <subnetName>"));
+            }
+        }
+        OutputDb::EotsKey => {
+            if args.len() != 2 {
+                return Err(err("expected: read eots_key <subnetName> <validatorName>"));
             }
         }
     }

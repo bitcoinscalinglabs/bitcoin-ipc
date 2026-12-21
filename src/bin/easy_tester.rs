@@ -160,15 +160,38 @@ fn run_scenario<T: Tester>(
                 validator_name,
                 collateral_sats,
                 raw,
+                epochs,
             } => {
-                tester
-                    .exec_join_subnet(
+                match epochs {
+                    Some(epochs) => tester.exec_provider_join_ue(
+                        working_height,
+                        &subnet_name,
+                        &validator_name,
+                        collateral_sats,
+                        epochs,
+                    ),
+                    None => tester.exec_join_subnet(
                         working_height,
                         &subnet_name,
                         &validator_name,
                         collateral_sats,
                         raw,
-                    )
+                    ),
+                }
+                .map_err(annotate)?;
+            }
+            ScenarioCommand::ImportKey {
+                subnet_name,
+                provider,
+                validator,
+            } => {
+                tester
+                    .exec_import_key(working_height, &subnet_name, &provider, &validator)
+                    .map_err(annotate)?;
+            }
+            ScenarioCommand::Restart { validator_name } => {
+                tester
+                    .exec_restart(working_height, &validator_name)
                     .map_err(annotate)?;
             }
             ScenarioCommand::JoinUe {

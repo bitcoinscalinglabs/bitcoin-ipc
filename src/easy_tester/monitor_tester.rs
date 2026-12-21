@@ -1,14 +1,18 @@
 use std::{
     collections::HashMap,
-    fs::File,
+    fs::{File, OpenOptions},
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use bitcoin::{hashes::sha256, key::Secp256k1, Transaction};
+use bitcoin::{
+    hashes::{sha256, Hash},
+    key::Secp256k1,
+    Transaction,
+};
 use bitcoincore_rpc::{Auth, Client};
 use log::{info, warn};
 use tempfile::TempDir;
@@ -259,14 +263,11 @@ fn write_hex32(
 
 // ── helper: write .env file ───────────────────────────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 fn write_env(
     path: &std::path::Path,
     provider_port: u16,
     db_url: &str,
     key_dir: &str,
-    eots_sk_path: &str,
-    eots_seed_path: &str,
     activation_height: Option<u64>,
     snapshot_length: Option<u64>,
     log_level: Option<&str>,
@@ -278,8 +279,6 @@ fn write_env(
          RPC_URL=http://127.0.0.1:{BITCOIND_RPC_PORT}\n\
          WALLET_NAME={WALLET_NAME}\n\
          VALIDATOR_KEY_DIR={key_dir}\n\
-         EOTS_SK_PATH={eots_sk_path}\n\
-         EOTS_SEED_PATH={eots_seed_path}\n\
          DATABASE_URL={db_url}\n\
          PROVIDER_PORT={provider_port}\n\
          PROVIDER_AUTH_TOKEN={AUTH_TOKEN}\n\
@@ -295,6 +294,18 @@ fn write_env(
     std::fs::write(path, content)
         .map_err(|e| EasyTesterError::runtime(format!("failed to write .env: {e}")))?;
     Ok(())
+}
+
+// ── helper: start a provider ──────────────────────────────────────────────────
+
+fn spawn_provider(provider_bin: &Path, env_path: &Path, log: File) -> std::io::Result<Child> {
+    Command::new(provider_bin)
+        .args(["--env", env_path.to_str().unwrap()])
+        .env_remove("ACTIVATION_HEIGHT")
+        .env_remove("SNAPSHOT_LENGTH")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .spawn()
 }
 
 // ── helper: compile monitor + provider ───────────────────────────────────────
@@ -361,6 +372,8 @@ struct JoinSubnetLocalRequest {
     ip: std::net::SocketAddr,
     backup_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     pubkey: bitcoin::XOnlyPublicKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epochs: Option<u32>,
 }
 
 #[derive(serde::Serialize)]
@@ -458,8 +471,10 @@ pub struct MonitorTester {
     validator_provider_urls: HashMap<String, String>,
     bitcoind_pid: u32,
     monitor_pid: u32,
-    /// PIDs of all provider processes (one per validator).
-    provider_pids: Vec<u32>,
+    /// Validator name → its provider process.
+    providers: HashMap<String, Child>,
+    /// (subnet, validator) → the validator whose provider holds the key, set by `import-key`
+    key_providers: HashMap<(String, String), String>,
     tmpdir: TempDir,
     current_block: u64,
     /// Subnet name → SubnetId
@@ -495,8 +510,8 @@ impl MonitorTester {
             tmpdir: TempDir,
             bitcoind_pid: u32,
             monitor_pid: u32,
-            /// One (validator_name, pid, port) per validator.
-            providers: Vec<(String, u32, u16)>,
+            /// One (validator_name, process, port) per validator.
+            providers: Vec<(String, Child, u16)>,
             all_sk_hex: HashMap<String, String>,
             db_url: String,
         }
@@ -583,12 +598,6 @@ impl MonitorTester {
             let mut all_sk_hex = HashMap::new();
             for (name, v) in &setup.validators {
                 write_validator_sk(&datadir, name, &v.secret_key)?;
-                write_validator_sk(&datadir, &format!("{name}.eots"), &v.eots_secret_key)?;
-                write_hex32(
-                    &datadir,
-                    &format!("{name}.eots.seed"),
-                    v.eots_seed.as_bytes(),
-                )?;
                 all_sk_hex.insert(name.clone(), hex::encode(v.secret_key.secret_bytes()));
             }
 
@@ -604,8 +613,6 @@ impl MonitorTester {
                 &monitor_env_path,
                 monitor_port,
                 db_url_str,
-                "",
-                "",
                 "",
                 activation_height,
                 snapshot_length,
@@ -652,48 +659,30 @@ impl MonitorTester {
             let mut sorted_validators: Vec<&String> = setup.validators.keys().collect();
             sorted_validators.sort();
 
-            let mut providers: Vec<(String, u32, u16)> = Vec::new();
-            let mut provider_children: Vec<Child> = Vec::new();
+            let mut providers: Vec<(String, Child, u16)> = Vec::new();
             for name in &sorted_validators {
                 let port = free_port();
                 let key_dir = datadir.join(format!("{name}.keys"));
-                let eots_sk_path = datadir.join(format!("{name}.eots.sk"));
-                let eots_seed_path = datadir.join(format!("{name}.eots.seed"));
                 let env_path = datadir.join(format!("provider-{name}.env"));
                 write_env(
                     &env_path,
                     port,
                     db_url_str,
                     key_dir.to_str().unwrap_or("/tmp/validator.keys"),
-                    eots_sk_path.to_str().unwrap_or("/tmp/validator.eots.sk"),
-                    eots_seed_path
-                        .to_str()
-                        .unwrap_or("/tmp/validator.eots.seed"),
                     activation_height,
                     snapshot_length,
                     provider_log_level.as_deref(),
                 )?;
                 let prov_log = open_log(&format!("provider-{name}.log"))?;
-                let child = Command::new(&provider_bin)
-                    .args(["--env", env_path.to_str().unwrap()])
-                    .env_remove("ACTIVATION_HEIGHT")
-                    .env_remove("SNAPSHOT_LENGTH")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::from(prov_log))
-                    .spawn()
-                    .map_err(|e| {
-                        EasyTesterError::runtime(format!(
-                            "failed to spawn provider for {name}: {e}"
-                        ))
-                    })?;
-                let pid = child.id();
-                guard.track(pid);
-                providers.push(((*name).clone(), pid, port));
-                provider_children.push(child);
+                let child = spawn_provider(&provider_bin, &env_path, prov_log).map_err(|e| {
+                    EasyTesterError::runtime(format!("failed to spawn provider for {name}: {e}"))
+                })?;
+                guard.track(child.id());
+                providers.push(((*name).clone(), child, port));
             }
 
             // 11. Poll until every provider responds to HTTP.
-            for ((name, _pid, port), child) in providers.iter().zip(&mut provider_children) {
+            for (name, child, port) in &mut providers {
                 wait_for_provider_http(child, *port, AUTH_TOKEN, PROVIDER_READY_TIMEOUT_SECS)
                     .map_err(|e| {
                         EasyTesterError::runtime(format!(
@@ -717,10 +706,8 @@ impl MonitorTester {
         })?;
 
         let mut validator_provider_urls = HashMap::new();
-        let mut provider_pids = Vec::new();
-        for (name, pid, port) in &started.providers {
+        for (name, _, port) in &started.providers {
             validator_provider_urls.insert(name.clone(), format!("http://127.0.0.1:{port}/api"));
-            provider_pids.push(*pid);
         }
         let default_provider_url = validator_provider_urls
             .get(&started.providers[0].0)
@@ -730,7 +717,7 @@ impl MonitorTester {
         let pids_str: Vec<String> = started
             .providers
             .iter()
-            .map(|(n, pid, _)| format!("{n}={pid}"))
+            .map(|(n, child, _)| format!("{n}={}", child.id()))
             .collect();
         eprintln!(
             "MonitorTester ready (bitcoind={} monitor={} providers=[{}]). Logs: {LOG_DIR}/",
@@ -745,7 +732,12 @@ impl MonitorTester {
             validator_provider_urls,
             bitcoind_pid: started.bitcoind_pid,
             monitor_pid: started.monitor_pid,
-            provider_pids,
+            providers: started
+                .providers
+                .into_iter()
+                .map(|(name, child, _)| (name, child))
+                .collect(),
+            key_providers: HashMap::new(),
             tmpdir: started.tmpdir,
             current_block: 101,
             created_subnets: HashMap::new(),
@@ -876,14 +868,25 @@ impl MonitorTester {
             })
     }
 
-    /// Gives each validator's provider its validator key for `subnet_id`.
-    fn import_validator_keys(&self, subnet_id: SubnetId) -> Result<(), EasyTesterError> {
-        for name in self.validator_provider_urls.keys() {
-            let path = self.tmpdir.path().join(format!("{name}.sk"));
-            let params = serde_json::json!({ "subnet_id": subnet_id, "path": path });
-            let _: serde_json::Value = self.rpc_call_as(name, "importvalidatorkey", params)?;
-        }
+    /// The provider of `provider` imports the key file of `validator` for `subnet_id`.
+    fn import_validator_key(
+        &self,
+        provider: &str,
+        subnet_id: SubnetId,
+        validator: &str,
+    ) -> Result<(), EasyTesterError> {
+        let path = self.tmpdir.path().join(format!("{validator}.sk"));
+        let params = serde_json::json!({ "subnet_id": subnet_id, "path": path });
+        let _: serde_json::Value = self.rpc_call_as(provider, "importvalidatorkey", params)?;
         Ok(())
+    }
+
+    /// The validator whose provider holds `validator_name`'s key for the subnet: its own, unless
+    /// `import-key` gave the key to another provider.
+    fn provider_of<'a>(&'a self, subnet_name: &str, validator_name: &'a str) -> &'a str {
+        self.key_providers
+            .get(&(subnet_name.to_string(), validator_name.to_string()))
+            .map_or(validator_name, String::as_str)
     }
 
     fn resolve_validator(&self, validator_name: &str) -> Result<&ValidatorSpec, EasyTesterError> {
@@ -933,9 +936,9 @@ impl MonitorTester {
         Resp: serde::de::DeserializeOwned,
     {
         // Check that at least one provider is still alive.
-        let any_alive = self.provider_pids.iter().any(|pid| {
+        let any_alive = self.providers.values().any(|child| {
             Command::new("kill")
-                .args(["-0", &pid.to_string()])
+                .args(["-0", &child.id().to_string()])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
@@ -1270,8 +1273,8 @@ fn random_sha256() -> sha256::Hash {
 
 impl Drop for MonitorTester {
     fn drop(&mut self) {
-        for &pid in &self.provider_pids {
-            kill_pid(pid);
+        for child in self.providers.values() {
+            kill_pid(child.id());
         }
         kill_pid(self.monitor_pid);
         // Ask bitcoind to stop gracefully, then force-kill
@@ -1351,7 +1354,13 @@ impl Tester for MonitorTester {
             "Created subnet '{}' => {} ({shape})",
             subnet_name, subnet_id
         );
-        self.import_validator_keys(subnet_id)
+        if spec.no_keys {
+            return Ok(());
+        }
+        for name in self.validator_provider_urls.keys() {
+            self.import_validator_key(name, subnet_id, name)?;
+        }
+        Ok(())
     }
 
     fn exec_join_subnet(
@@ -1391,6 +1400,7 @@ impl Tester for MonitorTester {
             ip: v.default_ip,
             backup_address: v.default_backup_address.clone(),
             pubkey: v.pubkey,
+            epochs: None,
         };
 
         let _: serde_json::Value = self.rpc_call_as(validator_name, "joinsubnet", req)?;
@@ -1399,6 +1409,91 @@ impl Tester for MonitorTester {
             "Joined validator '{}' to subnet '{}'",
             validator_name, subnet_name
         );
+        Ok(())
+    }
+
+    fn exec_provider_join_ue(
+        &mut self,
+        _height: u64,
+        subnet_name: &str,
+        validator_name: &str,
+        collateral_sats: u64,
+        epochs: u32,
+    ) -> Result<(), EasyTesterError> {
+        let v = self.resolve_validator(validator_name)?;
+        let req = JoinSubnetLocalRequest {
+            subnet_id: self.resolve_subnet_id(subnet_name)?,
+            collateral: bitcoin::Amount::from_sat(collateral_sats),
+            ip: v.default_ip,
+            backup_address: v.default_backup_address.clone(),
+            pubkey: v.pubkey,
+            epochs: Some(epochs),
+        };
+        let provider = self.provider_of(subnet_name, validator_name);
+        match self.rpc_call_as::<_, serde_json::Value>(provider, "joinsubnet", req) {
+            Ok(resp) => info!(
+                "Join-ue of '{validator_name}' to subnet '{subnet_name}' for {epochs} epochs by the provider of '{provider}': {resp}"
+            ),
+            Err(e) => warn!(
+                "Join-ue of '{validator_name}' to subnet '{subnet_name}' refused by the provider of '{provider}': {e}"
+            ),
+        }
+        Ok(())
+    }
+
+    fn exec_import_key(
+        &mut self,
+        _height: u64,
+        subnet_name: &str,
+        provider: &str,
+        validator: &str,
+    ) -> Result<(), EasyTesterError> {
+        let subnet_id = self.resolve_subnet_id(subnet_name)?;
+        self.import_validator_key(provider, subnet_id, validator)?;
+        self.key_providers.insert(
+            (subnet_name.to_string(), validator.to_string()),
+            provider.to_string(),
+        );
+        info!("The provider of '{provider}' holds the key of '{validator}' for subnet '{subnet_name}'");
+        Ok(())
+    }
+
+    /// Kills the provider and starts it again with the same environment file and key directory.
+    fn exec_restart(&mut self, _height: u64, validator_name: &str) -> Result<(), EasyTesterError> {
+        let err = |e: &dyn std::fmt::Display| {
+            EasyTesterError::runtime(format!(
+                "restart of the provider of '{validator_name}': {e}"
+            ))
+        };
+        let mut child = self
+            .providers
+            .remove(validator_name)
+            .ok_or_else(|| err(&"no provider"))?;
+        child.kill().map_err(|e| err(&e))?;
+        child.wait().map_err(|e| err(&e))?;
+        let provider_bin =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/provider");
+        let env_path = self
+            .tmpdir
+            .path()
+            .join(format!("provider-{validator_name}.env"));
+        let log = OpenOptions::new()
+            .append(true)
+            .open(self.log_dir.join(format!("provider-{validator_name}.log")))
+            .map_err(|e| err(&e))?;
+        let mut child = spawn_provider(&provider_bin, &env_path, log).map_err(|e| err(&e))?;
+        let url = &self.validator_provider_urls[validator_name];
+        let port = url
+            .trim_end_matches("/api")
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(|| err(&format!("no port in {url}")))?;
+        let ready =
+            wait_for_provider_http(&mut child, port, AUTH_TOKEN, PROVIDER_READY_TIMEOUT_SECS);
+        self.providers.insert(validator_name.to_string(), child);
+        ready.map_err(|e| err(&e))?;
+        info!("Restarted the provider of '{validator_name}'");
         Ok(())
     }
 
@@ -1643,7 +1738,8 @@ impl Tester for MonitorTester {
     ) -> Result<(), EasyTesterError> {
         let subnet_id = self.resolve_subnet_id(subnet_name)?;
         let params = serde_json::json!({ "subnet_id": subnet_id });
-        match self.rpc_call_as::<_, serde_json::Value>(validator_name, "unstakeue", params) {
+        let provider = self.provider_of(subnet_name, validator_name);
+        match self.rpc_call_as::<_, serde_json::Value>(provider, "unstakeue", params) {
             Ok(resp) => info!(
                 "UnstakeUe: validator '{}' spent its collateral in subnet '{}': {}",
                 validator_name, subnet_name, resp
@@ -1889,7 +1985,34 @@ impl Tester for MonitorTester {
                         args.len() == 2,
                     )?,
                     OutputDb::UeCollaterals => {
-                        ue_reads::read_ue_collaterals(&monitor_db, subnet_id, subnet_name, &names)?
+                        let mut read = ue_reads::read_ue_collaterals(
+                            &monitor_db,
+                            subnet_id,
+                            subnet_name,
+                            &names,
+                        )?;
+                        // the outputs that pay each validator's backup address
+                        let rpc = self.wallet_client()?;
+                        for v in self.setup.validators.values() {
+                            if !read.fields.contains_key(&format!("{}.count", v.name)) {
+                                continue;
+                            }
+                            let address = v.default_backup_address.clone().assume_checked();
+                            let scan: serde_json::Value = bitcoincore_rpc::RpcApi::call(
+                                &rpc,
+                                "scantxoutset",
+                                &[
+                                    "start".into(),
+                                    serde_json::json!([format!("addr({address})")]),
+                                ],
+                            )
+                            .map_err(|e| EasyTesterError::runtime(format!("scantxoutset: {e}")))?;
+                            let count = scan["unspents"].as_array().map_or(0, Vec::len);
+                            println!("  {}.backup_utxos = {count}", v.name);
+                            read.fields
+                                .insert(format!("{}.backup_utxos", v.name), count.to_string());
+                        }
+                        read
                     }
                     _ => ue_reads::read_pending_withdraw_changes(
                         &monitor_db,
@@ -1981,6 +2104,48 @@ impl Tester for MonitorTester {
                     subnet_id,
                     subnet_name,
                 )?);
+            }
+
+            OutputDb::EotsKey => {
+                let (subnet_name, validator_name) = (&args[0], &args[1]);
+                let subnet_id = self.resolve_subnet_id(subnet_name)?;
+                let pubkey = self.resolve_validator(validator_name)?.pubkey;
+                let provider = self.provider_of(subnet_name, validator_name);
+                let key_dir = self.tmpdir.path().join(format!("{provider}.keys"));
+                let files = ["sk", "seed"].iter().all(|ext| {
+                    crate::provider::eots_keys::subnet_file(&key_dir, subnet_id, ext).exists()
+                });
+                let joined = self
+                    .open_db()?
+                    .get_ue_collaterals(subnet_id)
+                    .map_err(|e| EasyTesterError::runtime(format!("db read failed: {e}")))?
+                    .into_iter()
+                    .find(|r| r.pubkey == pubkey)
+                    .map(|r| r.pk_eots);
+                // a vote for a subnet block at the current Bitcoin height, a height not signed before
+                let params = serde_json::json!({
+                    "subnet_id": subnet_id,
+                    "height": self.current_block,
+                    "block_hash": hex::encode(random_sha256().to_byte_array()),
+                });
+                let vote = match self.rpc_call_as::<_, serde_json::Value>(
+                    provider,
+                    "signeotsvote",
+                    params,
+                ) {
+                    Ok(vote) => joined.is_some_and(|pk| vote["pk_eots"] == pk.to_string()),
+                    Err(e) => {
+                        warn!("signeotsvote for subnet '{subnet_name}' refused: {e}");
+                        false
+                    }
+                };
+                let what = format!("eots_key {subnet_name} {validator_name}");
+                let fields = [("files", files), ("vote", vote)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                ue_reads::print_read(&what, &fields);
+                self.last_ue = Some(UeRead { what, fields });
             }
 
             OutputDb::SubnetState => {

@@ -205,7 +205,7 @@ pub fn read_pending_withdraw_changes<D: DatabaseCore>(
     Ok(UeRead { what, fields })
 }
 
-fn print_read(what: &str, fields: &BTreeMap<String, String>) {
+pub(super) fn print_read(what: &str, fields: &BTreeMap<String, String>) {
     println!("OUTPUT read {what}");
     for (k, v) in fields {
         println!("  {k} = {v}");
