@@ -2139,8 +2139,7 @@ proptest! {
             is_kill_checkpoint: false,
             is_rotation_checkpoint: rotation,
         };
-        let fee_rate = bitcoin::FeeRate::from_sat_per_vb(10).unwrap();
-        let metadata = msg.make_metadata_tx_out(fee_rate);
+        let metadata = msg.make_metadata_tx_out();
         prop_assert_eq!(
             IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&metadata).unwrap(),
             (0, 0, 0, false)
@@ -3932,9 +3931,8 @@ fn test_etx_only_checkpoint_has_batch_transfer() {
 #[test]
 fn test_mixed_checkpoint_markers() {
     let checkpoint_msg = create_test_checkpoint_msg_with_etr_etx();
-    let fee_rate = bitcoin::FeeRate::from_sat_per_vb(10).unwrap();
 
-    let metadata_tx_out = checkpoint_msg.make_metadata_tx_out(fee_rate);
+    let metadata_tx_out = checkpoint_msg.make_metadata_tx_out();
     let (withdrawal_count, transfer_count, unstake_count, killed) =
         IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&metadata_tx_out)
             .expect("Should extract markers");
@@ -4114,8 +4112,7 @@ fn test_multiple_erc_transfers_to_different_subnets_roundtrip() {
     checkpoint_msg.validate().unwrap();
 
     // Verify markers
-    let fee_rate = bitcoin::FeeRate::from_sat_per_vb(10).unwrap();
-    let metadata_tx_out = checkpoint_msg.make_metadata_tx_out(fee_rate);
+    let metadata_tx_out = checkpoint_msg.make_metadata_tx_out();
     IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&metadata_tx_out).unwrap();
 
     // Verify roundtrip
@@ -5007,7 +5004,7 @@ fn a_checkpoint_has_at_most_255_destination_subnets() {
     msg.validate()
         .expect("255 destination subnets must be valid");
     let (_, batch_count, _, _) = IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(
-        &msg.make_metadata_tx_out(DEFAULT_BTC_FEE_RATE),
+        &msg.make_metadata_tx_out(),
     )
     .unwrap();
     assert_eq!(batch_count, 255);
@@ -5207,8 +5204,8 @@ fn reveals_after_a_later_checkpoint_update_their_own_checkpoint_records() {
 }
 
 /// `tx` with output 0 changed: its data followed by a second push, its data without `OP_RETURN`,
-/// its data in a non-minimal push, and output 0 moved after the last output
-fn with_malformed_output_0(tx: &Transaction) -> [Transaction; 4] {
+/// its data in a non-minimal push, output 0 moved after the last output, and output 0 of 1 sat
+fn with_malformed_output_0(tx: &Transaction) -> [Transaction; 5] {
     use bitcoin::blockdata::script::{Builder, Instruction};
     let data = tx.output[0]
         .script_pubkey
@@ -5247,7 +5244,15 @@ fn with_malformed_output_0(tx: &Transaction) -> [Transaction; 4] {
         tx.output[0].script_pubkey = script_pubkey;
         tx
     });
-    [second_push, no_op_return, nonminimal, outside_output_0]
+    let mut one_sat = tx.clone();
+    one_sat.output[0].value = Amount::from_sat(1);
+    [
+        second_push,
+        no_op_return,
+        nonminimal,
+        outside_output_0,
+        one_sat,
+    ]
 }
 
 /// A saved subnet whose first validator has the key of the returned keypair
@@ -5271,7 +5276,7 @@ fn with_one_input(mut tx: Transaction) -> Transaction {
 }
 
 #[test]
-fn a_fund_message_needs_op_return_and_one_minimal_push_in_output_0() {
+fn a_fund_message_needs_op_return_with_one_minimal_push_and_value_0_in_output_0() {
     set_test_fvm_network();
     let msg = IpcFundSubnetMsg {
         subnet_id: test_utils::generate_subnet_id(),
@@ -5279,7 +5284,7 @@ fn a_fund_message_needs_op_return_and_one_minimal_push_in_output_0() {
         address: alloy_primitives::Address::repeat_byte(7),
     };
     let multisig = test_utils::generate_subnet(2).committee.address_checked();
-    let tx = msg.to_tx(DEFAULT_BTC_FEE_RATE, &multisig).unwrap();
+    let tx = msg.to_tx(&multisig).unwrap();
 
     assert!(IpcFundSubnetMsg::from_tx(&tx).is_ok());
     for malformed in with_malformed_output_0(&tx) {
@@ -5288,7 +5293,7 @@ fn a_fund_message_needs_op_return_and_one_minimal_push_in_output_0() {
 }
 
 #[test]
-fn a_checkpoint_needs_op_return_and_one_minimal_push_in_output_0() {
+fn a_checkpoint_needs_op_return_with_one_minimal_push_and_value_0_in_output_0() {
     set_test_fvm_network();
     let db = create_test_db();
     let source = test_utils::generate_subnet(3);
@@ -5308,7 +5313,24 @@ fn a_checkpoint_needs_op_return_and_one_minimal_push_in_output_0() {
 }
 
 #[test]
-fn a_stake_message_needs_op_return_and_one_minimal_push_in_output_0() {
+fn a_kill_checkpoint_parses_with_a_non_zero_output_0() {
+    set_test_fvm_network();
+    let db = create_test_db();
+    let source = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source]);
+    let mut msg = checkpoint_msg(&source, 7, vec![], vec![]);
+    msg.is_kill_checkpoint = true;
+    msg.change_address = None;
+    let mut tx = checkpoint_tx(&msg, &source);
+    tx.output[0].value = Amount::from_sat(1_000);
+    let txn = db.read_txn().unwrap();
+
+    assert!(IpcCheckpointSubnetMsg::from_checkpoint_tx(&db, &txn, &tx).is_ok());
+    assert!(IpcCheckpointSubnetMsg::extract_markers_from_metadata_tx_out(&tx.output[0]).is_ok());
+}
+
+#[test]
+fn a_stake_message_needs_op_return_with_one_minimal_push_and_value_0_in_output_0() {
     let db = create_test_db();
     let (subnet, keypair) = saved_subnet_with_validator_key(&db);
     let msg = IpcStakeCollateralMsg {
@@ -5316,9 +5338,7 @@ fn a_stake_message_needs_op_return_and_one_minimal_push_in_output_0() {
         amount: Amount::from_sat(5_500_000),
         pubkey: keypair.x_only_public_key().0,
     };
-    let tx = msg
-        .to_tx(DEFAULT_BTC_FEE_RATE, &subnet.committee.address_checked())
-        .unwrap();
+    let tx = msg.to_tx(&subnet.committee.address_checked()).unwrap();
     let txn = db.read_txn().unwrap();
 
     assert!(IpcStakeCollateralMsg::from_tx(&db, &txn, &tx).is_ok());
@@ -5328,7 +5348,7 @@ fn a_stake_message_needs_op_return_and_one_minimal_push_in_output_0() {
 }
 
 #[test]
-fn an_unstake_message_needs_op_return_and_one_minimal_push_in_output_0() {
+fn an_unstake_message_needs_op_return_with_one_minimal_push_and_value_0_in_output_0() {
     let db = create_test_db();
     let (subnet, keypair) = saved_subnet_with_validator_key(&db);
     let msg = IpcUnstakeCollateralMsg {
@@ -5354,7 +5374,7 @@ fn an_unstake_message_needs_op_return_and_one_minimal_push_in_output_0() {
 }
 
 #[test]
-fn a_kill_message_needs_op_return_and_one_minimal_push_in_output_0() {
+fn a_kill_message_needs_op_return_with_one_minimal_push_and_value_0_in_output_0() {
     let db = create_test_db();
     let (subnet, keypair) = saved_subnet_with_validator_key(&db);
     let msg = IpcKillSubnetMsg {

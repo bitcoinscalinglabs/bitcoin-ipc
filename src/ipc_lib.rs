@@ -1287,8 +1287,10 @@ impl IpcFundSubnetMsg {
             return Err(err("Transaction must have at least 2 outputs".into()));
         }
         // Get OP_RETURN data from first output
-        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
-            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
+        let op_return_data = bitcoin_utils::message_op_return_data(&tx.output[0], |_| false)
+            .ok_or_else(|| {
+                err("Output 0 must be OP_RETURN with a single push and value 0".into())
+            })?;
 
         // Check total length matches our expected format
         if op_return_data.len() != Self::DATA_LEN {
@@ -1330,11 +1332,7 @@ impl IpcFundSubnetMsg {
         })
     }
 
-    pub fn to_tx(
-        &self,
-        fee_rate: bitcoin::FeeRate,
-        multisig_address: &bitcoin::Address,
-    ) -> Result<Transaction, IpcLibError> {
+    pub fn to_tx(&self, multisig_address: &bitcoin::Address) -> Result<Transaction, IpcLibError> {
         //
         // Create the first output: op_return with
         // ipc tag, subnet_id (txid) and user's subnet address to fund
@@ -1355,11 +1353,9 @@ impl IpcFundSubnetMsg {
         op_return_data[(Self::FUND_TAG_LEN + SubnetId::INNER_LEN)..].copy_from_slice(&subnet_addr);
 
         // Make op_return script and txout
-        let op_return_script = bitcoin_utils::make_op_return_script(op_return_data);
-        let data_value = op_return_script.minimal_non_dust_custom(fee_rate);
         let data_tx_out = bitcoin::TxOut {
-            value: data_value,
-            script_pubkey: op_return_script,
+            value: Amount::ZERO,
+            script_pubkey: bitcoin_utils::make_op_return_script(op_return_data),
         };
 
         //
@@ -1390,8 +1386,7 @@ impl IpcFundSubnetMsg {
             multisig_address, self.amount
         );
 
-        let fee_rate = get_fee_rate(rpc, None, None);
-        let fund_tx = self.to_tx(fee_rate, multisig_address)?;
+        let fund_tx = self.to_tx(multisig_address)?;
 
         // Construct, fund and sign the transaction
         let fund_tx = crate::wallet::fund_tx(rpc, fund_tx, None)?;
@@ -1841,7 +1836,7 @@ impl IpcCheckpointSubnetMsg {
         })
     }
 
-    pub(crate) fn make_metadata_tx_out(&self, fee_rate: bitcoin::FeeRate) -> bitcoin::TxOut {
+    pub(crate) fn make_metadata_tx_out(&self) -> bitcoin::TxOut {
         let mut op_return_data = [0u8; Self::DATA_LEN];
 
         // Copy tag
@@ -1876,15 +1871,16 @@ impl IpcCheckpointSubnetMsg {
         let push_bytes: &bitcoin::script::PushBytes =
             (&op_return_data[..]).try_into().expect("the size is okay");
 
-        let op_return_script = bitcoin_utils::make_op_return_script(push_bytes);
-        let op_return_value = op_return_script
-            .minimal_non_dust_custom(fee_rate)
-            .max(op_return_script.minimal_non_dust());
-
         bitcoin::TxOut {
-            value: op_return_value,
-            script_pubkey: op_return_script,
+            value: Amount::ZERO,
+            script_pubkey: bitcoin_utils::make_op_return_script(push_bytes),
         }
+    }
+
+    /// Whether the checkpoint with OP_RETURN data `data` burns the value of its output 0
+    fn burns_value(data: &[u8]) -> bool {
+        data.get(Self::FLAGS_OFFSET)
+            .is_some_and(|flags| flags & Self::FLAG_KILL != 0)
     }
 
     pub fn extract_markers_from_metadata_tx_out(
@@ -1893,8 +1889,9 @@ impl IpcCheckpointSubnetMsg {
         let err = |msg: String| IpcLibError::MsgParseError(IPC_CHECKPOINT_TAG, msg);
 
         // Get OP_RETURN data from first output
-        let op_return_data = bitcoin_utils::op_return_data(&tx_out.script_pubkey)
-            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".to_string()))?;
+        let op_return_data = bitcoin_utils::message_op_return_data(tx_out, Self::burns_value).ok_or_else(|| {
+            err("Output 0 must be OP_RETURN with a single push and value 0, except in the kill checkpoint".to_string())
+        })?;
 
         // Check if the data length is correct
         if op_return_data.len() != Self::DATA_LEN {
@@ -2231,7 +2228,7 @@ impl IpcCheckpointSubnetMsg {
         // Add first output, the metadata
         //
 
-        let data_tx_out = self.make_metadata_tx_out(fee_rate);
+        let data_tx_out = self.make_metadata_tx_out();
         tx_outs.push(data_tx_out);
 
         //
@@ -2433,8 +2430,10 @@ impl IpcCheckpointSubnetMsg {
         }
 
         // Get OP_RETURN data from first output
-        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
-            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
+        let op_return_data = bitcoin_utils::message_op_return_data(&tx.output[0], Self::burns_value)
+            .ok_or_else(|| {
+                err("Output 0 must be OP_RETURN with a single push and value 0, except in the kill checkpoint".into())
+            })?;
 
         // Check total length matches our expected format
         if op_return_data.len() != Self::DATA_LEN {
@@ -3851,11 +3850,7 @@ impl IpcStakeCollateralMsg {
             .ok_or_else(|| IpcValidateError::InvalidMsg("collateral value overflow".to_string()))
     }
 
-    pub fn to_tx(
-        &self,
-        fee_rate: bitcoin::FeeRate,
-        multisig_address: &bitcoin::Address,
-    ) -> Result<Transaction, IpcLibError> {
+    pub fn to_tx(&self, multisig_address: &bitcoin::Address) -> Result<Transaction, IpcLibError> {
         //
         // Create the first output: op_return with
         // ipc tag, xonly pubkey of validator
@@ -3873,11 +3868,9 @@ impl IpcStakeCollateralMsg {
         op_return_data[IPC_TAG_LENGTH..].copy_from_slice(&pubkey);
 
         // Make op_return script and txout
-        let op_return_script = bitcoin_utils::make_op_return_script(op_return_data);
-        let data_value = op_return_script.minimal_non_dust_custom(fee_rate);
         let data_tx_out = bitcoin::TxOut {
-            value: data_value,
-            script_pubkey: op_return_script,
+            value: Amount::ZERO,
+            script_pubkey: bitcoin_utils::make_op_return_script(op_return_data),
         };
 
         //
@@ -3918,8 +3911,10 @@ impl IpcStakeCollateralMsg {
         }
 
         // Get OP_RETURN data from first output
-        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
-            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
+        let op_return_data = bitcoin_utils::message_op_return_data(&tx.output[0], |_| false)
+            .ok_or_else(|| {
+                err("Output 0 must be OP_RETURN with a single push and value 0".into())
+            })?;
 
         // Check data length
         if op_return_data.len() != Self::DATA_LEN {
@@ -3995,8 +3990,7 @@ impl IpcStakeCollateralMsg {
             multisig_address, self.amount
         );
 
-        let fee_rate = get_fee_rate(rpc, None, None);
-        let tx = self.to_tx(fee_rate, multisig_address)?;
+        let tx = self.to_tx(multisig_address)?;
 
         // Construct, fund and sign the stake transaction
         let tx = crate::wallet::fund_tx(rpc, tx, None)?;
@@ -4272,11 +4266,9 @@ impl IpcUnstakeCollateralMsg {
             (&op_return_data[..]).try_into().expect("the size is okay");
 
         // Make op_return script and txout
-        let op_return_script = bitcoin_utils::make_op_return_script(push_bytes);
-        let data_value = op_return_script.minimal_non_dust_custom(fee_rate);
         let data_tx_out = bitcoin::TxOut {
-            value: data_value,
-            script_pubkey: op_return_script,
+            value: Amount::ZERO,
+            script_pubkey: bitcoin_utils::make_op_return_script(push_bytes),
         };
 
         //
@@ -4318,8 +4310,10 @@ impl IpcUnstakeCollateralMsg {
         }
 
         // Get OP_RETURN data from first output
-        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
-            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
+        let op_return_data = bitcoin_utils::message_op_return_data(&tx.output[0], |_| false)
+            .ok_or_else(|| {
+                err("Output 0 must be OP_RETURN with a single push and value 0".into())
+            })?;
 
         // Check data length
         if op_return_data.len() != Self::DATA_LEN {
@@ -4696,11 +4690,9 @@ impl IpcKillSubnetMsg {
         let push_bytes: &bitcoin::script::PushBytes = (&op_return_data).into();
 
         // Make op_return script and txout
-        let op_return_script = bitcoin_utils::make_op_return_script(push_bytes);
-        let data_value = op_return_script.minimal_non_dust_custom(fee_rate);
         let data_tx_out = bitcoin::TxOut {
-            value: data_value,
-            script_pubkey: op_return_script,
+            value: Amount::ZERO,
+            script_pubkey: bitcoin_utils::make_op_return_script(push_bytes),
         };
 
         //
@@ -4742,8 +4734,10 @@ impl IpcKillSubnetMsg {
         }
 
         // Get OP_RETURN data from first output
-        let op_return_data = bitcoin_utils::op_return_data(&tx.output[0].script_pubkey)
-            .ok_or_else(|| err("Output 0 must be OP_RETURN with a single push".into()))?;
+        let op_return_data = bitcoin_utils::message_op_return_data(&tx.output[0], |_| false)
+            .ok_or_else(|| {
+                err("Output 0 must be OP_RETURN with a single push and value 0".into())
+            })?;
 
         // Check data length
         if op_return_data.len() != Self::DATA_LEN {

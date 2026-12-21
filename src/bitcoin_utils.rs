@@ -315,6 +315,16 @@ pub fn op_return_data(script: &bitcoin::Script) -> Option<&[u8]> {
     }
 }
 
+/// The data of the OP_RETURN output of a message: `op_return_data` of its script, if its value
+/// is 0 or `burns_value` holds for the data.
+pub fn message_op_return_data(
+    output: &bitcoin::TxOut,
+    burns_value: impl FnOnce(&[u8]) -> bool,
+) -> Option<&[u8]> {
+    let data = op_return_data(&output.script_pubkey)?;
+    (output.value == bitcoin::Amount::ZERO || burns_value(data)).then_some(data)
+}
+
 /// Creates and submits two transactions to the Bitcoin network:
 /// 1. A commit transaction that sends funds to a taproot script containing the data
 /// 2. A reveal transaction that spends the taproot script by revealing its script path data
