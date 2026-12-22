@@ -3883,61 +3883,92 @@ async fn checkpoint_plan_of_the_parent_finalities_at_the_cutoffs() {
     }
 }
 
+/// A checkpoint transaction of `source` at subnet height `height`, of the kind `rotation` and
+/// `kill`, with batch-transfer data (a transfer to `source`) or without.
+fn checkpoint_tx(
+    source: &db::SubnetState,
+    height: u64,
+    batch_transfer: bool,
+    rotation: bool,
+    kill: bool,
+) -> bitcoin::Transaction {
+    let msg = IpcCheckpointSubnetMsg {
+        subnet_id: source.id,
+        checkpoint_hash: <bitcoin::hashes::sha256::Hash as bitcoin::hashes::Hash>::from_byte_array(
+            [height as u8; 32],
+        ),
+        checkpoint_height: height,
+        next_committee_configuration_number: 0,
+        withdrawals: vec![],
+        transfers: if batch_transfer {
+            vec![crate::ipc_lib::IpcCrossSubnetTransfer {
+                amount: Amount::from_sat(30_000),
+                destination_subnet_id: source.id,
+                subnet_multisig_address: Some(source.committee.multisig_address.clone()),
+                subnet_user_address: create_rand_eth_addr(),
+            }]
+        } else {
+            vec![]
+        },
+        token_registrations: vec![],
+        token_supply_adjustments: vec![],
+        token_transfers: vec![],
+        slash_signatures: vec![],
+        unstakes: vec![],
+        change_address: Some(source.committee.multisig_address.clone()),
+        is_kill_checkpoint: kill,
+        is_rotation_checkpoint: rotation,
+    };
+    let mut utxo = crate::test_utils::create_rand_utxo_entry(Some(Amount::from_sat(200_000)));
+    utxo.script_pub_key = source.committee.address_checked().script_pubkey();
+    msg.to_checkpoint_psbt(
+        &source.committee,
+        &source.committee,
+        crate::DEFAULT_BTC_FEE_RATE,
+        &[utxo],
+    )
+    .unwrap()
+    .unsigned_tx
+}
+
+/// Records the checkpoint `tx` as the monitor does: its transaction is kept only with a
+/// commitment output, for the batch-transfer transaction.
+fn record_checkpoint(db: &db::HeedDb, tx: &bitcoin::Transaction) {
+    if IpcCheckpointSubnetMsg::has_commitment_output(tx).unwrap() {
+        let mut txn = db.write_txn().unwrap();
+        db.save_transaction(&mut txn, tx).unwrap();
+        txn.commit().unwrap();
+    }
+}
+
+/// Records the batch-transfer transaction of the checkpoint `tx` as the monitor does: the
+/// checkpoint transaction is no longer kept.
+fn record_batch_transfer(db: &db::HeedDb, tx: &bitcoin::Transaction) {
+    let mut txn = db.write_txn().unwrap();
+    db.delete_transaction(&mut txn, &tx.compute_txid()).unwrap();
+    txn.commit().unwrap();
+}
+
+/// A database with the subnet states of `subnets`.
+fn monitor_db(subnets: &[&db::SubnetState]) -> db::HeedDb {
+    let db = create_test_db();
+    let mut txn = db.write_txn().unwrap();
+    for subnet in subnets {
+        db.save_subnet_state(&mut txn, subnet.id, subnet).unwrap();
+    }
+    txn.commit().unwrap();
+    db
+}
+
 /// Only the saved checkpoint transactions of the subnet are listed, by subnet height.
 #[test]
 fn checkpoints_missing_batch_transfer_lists_the_saved_checkpoint_transactions_of_the_subnet() {
-    crate::eth_utils::set_fvm_network();
-    let db = create_test_db();
     let a = generate_subnet(3);
     let b = generate_subnet(3);
-    let checkpoint_tx = |source: &db::SubnetState, height: u64| {
-        let msg = IpcCheckpointSubnetMsg {
-            subnet_id: source.id,
-            checkpoint_hash:
-                <bitcoin::hashes::sha256::Hash as bitcoin::hashes::Hash>::from_byte_array(
-                    [height as u8; 32],
-                ),
-            checkpoint_height: height,
-            next_committee_configuration_number: 0,
-            withdrawals: vec![],
-            transfers: vec![crate::ipc_lib::IpcCrossSubnetTransfer {
-                amount: Amount::from_sat(30_000),
-                destination_subnet_id: a.id,
-                subnet_multisig_address: Some(a.committee.multisig_address.clone()),
-                subnet_user_address: create_rand_eth_addr(),
-            }],
-            token_registrations: vec![],
-            token_supply_adjustments: vec![],
-            token_transfers: vec![],
-            slash_signatures: vec![],
-            unstakes: vec![],
-            change_address: Some(source.committee.multisig_address.clone()),
-            is_kill_checkpoint: false,
-            is_rotation_checkpoint: false,
-        };
-        let mut utxo = crate::test_utils::create_rand_utxo_entry(Some(Amount::from_sat(200_000)));
-        utxo.script_pub_key = source.committee.address_checked().script_pubkey();
-        msg.to_checkpoint_psbt(
-            &source.committee,
-            &source.committee,
-            crate::DEFAULT_BTC_FEE_RATE,
-            &[utxo],
-        )
-        .unwrap()
-        .unsigned_tx
-    };
-    let mut txn = db.write_txn().unwrap();
-    for subnet in [&a, &b] {
-        db.save_subnet_state(&mut txn, subnet.id, subnet).unwrap();
+    let db = monitor_db(&[&a, &b]);
+    for (subnet, height) in [(&a, 30), (&b, 20), (&a, 10)] {
+        record_checkpoint(&db, &checkpoint_tx(subnet, height, true, false, false));
     }
-    for tx in [
-        checkpoint_tx(&a, 30),
-        checkpoint_tx(&b, 20),
-        checkpoint_tx(&a, 10),
-    ] {
-        db.save_transaction(&mut txn, &tx).unwrap();
-    }
-    txn.commit().unwrap();
 
     assert_eq!(
         checkpoints_missing_batch_transfer(&db, a.id).unwrap(),
@@ -3951,5 +3982,62 @@ fn checkpoints_missing_batch_transfer_lists_the_saved_checkpoint_transactions_of
         checkpoints_missing_batch_transfer(&db, generate_subnet_id())
             .unwrap()
             .is_empty()
+    );
+}
+
+/// A regular, rotation or kill checkpoint is listed with batch-transfer data, and not without.
+#[test]
+fn checkpoints_missing_batch_transfer_lists_a_checkpoint_of_any_kind_with_batch_transfer_data() {
+    for batch_transfer in [true, false] {
+        for (rotation, kill) in [(false, false), (true, false), (true, true)] {
+            let subnet = generate_subnet(3);
+            let db = monitor_db(&[&subnet]);
+            record_checkpoint(
+                &db,
+                &checkpoint_tx(&subnet, 10, batch_transfer, rotation, kill),
+            );
+
+            let expected = if batch_transfer { vec![10] } else { vec![] };
+            assert_eq!(
+                checkpoints_missing_batch_transfer(&db, subnet.id).unwrap(),
+                expected,
+                "batch transfer {batch_transfer}, rotation {rotation}, kill {kill}"
+            );
+        }
+    }
+}
+
+/// A checkpoint below the latest recorded checkpoint, which has no batch-transfer data, is listed.
+#[test]
+fn checkpoints_missing_batch_transfer_lists_a_checkpoint_below_the_latest_recorded_one() {
+    let subnet = generate_subnet(3);
+    let db = monitor_db(&[&subnet]);
+    record_checkpoint(&db, &checkpoint_tx(&subnet, 10, true, false, false));
+    record_checkpoint(&db, &checkpoint_tx(&subnet, 30, false, false, false));
+
+    assert_eq!(
+        checkpoints_missing_batch_transfer(&db, subnet.id).unwrap(),
+        vec![10]
+    );
+}
+
+/// A checkpoint is no longer listed once the monitor records its batch-transfer transaction.
+#[test]
+fn checkpoints_missing_batch_transfer_drops_a_checkpoint_once_its_batch_transfer_is_recorded() {
+    let subnet = generate_subnet(3);
+    let db = monitor_db(&[&subnet]);
+    let first = checkpoint_tx(&subnet, 10, true, false, false);
+    record_checkpoint(&db, &first);
+    record_checkpoint(&db, &checkpoint_tx(&subnet, 30, true, false, false));
+    assert_eq!(
+        checkpoints_missing_batch_transfer(&db, subnet.id).unwrap(),
+        vec![10, 30]
+    );
+
+    record_batch_transfer(&db, &first);
+
+    assert_eq!(
+        checkpoints_missing_batch_transfer(&db, subnet.id).unwrap(),
+        vec![30]
     );
 }
