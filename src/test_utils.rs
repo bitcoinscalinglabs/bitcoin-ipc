@@ -16,6 +16,8 @@ use crate::ipc_lib::{
 };
 use crate::slash::{sign_slash, SlashSignatureEntry};
 use bitcoin::{Address, OutPoint};
+use bitcoincore_rpc::{json::ListUnspentResultEntry, jsonrpc};
+use std::sync::{Arc, Mutex};
 
 use crate::{
     db,
@@ -651,4 +653,377 @@ mod tests {
             );
         }
     }
+}
+
+/// The state of the Bitcoin L1 node and wallet that `WalletRpc` answers from.
+#[derive(Default)]
+pub struct WalletState {
+    pub funds: Vec<ListUnspentResultEntry>,
+    /// In the mempool
+    pub submitted: Vec<bitcoin::Transaction>,
+    /// In a Bitcoin block, with all outputs spent
+    pub confirmed: Vec<bitcoin::Transaction>,
+    /// Outputs of transactions the node does not know
+    pub missing: Vec<OutPoint>,
+    /// Outputs that a transaction in a Bitcoin block spent; the node holds their transactions
+    pub spent_in_block: Vec<OutPoint>,
+    /// Transactions the node refuses as invalid
+    pub invalid: Vec<Txid>,
+    /// Every call about one of these transactions fails
+    pub failing: Vec<Txid>,
+    /// Another copy of the transaction that this method gets reaches the mempool just before
+    pub copy_before: Option<&'static str>,
+    pub tip: u64,
+    /// The next `sendrawtransaction` is refused by the node
+    pub fail_next_send: bool,
+    /// The next `sendrawtransaction` waits at this gate
+    pub gate: Option<Arc<Gate>>,
+    /// The methods called, in order
+    pub calls: Vec<String>,
+}
+
+impl WalletState {
+    /// A submitted transaction spends `outpoint`
+    fn spent(&self, outpoint: &OutPoint) -> bool {
+        self.submitted
+            .iter()
+            .any(|tx| tx.input.iter().any(|i| i.previous_output == *outpoint))
+    }
+}
+
+/// The wallet's own outputs, by index.
+pub fn wallet_output(vout: u32) -> OutPoint {
+    OutPoint::new(Txid::from_byte_array([0xfd; 32]), vout)
+}
+
+/// A wait in the wallet, released by the test or after 10 seconds.
+#[derive(Default)]
+pub struct Gate {
+    stalled: std::sync::atomic::AtomicBool,
+    timed_out: std::sync::atomic::AtomicBool,
+    open: Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl Gate {
+    pub fn wait(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.stalled.store(true, SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                self.timed_out.store(true, SeqCst);
+                break;
+            }
+            open = self.opened.wait_timeout(open, left).unwrap().0;
+        }
+    }
+
+    pub fn stalled(&self) -> bool {
+        self.stalled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+
+    /// Entered, not opened, not timed out: the wait is on.
+    pub fn held(&self) -> bool {
+        self.stalled()
+            && !self.timed_out.load(std::sync::atomic::Ordering::SeqCst)
+            && !*self.open.lock().unwrap()
+    }
+}
+
+fn send_error() -> jsonrpc::error::RpcError {
+    jsonrpc::error::RpcError {
+        code: -25,
+        message: "connection lost".to_string(),
+        data: None,
+    }
+}
+
+/// Bitcoin L1 node and wallet answering from a `WalletState`.
+#[derive(Clone, Default)]
+pub struct WalletRpc(pub Arc<Mutex<WalletState>>);
+
+impl WalletRpc {
+    pub fn client(&self) -> bitcoincore_rpc::Client {
+        bitcoincore_rpc::Client::from_jsonrpc(jsonrpc::Client::with_transport(self.clone()))
+    }
+}
+
+fn raw_transaction(raw: &serde_json::Value) -> bitcoin::Transaction {
+    bitcoin::consensus::deserialize(&hex::decode(raw.as_str().unwrap()).unwrap()).unwrap()
+}
+
+impl jsonrpc::client::Transport for WalletRpc {
+    fn send_request(&self, request: jsonrpc::Request) -> Result<jsonrpc::Response, jsonrpc::Error> {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(request.method.to_string());
+        let args: Vec<serde_json::Value> = request
+            .params
+            .map(|p| serde_json::from_str(p.get()).unwrap())
+            .unwrap_or_default();
+        let about = match request.method {
+            "getrawtransaction" => vec![serde_json::from_value(args[0].clone()).unwrap()],
+            "testmempoolaccept" => args[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|raw| raw_transaction(raw).compute_txid())
+                .collect(),
+            "sendrawtransaction" => vec![raw_transaction(&args[0]).compute_txid()],
+            _ => vec![],
+        };
+        if about
+            .iter()
+            .any(|txid| self.0.lock().unwrap().failing.contains(txid))
+        {
+            return Ok(jsonrpc::Response {
+                result: None,
+                error: Some(jsonrpc::error::RpcError {
+                    code: -28,
+                    message: "Loading block index".to_string(),
+                    data: None,
+                }),
+                id: request.id,
+                jsonrpc: Some("2.0".into()),
+            });
+        }
+        let result = match request.method {
+            "getblockcount" => serde_json::json!(self.0.lock().unwrap().tip),
+            "getnewaddress" => {
+                serde_json::json!(Address::p2tr(
+                    &Secp256k1::new(),
+                    pubkey(9),
+                    None,
+                    crate::network()
+                )
+                .to_string())
+            }
+            "estimatesmartfee" => serde_json::json!({"feerate": 0.0001, "blocks": 6}),
+            "listunspent" => {
+                let addresses: Vec<String> = serde_json::from_value(args[2].clone()).unwrap();
+                let state = self.0.lock().unwrap();
+                serde_json::to_value(
+                    state
+                        .funds
+                        .iter()
+                        .filter(|fund| {
+                            addresses.contains(
+                                &fund
+                                    .address
+                                    .as_ref()
+                                    .unwrap()
+                                    .clone()
+                                    .assume_checked()
+                                    .to_string(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap()
+            }
+            "fundrawtransaction" => {
+                // Wallet templates use legacy serialization. Decode their fields separately,
+                // then add the first wallet output that is neither spent nor an input already.
+                use bitcoin::consensus::Decodable;
+                let bytes = hex::decode(args[0].as_str().unwrap()).unwrap();
+                let mut cursor = bitcoin::io::Cursor::new(bytes);
+                let mut tx = bitcoin::Transaction {
+                    version: Decodable::consensus_decode(&mut cursor).unwrap(),
+                    input: Decodable::consensus_decode(&mut cursor).unwrap(),
+                    output: Decodable::consensus_decode(&mut cursor).unwrap(),
+                    lock_time: Decodable::consensus_decode(&mut cursor).unwrap(),
+                };
+                let state = self.0.lock().unwrap();
+                let previous_output = (0..)
+                    .map(wallet_output)
+                    .find(|outpoint| {
+                        !state.spent(outpoint)
+                            && tx.input.iter().all(|i| i.previous_output != *outpoint)
+                    })
+                    .unwrap();
+                tx.input.push(bitcoin::TxIn {
+                    previous_output,
+                    ..Default::default()
+                });
+                serde_json::json!({
+                    "hex": bitcoin::consensus::encode::serialize_hex(&tx),
+                    "fee": 0.00001,
+                    "changepos": -1
+                })
+            }
+            "signrawtransactionwithwallet" => serde_json::json!({"hex": args[0], "complete": true}),
+            "testmempoolaccept" => {
+                let hexes: Vec<String> = serde_json::from_value(args[0].clone()).unwrap();
+                let mut state = self.0.lock().unwrap();
+                serde_json::json!(hexes
+                    .iter()
+                    .map(|raw| {
+                        let tx: bitcoin::Transaction =
+                            bitcoin::consensus::deserialize(&hex::decode(raw).unwrap()).unwrap();
+                        if state.copy_before == Some("testmempoolaccept") {
+                            state.copy_before = None;
+                            state.submitted.push(tx.clone());
+                        }
+                        let txid = tx.compute_txid();
+                        let reason = if txids(&state.submitted).contains(&txid) {
+                            Some("txn-already-in-mempool")
+                        } else if txids(&state.confirmed).contains(&txid)
+                            || tx.input.iter().any(|i| {
+                                state.missing.contains(&i.previous_output)
+                                    || state.spent_in_block.contains(&i.previous_output)
+                            })
+                        {
+                            Some("missing-inputs")
+                        } else if state.invalid.contains(&txid) {
+                            Some("mandatory-script-verify-flag-failed")
+                        } else if tx.input.iter().any(|i| state.spent(&i.previous_output)) {
+                            Some("txn-mempool-conflict")
+                        } else {
+                            None
+                        };
+                        match reason {
+                            Some(reason) => serde_json::json!({"txid": txid, "allowed": false, "reject-reason": reason}),
+                            None => serde_json::json!({"txid": txid, "allowed": true}),
+                        }
+                    })
+                    .collect::<Vec<_>>())
+            }
+            "getrawtransaction" => {
+                let txid: Txid = serde_json::from_value(args[0].clone()).unwrap();
+                let state = self.0.lock().unwrap();
+                match state
+                    .submitted
+                    .iter()
+                    .chain(&state.confirmed)
+                    .find(|tx| tx.compute_txid() == txid)
+                {
+                    Some(tx) => serde_json::json!(bitcoin::consensus::encode::serialize_hex(tx)),
+                    None if state.spent_in_block.iter().any(|o| o.txid == txid) => {
+                        serde_json::json!("")
+                    }
+                    None => {
+                        return Ok(jsonrpc::Response {
+                            result: None,
+                            error: Some(jsonrpc::error::RpcError {
+                                code: -5,
+                                message: "No such mempool or blockchain transaction".to_string(),
+                                data: None,
+                            }),
+                            id: request.id,
+                            jsonrpc: Some("2.0".into()),
+                        })
+                    }
+                }
+            }
+            "gettxspendingprevout" => {
+                let outpoints: Vec<serde_json::Value> =
+                    serde_json::from_value(args[0].clone()).unwrap();
+                let state = self.0.lock().unwrap();
+                serde_json::json!(outpoints
+                    .into_iter()
+                    .map(|mut entry| {
+                        let outpoint = OutPoint::new(
+                            serde_json::from_value(entry["txid"].clone()).unwrap(),
+                            entry["vout"].as_u64().unwrap() as u32,
+                        );
+                        if let Some(spender) = state
+                            .submitted
+                            .iter()
+                            .find(|tx| tx.input.iter().any(|i| i.previous_output == outpoint))
+                        {
+                            entry["spendingtxid"] = serde_json::json!(spender.compute_txid());
+                        }
+                        entry
+                    })
+                    .collect::<Vec<_>>())
+            }
+            "gettxout" => {
+                let outpoint = OutPoint::new(
+                    serde_json::from_value(args[0].clone()).unwrap(),
+                    args[1].as_u64().unwrap() as u32,
+                );
+                let state = self.0.lock().unwrap();
+                if state.spent_in_block.contains(&outpoint) || state.spent(&outpoint) {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({
+                        "bestblock": BlockHash::all_zeros(),
+                        "confirmations": 1,
+                        "value": 0.0001,
+                        "scriptPubKey": {"asm": "", "hex": "51"},
+                        "coinbase": false
+                    })
+                }
+            }
+            "sendrawtransaction" => {
+                let tx = raw_transaction(&args[0]);
+                let txid = tx.compute_txid();
+                let gate = self.0.lock().unwrap().gate.take();
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+                let mut state = self.0.lock().unwrap();
+                if state.copy_before == Some("sendrawtransaction") {
+                    state.copy_before = None;
+                    state.submitted.push(tx);
+                    return Ok(jsonrpc::Response {
+                        result: None,
+                        error: Some(jsonrpc::error::RpcError {
+                            code: -26,
+                            message: "txn-already-in-mempool".to_string(),
+                            data: None,
+                        }),
+                        id: request.id,
+                        jsonrpc: Some("2.0".into()),
+                    });
+                }
+                if std::mem::take(&mut state.fail_next_send) {
+                    return Ok(jsonrpc::Response {
+                        result: None,
+                        error: Some(send_error()),
+                        id: request.id,
+                        jsonrpc: Some("2.0".into()),
+                    });
+                }
+                state.submitted.push(tx);
+                serde_json::json!(txid)
+            }
+            method => panic!("unexpected Bitcoin RPC method: {method}"),
+        };
+        Ok(jsonrpc::Response {
+            result: Some(jsonrpc::arg(result)),
+            error: None,
+            id: request.id,
+            jsonrpc: Some("2.0".into()),
+        })
+    }
+
+    fn send_batch(
+        &self,
+        requests: &[jsonrpc::Request],
+    ) -> Result<Vec<jsonrpc::Response>, jsonrpc::Error> {
+        requests
+            .iter()
+            .cloned()
+            .map(|r| self.send_request(r))
+            .collect()
+    }
+
+    fn fmt_target(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("test wallet")
+    }
+}
+
+pub fn txids(txs: &[bitcoin::Transaction]) -> Vec<Txid> {
+    txs.iter().map(|tx| tx.compute_txid()).collect()
 }

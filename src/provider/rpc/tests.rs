@@ -7,14 +7,14 @@ use crate::ipc_lib::IpcMessage;
 use crate::test_utils::{
     checked, create, create_rand_blockhash, create_rand_eth_addr, create_rand_txid, create_test_db,
     database, generate_subnet, generate_subnet_id, generate_xonly_pubkeys, pubkey, rotation,
-    secret, slash_entry, subnet, EpochZeroFixture,
+    secret, slash_entry, subnet, txids, EpochZeroFixture, Gate, WalletRpc,
 };
 use base64::Engine;
 use bitcoin::{key::Secp256k1, Address, Amount, BlockHash, OutPoint, Txid};
 use bitcoincore_rpc::{json::ListUnspentResultEntry, jsonrpc};
 use jsonrpc_v2::{Data, Params};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[test]
 fn latest_checkpoint_at_a_bitcoin_height_waits_for_the_monitor() {
@@ -536,308 +536,6 @@ fn join_request_epochs_is_optional() {
     assert_eq!(msg.collateral.to_sat(), 100_000);
 }
 
-#[derive(Default)]
-struct WalletState {
-    funds: Vec<ListUnspentResultEntry>,
-    /// In the mempool
-    submitted: Vec<bitcoin::Transaction>,
-    /// In a Bitcoin block, with all outputs spent
-    confirmed: Vec<bitcoin::Transaction>,
-    /// Outputs of transactions the node does not know
-    missing: Vec<OutPoint>,
-    /// Another copy of the transaction that this method gets reaches the mempool just before
-    copy_before: Option<&'static str>,
-    tip: u64,
-    /// The next `sendrawtransaction` is refused by the node
-    fail_next_send: bool,
-    /// The next `sendrawtransaction` waits at this gate
-    gate: Option<Arc<Gate>>,
-    /// The methods called, in order
-    calls: Vec<String>,
-}
-
-impl WalletState {
-    /// A submitted transaction spends `outpoint`
-    fn spent(&self, outpoint: &OutPoint) -> bool {
-        self.submitted
-            .iter()
-            .any(|tx| tx.input.iter().any(|i| i.previous_output == *outpoint))
-    }
-}
-
-/// The wallet's own outputs, by index.
-fn wallet_output(vout: u32) -> OutPoint {
-    OutPoint::new(Txid::from_byte_array([0xfd; 32]), vout)
-}
-
-/// A wait in the wallet, released by the test or after 10 seconds.
-#[derive(Default)]
-struct Gate {
-    stalled: std::sync::atomic::AtomicBool,
-    timed_out: std::sync::atomic::AtomicBool,
-    open: Mutex<bool>,
-    opened: std::sync::Condvar,
-}
-
-impl Gate {
-    fn wait(&self) {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.stalled.store(true, SeqCst);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut open = self.open.lock().unwrap();
-        while !*open {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                self.timed_out.store(true, SeqCst);
-                break;
-            }
-            open = self.opened.wait_timeout(open, left).unwrap().0;
-        }
-    }
-
-    fn stalled(&self) -> bool {
-        self.stalled.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn open(&self) {
-        *self.open.lock().unwrap() = true;
-        self.opened.notify_all();
-    }
-
-    /// Entered, not opened, not timed out: the wait is on.
-    fn held(&self) -> bool {
-        self.stalled()
-            && !self.timed_out.load(std::sync::atomic::Ordering::SeqCst)
-            && !*self.open.lock().unwrap()
-    }
-}
-
-fn send_error() -> jsonrpc::error::RpcError {
-    jsonrpc::error::RpcError {
-        code: -25,
-        message: "connection lost".to_string(),
-        data: None,
-    }
-}
-
-#[derive(Clone, Default)]
-struct WalletRpc(Arc<Mutex<WalletState>>);
-
-impl jsonrpc::client::Transport for WalletRpc {
-    fn send_request(&self, request: jsonrpc::Request) -> Result<jsonrpc::Response, jsonrpc::Error> {
-        self.0
-            .lock()
-            .unwrap()
-            .calls
-            .push(request.method.to_string());
-        let args: Vec<serde_json::Value> = request
-            .params
-            .map(|p| serde_json::from_str(p.get()).unwrap())
-            .unwrap_or_default();
-        let result = match request.method {
-            "getblockcount" => serde_json::json!(self.0.lock().unwrap().tip),
-            "getnewaddress" => {
-                serde_json::json!(Address::p2tr(
-                    &Secp256k1::new(),
-                    pubkey(9),
-                    None,
-                    crate::network()
-                )
-                .to_string())
-            }
-            "estimatesmartfee" => serde_json::json!({"feerate": 0.0001, "blocks": 6}),
-            "listunspent" => {
-                let addresses: Vec<String> = serde_json::from_value(args[2].clone()).unwrap();
-                let state = self.0.lock().unwrap();
-                serde_json::to_value(
-                    state
-                        .funds
-                        .iter()
-                        .filter(|fund| {
-                            addresses.contains(
-                                &fund
-                                    .address
-                                    .as_ref()
-                                    .unwrap()
-                                    .clone()
-                                    .assume_checked()
-                                    .to_string(),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap()
-            }
-            "fundrawtransaction" => {
-                // Wallet templates use legacy serialization. Decode their fields separately,
-                // then add the first wallet output that is neither spent nor an input already.
-                use bitcoin::consensus::Decodable;
-                let bytes = hex::decode(args[0].as_str().unwrap()).unwrap();
-                let mut cursor = bitcoin::io::Cursor::new(bytes);
-                let mut tx = bitcoin::Transaction {
-                    version: Decodable::consensus_decode(&mut cursor).unwrap(),
-                    input: Decodable::consensus_decode(&mut cursor).unwrap(),
-                    output: Decodable::consensus_decode(&mut cursor).unwrap(),
-                    lock_time: Decodable::consensus_decode(&mut cursor).unwrap(),
-                };
-                let state = self.0.lock().unwrap();
-                let previous_output = (0..)
-                    .map(wallet_output)
-                    .find(|outpoint| {
-                        !state.spent(outpoint)
-                            && tx.input.iter().all(|i| i.previous_output != *outpoint)
-                    })
-                    .unwrap();
-                tx.input.push(bitcoin::TxIn {
-                    previous_output,
-                    ..Default::default()
-                });
-                serde_json::json!({
-                    "hex": bitcoin::consensus::encode::serialize_hex(&tx),
-                    "fee": 0.00001,
-                    "changepos": -1
-                })
-            }
-            "signrawtransactionwithwallet" => serde_json::json!({"hex": args[0], "complete": true}),
-            "testmempoolaccept" => {
-                let hexes: Vec<String> = serde_json::from_value(args[0].clone()).unwrap();
-                let mut state = self.0.lock().unwrap();
-                serde_json::json!(hexes
-                    .iter()
-                    .map(|raw| {
-                        let tx: bitcoin::Transaction =
-                            bitcoin::consensus::deserialize(&hex::decode(raw).unwrap()).unwrap();
-                        if state.copy_before == Some("testmempoolaccept") {
-                            state.copy_before = None;
-                            state.submitted.push(tx.clone());
-                        }
-                        let txid = tx.compute_txid();
-                        let reason = if txids(&state.submitted).contains(&txid) {
-                            Some("txn-already-in-mempool")
-                        } else if txids(&state.confirmed).contains(&txid)
-                            || tx.input.iter().any(|i| state.missing.contains(&i.previous_output))
-                        {
-                            Some("missing-inputs")
-                        } else if tx.input.iter().any(|i| state.spent(&i.previous_output)) {
-                            Some("txn-mempool-conflict")
-                        } else {
-                            None
-                        };
-                        match reason {
-                            Some(reason) => serde_json::json!({"txid": txid, "allowed": false, "reject-reason": reason}),
-                            None => serde_json::json!({"txid": txid, "allowed": true}),
-                        }
-                    })
-                    .collect::<Vec<_>>())
-            }
-            "getrawtransaction" => {
-                let txid: Txid = serde_json::from_value(args[0].clone()).unwrap();
-                let state = self.0.lock().unwrap();
-                match state
-                    .submitted
-                    .iter()
-                    .chain(&state.confirmed)
-                    .find(|tx| tx.compute_txid() == txid)
-                {
-                    Some(tx) => serde_json::json!(bitcoin::consensus::encode::serialize_hex(tx)),
-                    None => {
-                        return Ok(jsonrpc::Response {
-                            result: None,
-                            error: Some(jsonrpc::error::RpcError {
-                                code: -5,
-                                message: "No such mempool or blockchain transaction".to_string(),
-                                data: None,
-                            }),
-                            id: request.id,
-                            jsonrpc: Some("2.0".into()),
-                        })
-                    }
-                }
-            }
-            "gettxspendingprevout" => {
-                let outpoints: Vec<serde_json::Value> =
-                    serde_json::from_value(args[0].clone()).unwrap();
-                let state = self.0.lock().unwrap();
-                serde_json::json!(outpoints
-                    .into_iter()
-                    .map(|mut entry| {
-                        let outpoint = OutPoint::new(
-                            serde_json::from_value(entry["txid"].clone()).unwrap(),
-                            entry["vout"].as_u64().unwrap() as u32,
-                        );
-                        if let Some(spender) = state
-                            .submitted
-                            .iter()
-                            .find(|tx| tx.input.iter().any(|i| i.previous_output == outpoint))
-                        {
-                            entry["spendingtxid"] = serde_json::json!(spender.compute_txid());
-                        }
-                        entry
-                    })
-                    .collect::<Vec<_>>())
-            }
-            "sendrawtransaction" => {
-                let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(
-                    &hex::decode(args[0].as_str().unwrap()).unwrap(),
-                )
-                .unwrap();
-                let txid = tx.compute_txid();
-                let gate = self.0.lock().unwrap().gate.take();
-                if let Some(gate) = gate {
-                    gate.wait();
-                }
-                let mut state = self.0.lock().unwrap();
-                if state.copy_before == Some("sendrawtransaction") {
-                    state.copy_before = None;
-                    state.submitted.push(tx);
-                    return Ok(jsonrpc::Response {
-                        result: None,
-                        error: Some(jsonrpc::error::RpcError {
-                            code: -26,
-                            message: "txn-already-in-mempool".to_string(),
-                            data: None,
-                        }),
-                        id: request.id,
-                        jsonrpc: Some("2.0".into()),
-                    });
-                }
-                if std::mem::take(&mut state.fail_next_send) {
-                    return Ok(jsonrpc::Response {
-                        result: None,
-                        error: Some(send_error()),
-                        id: request.id,
-                        jsonrpc: Some("2.0".into()),
-                    });
-                }
-                state.submitted.push(tx);
-                serde_json::json!(txid)
-            }
-            method => panic!("unexpected Bitcoin RPC method: {method}"),
-        };
-        Ok(jsonrpc::Response {
-            result: Some(jsonrpc::arg(result)),
-            error: None,
-            id: request.id,
-            jsonrpc: Some("2.0".into()),
-        })
-    }
-
-    fn send_batch(
-        &self,
-        requests: &[jsonrpc::Request],
-    ) -> Result<Vec<jsonrpc::Response>, jsonrpc::Error> {
-        requests
-            .iter()
-            .cloned()
-            .map(|r| self.send_request(r))
-            .collect()
-    }
-
-    fn fmt_target(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("test wallet")
-    }
-}
-
 fn fund_utxos(address: &Address, count: u8) -> Vec<ListUnspentResultEntry> {
     (0..count)
         .map(|n| ListUnspentResultEntry {
@@ -859,9 +557,7 @@ fn fund_utxos(address: &Address, count: u8) -> Vec<ListUnspentResultEntry> {
 }
 
 fn provider(f: EpochZeroFixture, wallet: &WalletRpc) -> (tempfile::TempDir, Arc<ServerData>) {
-    let client = Arc::new(bitcoincore_rpc::Client::from_jsonrpc(
-        jsonrpc::Client::with_transport(wallet.clone()),
-    ));
+    let client = Arc::new(wallet.client());
     let data = ServerData {
         db: Arc::new(f.db),
         btc_rpc: client.clone(),
@@ -1128,47 +824,95 @@ async fn finalize(
         .map_err(|e| serde_json::to_string(&e).unwrap())
 }
 
-fn txids(txs: &[bitcoin::Transaction]) -> Vec<Txid> {
-    txs.iter().map(|tx| tx.compute_txid()).collect()
+/// The unsigned checkpoint transaction of `params`.
+fn checkpoint_of(params: &FinalizeCheckpointPsbtParams) -> bitcoin::Transaction {
+    bitcoin::Psbt::deserialize(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&params.unsigned_psbt_base64)
+            .unwrap(),
+    )
+    .unwrap()
+    .unsigned_tx
 }
 
-/// A checkpoint that the node holds, in its mempool or in a Bitcoin block, counts as submitted:
-/// only its new batch-transfer transaction is sent.
+/// The batch-transfer transaction of `params`.
+fn batch_transfer_of(params: &FinalizeCheckpointPsbtParams) -> bitcoin::Transaction {
+    let raw = params.batch_transfer_tx_hex.as_ref().unwrap();
+    bitcoin::consensus::deserialize(&hex::decode(raw).unwrap()).unwrap()
+}
+
+/// Where the node holds a transaction before `finalize_checkpoint_psbt`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Status {
+    New,
+    InMempool,
+    InBitcoinBlock,
+}
+
+/// Each new transaction is tested and sent on its own, the checkpoint first. A transaction that
+/// the node holds, in its mempool or in a Bitcoin block, counts as submitted and is neither
+/// tested nor sent.
 #[tokio::test]
-async fn finalize_checkpoint_psbt_sends_the_batch_transfer_of_a_checkpoint_the_node_holds() {
-    for in_block in [false, true] {
-        let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
-        params.signatures = posted;
-        let (with_batch, checkpoint, batch_transfer) = with_batch_transfer(&params);
-        finalize(&data, &params).await.unwrap();
-        if in_block {
-            let mut state = wallet.0.lock().unwrap();
-            state.confirmed = std::mem::take(&mut state.submitted);
-        }
-        let earlier_calls = wallet.0.lock().unwrap().calls.len();
+async fn finalize_checkpoint_psbt_sends_each_new_transaction_on_its_own_and_counts_held_ones_as_submitted(
+) {
+    use Status::{InBitcoinBlock, InMempool, New};
+    for checkpoint_status in [New, InMempool, InBitcoinBlock] {
+        for batch_status in [New, InMempool, InBitcoinBlock] {
+            let case = format!("checkpoint {checkpoint_status:?}, batch transfer {batch_status:?}");
+            let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
+            params.signatures = posted;
+            let (params, checkpoint, batch_transfer) = with_batch_transfer(&params);
+            let txs = [
+                (checkpoint_of(&params), checkpoint_status),
+                (batch_transfer_of(&params), batch_status),
+            ];
+            let with = |status: Status| -> Vec<Txid> {
+                txs.iter()
+                    .filter(|(_, s)| *s == status)
+                    .map(|(tx, _)| tx.compute_txid())
+                    .collect()
+            };
+            let earlier_calls = {
+                let mut state = wallet.0.lock().unwrap();
+                for (tx, status) in &txs {
+                    match status {
+                        New => {}
+                        InMempool => state.submitted.push(tx.clone()),
+                        InBitcoinBlock => state.confirmed.push(tx.clone()),
+                    }
+                }
+                state.calls.len()
+            };
 
-        let response = finalize(&data, &with_batch).await.unwrap();
+            let response = finalize(&data, &params)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
 
-        let state = wallet.0.lock().unwrap();
-        // Only the batch-transfer transaction is tested and sent
-        for method in ["testmempoolaccept", "sendrawtransaction"] {
-            let count = state.calls[earlier_calls..]
+            assert_eq!(response["txid"], serde_json::json!(checkpoint), "{case}");
+            assert_eq!(
+                response["batch_transfer_txid"],
+                serde_json::json!(batch_transfer),
+                "{case}"
+            );
+            let held: Vec<Txid> = txs
                 .iter()
-                .filter(|c| *c == method)
-                .count();
-            assert_eq!(count, 1, "{method}, in a Bitcoin block: {in_block}");
+                .filter(|(_, s)| *s != New)
+                .map(|(tx, _)| tx.compute_txid())
+                .collect();
+            assert_eq!(response["already_held"], serde_json::json!(held), "{case}");
+            let state = wallet.0.lock().unwrap();
+            let calls = &state.calls[earlier_calls..];
+            assert!(!calls.iter().any(|c| c == "submitpackage"), "{case}");
+            for method in ["testmempoolaccept", "sendrawtransaction"] {
+                let count = calls.iter().filter(|c| *c == method).count();
+                assert_eq!(count, with(New).len(), "{method}, {case}");
+            }
+            assert_eq!(
+                txids(&state.submitted),
+                [with(InMempool), with(New)].concat(),
+                "{case}"
+            );
         }
-        let expected = if in_block {
-            vec![batch_transfer]
-        } else {
-            vec![checkpoint, batch_transfer]
-        };
-        assert_eq!(
-            txids(&state.submitted),
-            expected,
-            "in a Bitcoin block: {in_block}"
-        );
-        assert_eq!(response["already_held"], serde_json::json!([checkpoint]));
     }
 }
 
@@ -1196,88 +940,111 @@ async fn finalize_checkpoint_psbt_counts_a_copy_of_the_checkpoint_sent_meanwhile
     }
 }
 
-/// An input whose parent transaction the node does not know: the error is the node's
-/// missing-inputs reason, not a spent input.
-#[tokio::test]
-async fn finalize_checkpoint_psbt_with_an_input_of_an_unknown_transaction_gives_the_node_reason() {
-    let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
-    params.signatures = posted;
-    let psbt = bitcoin::Psbt::deserialize(
-        &base64::engine::general_purpose::STANDARD
-            .decode(&params.unsigned_psbt_base64)
-            .unwrap(),
-    )
-    .unwrap();
-    wallet.0.lock().unwrap().missing = vec![psbt.unsigned_tx.input[0].previous_output];
-
-    let error = finalize(&data, &params).await.unwrap_err();
-
-    assert!(error.contains("missing-inputs"), "{error}");
-    assert!(!error.contains("input spent"), "{error}");
-    assert!(wallet.0.lock().unwrap().submitted.is_empty());
+/// How the node rejects a transaction.
+#[derive(Clone, Copy, Debug)]
+enum Rejection {
+    Invalid,
+    RpcFailure,
+    InputSpentInMempool,
+    InputSpentInBitcoinBlock,
+    InputOfAnUnknownTransaction,
 }
 
-/// A checkpoint and a batch-transfer transaction that the node both holds: success, nothing sent.
+/// A checkpoint that the node rejects: an error with the node's reason or the transaction that
+/// spent an input, and neither the checkpoint nor its batch-transfer transaction is sent.
 #[tokio::test]
-async fn finalize_checkpoint_psbt_of_transactions_the_node_holds_sends_nothing() {
-    let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
-    params.signatures = posted;
-    let (params, checkpoint, batch_transfer) = with_batch_transfer(&params);
-    finalize(&data, &params).await.unwrap();
-    let sends = |wallet: &WalletRpc| {
+async fn finalize_checkpoint_psbt_of_a_rejected_checkpoint_sends_nothing() {
+    use Rejection::*;
+    for rejection in [
+        Invalid,
+        RpcFailure,
+        InputSpentInMempool,
+        InputSpentInBitcoinBlock,
+        InputOfAnUnknownTransaction,
+    ] {
+        let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
+        params.signatures = posted;
+        let (params, _, _) = with_batch_transfer(&params);
+        let checkpoint = checkpoint_of(&params);
+        let input = checkpoint.input[0].previous_output;
+        let conflict = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![checkpoint.input[0].clone()],
+            output: vec![],
+        };
+        let (named, not_named, earlier_calls) = {
+            let mut state = wallet.0.lock().unwrap();
+            let (named, not_named) = match rejection {
+                Invalid => {
+                    state.invalid.push(checkpoint.compute_txid());
+                    (None, None)
+                }
+                RpcFailure => {
+                    state.failing.push(checkpoint.compute_txid());
+                    (None, None)
+                }
+                InputSpentInMempool => {
+                    state.submitted.push(conflict.clone());
+                    (Some(conflict.compute_txid().to_string()), None)
+                }
+                InputSpentInBitcoinBlock => {
+                    state.spent_in_block.push(input);
+                    (None, None)
+                }
+                InputOfAnUnknownTransaction => {
+                    state.missing.push(input);
+                    (Some("missing-inputs".to_string()), Some("input spent"))
+                }
+            };
+            (named, not_named, state.calls.len())
+        };
+        let earlier_submitted = txids(&wallet.0.lock().unwrap().submitted);
+
+        let error = finalize(&data, &params).await.unwrap_err();
+
+        if let Some(text) = named {
+            assert!(error.contains(&text), "{rejection:?}: {error}");
+        }
+        if let Some(text) = not_named {
+            assert!(!error.contains(text), "{rejection:?}: {error}");
+        }
         let state = wallet.0.lock().unwrap();
-        state
-            .calls
-            .iter()
-            .filter(|c| *c == "sendrawtransaction")
-            .count()
-    };
-    assert_eq!(sends(&wallet), 2);
-
-    let response = finalize(&data, &params).await.unwrap();
-
-    assert_eq!(sends(&wallet), 2);
-    assert_eq!(
-        txids(&wallet.0.lock().unwrap().submitted),
-        vec![checkpoint, batch_transfer]
-    );
-    assert_eq!(
-        response["already_held"],
-        serde_json::json!([checkpoint, batch_transfer])
-    );
+        let calls = &state.calls[earlier_calls..];
+        assert!(!calls.is_empty(), "{rejection:?}");
+        for method in ["submitpackage", "sendrawtransaction"] {
+            assert!(
+                !calls.iter().any(|c| c == method),
+                "{method}, {rejection:?}"
+            );
+        }
+        assert_eq!(txids(&state.submitted), earlier_submitted, "{rejection:?}");
+    }
 }
 
-/// An input of the checkpoint spent by another transaction in the mempool: the error names that
-/// transaction and nothing is sent.
+/// A batch-transfer transaction that the node rejects after the checkpoint is sent: an error.
 #[tokio::test]
-async fn finalize_checkpoint_psbt_with_an_input_spent_by_another_transaction_names_it() {
-    let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
-    params.signatures = posted;
-    let (params, _, _) = with_batch_transfer(&params);
-    let psbt = bitcoin::Psbt::deserialize(
-        &base64::engine::general_purpose::STANDARD
-            .decode(&params.unsigned_psbt_base64)
-            .unwrap(),
-    )
-    .unwrap();
-    let conflict = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![psbt.unsigned_tx.input[0].clone()],
-        output: vec![],
-    };
-    wallet.0.lock().unwrap().submitted.push(conflict.clone());
+async fn finalize_checkpoint_psbt_with_a_rejected_batch_transfer_fails_after_sending_the_checkpoint(
+) {
+    for rejection in [Rejection::Invalid, Rejection::RpcFailure] {
+        let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
+        params.signatures = posted;
+        let (params, checkpoint, batch_transfer) = with_batch_transfer(&params);
+        {
+            let mut state = wallet.0.lock().unwrap();
+            match rejection {
+                Rejection::Invalid => state.invalid.push(batch_transfer),
+                _ => state.failing.push(batch_transfer),
+            }
+        }
 
-    let error = finalize(&data, &params).await.unwrap_err();
+        assert!(finalize(&data, &params).await.is_err(), "{rejection:?}");
 
-    assert!(
-        error.contains(&conflict.compute_txid().to_string()),
-        "{error}"
-    );
-    assert_eq!(
-        txids(&wallet.0.lock().unwrap().submitted),
-        vec![conflict.compute_txid()]
-    );
+        assert!(
+            txids(&wallet.0.lock().unwrap().submitted).contains(&checkpoint),
+            "{rejection:?}"
+        );
+    }
 }
 
 /// A checkpoint transaction whose sending stalls at the node leaves a read-only method answering

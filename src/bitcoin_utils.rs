@@ -954,6 +954,7 @@ pub fn verify_schnorr_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{txids, wallet_output, WalletRpc, WalletState};
     use bitcoin::opcodes::all::OP_CSV;
     use bitcoincore_rpc::jsonrpc;
     use proptest::prelude::*;
@@ -1084,6 +1085,113 @@ mod tests {
         );
         assert_eq!(mempool_rejection(&accepted), None);
         assert!(mempool_rejection(&[]).is_some());
+    }
+
+    /// A transaction that spends a wallet output.
+    fn transaction_to_submit() -> Transaction {
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: wallet_output(0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: script::Builder::new().push_opcode(OP_TRUE).into_script(),
+            }],
+        }
+    }
+
+    #[test]
+    fn submit_transaction_sends_a_new_transaction_on_its_own() {
+        let wallet = WalletRpc::default();
+        let tx = transaction_to_submit();
+
+        assert!(submit_transaction(&wallet.client(), &tx).is_ok());
+
+        let state = wallet.0.lock().unwrap();
+        let sends = state
+            .calls
+            .iter()
+            .filter(|c| *c == "sendrawtransaction")
+            .count();
+        assert_eq!(sends, 1);
+        assert_eq!(state.submitted, vec![tx]);
+        assert!(!state.calls.iter().any(|c| c == "submitpackage"));
+    }
+
+    #[test]
+    fn submit_transaction_counts_a_transaction_in_the_mempool_or_in_a_bitcoin_block_as_submitted() {
+        for in_block in [false, true] {
+            let wallet = WalletRpc::default();
+            let tx = transaction_to_submit();
+            {
+                let mut state = wallet.0.lock().unwrap();
+                if in_block {
+                    state.confirmed.push(tx.clone());
+                } else {
+                    state.submitted.push(tx.clone());
+                }
+            }
+
+            assert!(
+                submit_transaction(&wallet.client(), &tx).is_ok(),
+                "in a Bitcoin block: {in_block}"
+            );
+        }
+    }
+
+    /// The error per node answer. An input spent by a mempool transaction names that transaction.
+    #[test]
+    fn submit_transaction_refuses_an_invalid_transaction_a_spent_input_and_an_rpc_failure() {
+        type SetUp = fn(&mut WalletState, &Transaction);
+        type Expected = fn(&BitcoinUtilsError) -> bool;
+        let cases: [(&str, SetUp, Expected); 4] = [
+            (
+                "invalid",
+                |state, tx| state.invalid.push(tx.compute_txid()),
+                |e| matches!(e, BitcoinUtilsError::MempoolAcceptanceFailed(_)),
+            ),
+            (
+                "input spent in the mempool",
+                |state, tx| {
+                    state.submitted.push(Transaction {
+                        version: transaction::Version::TWO,
+                        lock_time: LockTime::ZERO,
+                        input: tx.input.clone(),
+                        output: vec![],
+                    })
+                },
+                |e| matches!(e, BitcoinUtilsError::InputSpent(_)),
+            ),
+            (
+                "input spent in a Bitcoin block",
+                |state, tx| state.spent_in_block.push(tx.input[0].previous_output),
+                |e| matches!(e, BitcoinUtilsError::InputSpent(_)),
+            ),
+            (
+                "RPC failure",
+                |state, tx| state.failing.push(tx.compute_txid()),
+                |e| matches!(e, BitcoinUtilsError::BitcoinRpcError(_)),
+            ),
+        ];
+        let tx = transaction_to_submit();
+        for (case, set_up, expected) in cases {
+            let wallet = WalletRpc::default();
+            set_up(&mut wallet.0.lock().unwrap(), &tx);
+
+            let error = submit_transaction(&wallet.client(), &tx).unwrap_err();
+
+            assert!(expected(&error), "{case}: {error}");
+            let spender = txids(&wallet.0.lock().unwrap().submitted);
+            if let Some(spender) = spender.first() {
+                assert!(
+                    error.to_string().contains(&spender.to_string()),
+                    "{case}: {error}"
+                );
+            }
+        }
     }
 
     #[test]
