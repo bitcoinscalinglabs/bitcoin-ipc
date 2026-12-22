@@ -1108,6 +1108,41 @@ pub fn latest_checkpoint_at(
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct GetCheckpointsMissingBatchTransferParams {
+    subnet_id: SubnetId,
+}
+
+pub async fn get_checkpoints_missing_batch_transfer(
+    data: Data<Arc<ServerData>>,
+    Params(params): Params<GetCheckpointsMissingBatchTransferParams>,
+) -> Result<Vec<u64>, JsonRpcError> {
+    info!("getcheckpointsmissingbatchtransfer: {}", params.subnet_id);
+    Ok(checkpoints_missing_batch_transfer(
+        &data.db,
+        params.subnet_id,
+    )?)
+}
+
+/// The subnet heights, in ascending order, of the recorded checkpoints of the subnet whose
+/// batch-transfer transaction is not recorded: the saved checkpoint transactions.
+pub fn checkpoints_missing_batch_transfer(
+    db: &db::HeedDb,
+    subnet_id: SubnetId,
+) -> Result<Vec<u64>, RpcError> {
+    let txn = db.read_txn()?;
+    let mut heights = vec![];
+    for tx in db.get_transactions_txn(&txn)? {
+        let checkpoint = IpcCheckpointSubnetMsg::from_checkpoint_tx(db, &txn, &tx)
+            .map_err(|e| RpcError::InternalError(e.to_string()))?;
+        if checkpoint.subnet_id == subnet_id {
+            heights.push(checkpoint.checkpoint_height);
+        }
+    }
+    heights.sort();
+    Ok(heights)
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct GenMultisigSpendPsbtParams {
     subnet_id: SubnetId,
@@ -3060,6 +3095,10 @@ pub fn make_rpc_server(server_data: Arc<ServerData>) -> RpcServer {
         .with_method("gencheckpointpsbt", gen_checkpoint_psbt)
         .with_method("finalizecheckpointpsbt", finalize_checkpoint_psbt)
         .with_method("getsubnetcheckpoint", get_subnet_checkpoint)
+        .with_method(
+            "getcheckpointsmissingbatchtransfer",
+            get_checkpoints_missing_batch_transfer,
+        )
         // stake changes
         .with_method("stakecollateral", stake_collateral)
         .with_method("unstakecollateral", unstake_collateral)

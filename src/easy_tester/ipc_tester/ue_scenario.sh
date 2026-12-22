@@ -42,6 +42,7 @@ CHECKS=()
 STOPPED_PROVIDER=""
 PAUSED_MONITOR_PID=""
 STOPPED_L2_NODE=""
+STOPPED_RELAYERS=""
 OUTAGE_LOG_NODE=""
 OUTAGE_LOG_SINCE=""
 OUTAGE_LOG_LABEL=""
@@ -271,6 +272,14 @@ component_pid() {
   echo "$pid"
 }
 start_provider() { provider --env "/root/.ipc/validator$1/.env" >> "$LOGS/provider-validator$1.log" 2>&1 & }
+# The checkpoint relayers of validators 1-4, as the spin-up starts them.
+start_relayers() {
+  local n
+  for n in 1 2 3 4; do
+    RUST_LOG=debug nohup ipc-cli --config-path "/root/.ipc/validator$n/config.toml" checkpoint relayer \
+      --subnet "$SUBNET" --checkpoint-interval-sec 5 >> "$LOGS/relayer-subnet-a-validator$n.log" 2>&1 &
+  done
+}
 # Validator n runs exactly one provider, whatever its environment file.
 one_provider() { [ "$(pgrep -fc "^provider --env /root/\.ipc/validator$1/")" -eq 1 ]; }
 
@@ -293,6 +302,7 @@ restore_outage_components() {
       sleep 2
     done
   fi
+  if [ -n "$STOPPED_RELAYERS" ] && ! pgrep -f "checkpoint relayer" >/dev/null; then start_relayers; fi
   if [ -n "$STOPPED_L2_NODE" ]; then
     docker start "validator-$STOPPED_L2_NODE-fendermint" \
       "validator-$STOPPED_L2_NODE-cometbft" "validator-$STOPPED_L2_NODE-ethapi" >/dev/null || restored=1
@@ -978,6 +988,21 @@ step_traffic() {
   wait_checkpoints 2
   wait_for "withdrawal of $WITHDRAWAL sats paid to $to" 0 received_is "$to" "$WITHDRAWAL"
   wait_deposit "$IPC_ADDRESS_OF_USER_2" "$before2" "$DEPOSIT"
+}
+
+step_checkpoint_held_back() {
+  say "a checkpoint with a withdrawal, held back from Bitcoin while the relayers are stopped, is sent once they run again"
+  local to cp_before; to=$(new_btc_address)
+  pkill -f "checkpoint relayer" || true
+  STOPPED_RELAYERS=1
+  cp_before=$(cp_number)
+  cli user1 cross-msg release --from "$IPC_ADDRESS_OF_USER_1" --subnet "$SUBNET" btc --to "$to" "$WITHDRAWAL"
+  sleep $(( 3 * CHECK_PERIOD ))  # several checkpoint periods at 1 s subnet blocks
+  check "no checkpoint recorded while the relayers are stopped" [ "$(cp_number)" -eq "$cp_before" ]
+  start_relayers
+  STOPPED_RELAYERS=""
+  wait_checkpoints 1
+  wait_for "withdrawal of $WITHDRAWAL sats paid to $to" 0 received_is "$to" "$WITHDRAWAL"
 }
 
 step_removal() {
@@ -1745,7 +1770,7 @@ sys.exit(1 if totals["FAIL"] else 0)
 PY
 }
 
-ALL_STEPS="create bootstrap commitment_queries spin_up eots_finality eots_nonce_seeds epoch_checkpoint_timing deposits provider_outage monitor_outage join_v5 traffic removal exit spent_commitment_queries rejoin steady l2_replay one_provider_two_subnets"
+ALL_STEPS="create bootstrap commitment_queries spin_up eots_finality eots_nonce_seeds epoch_checkpoint_timing deposits provider_outage monitor_outage join_v5 traffic removal exit spent_commitment_queries rejoin steady checkpoint_held_back l2_replay one_provider_two_subnets"
 FIXTURE_STEPS="checkpoint_fixture checkpoint_invariants"
 PAIR_STEPS="provider_key_isolation bootstrap_a bootstrap_b bootstrap_a_queries bootstrap_b_queries bootstrap_pair"
 
@@ -1778,7 +1803,7 @@ step_timeout() {
     removal) base=900 ;;
     epoch_checkpoint_timing|provider_outage|monitor_outage|l2_replay|one_provider_two_subnets) base=1440 ;;
     join_v5|exit) base=600 ;;
-    deposits|checkpoint_fixture|traffic|steady) base=960 ;;
+    deposits|checkpoint_fixture|traffic|steady|checkpoint_held_back) base=960 ;;
     eots_finality) base=360 ;;
     bootstrap|bootstrap_a|bootstrap_b) base=180 ;;
     checkpoint_invariants) echo $((12 * EPOCH_LENGTH + 900)); return ;;
@@ -1795,6 +1820,7 @@ dependencies() {
     join_v5) echo 'deposits_sent epoch_checkpoint_timing' ;;
     provider_outage|monitor_outage|l2_replay) echo checkpoint_fixture ;;
     traffic) echo 'join_v5 deposits_sent' ;;
+    checkpoint_held_back) echo deposits_sent ;;
     removal) echo join_v5 ;;
     exit|rejoin) echo v5_context ;;
     spent_commitment_queries) echo exit_spent ;;

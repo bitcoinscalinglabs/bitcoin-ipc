@@ -104,6 +104,11 @@ fn transaction_key(txid: &Txid) -> String {
     format!("{TRANSACTIONS_KEY}:{}", txid)
 }
 
+fn deserialize_transaction(tx_bytes: &[u8]) -> Result<bitcoin::Transaction, DbError> {
+    bitcoin::consensus::deserialize(tx_bytes)
+        .map_err(|_| DbError::TypeConversionError("Failed to deserialize transaction".to_string()))
+}
+
 fn committee_key(subnet_id: SubnetId, committee_number: u64) -> String {
     format!("{COMMITTEE_KEY}:{}:{}", subnet_id, committee_number)
 }
@@ -1348,6 +1353,8 @@ pub trait DatabaseCore {
         txn: &RoTxn,
         txid: &Txid,
     ) -> Result<Option<bitcoin::Transaction>, DbError>;
+    /// Every saved transaction.
+    fn get_transactions_txn(&self, txn: &RoTxn) -> Result<Vec<bitcoin::Transaction>, DbError>;
     /// Saves `tx` without its witnesses, which leave its txid unchanged.
     fn save_transaction(&self, txn: &mut RwTxn, tx: &bitcoin::Transaction) -> Result<(), DbError>;
     fn delete_transaction(&self, txn: &mut RwTxn, txid: &Txid) -> Result<(), DbError>;
@@ -1946,14 +1953,16 @@ impl DatabaseCore for HeedDb {
         let key = transaction_key(txid);
 
         match self.transactions_db.get(txn, &key)? {
-            Some(tx_bytes) => {
-                let tx = bitcoin::consensus::deserialize(&tx_bytes).map_err(|_| {
-                    DbError::TypeConversionError("Failed to deserialize transaction".to_string())
-                })?;
-                Ok(Some(tx))
-            }
+            Some(tx_bytes) => Ok(Some(deserialize_transaction(&tx_bytes)?)),
             None => Ok(None),
         }
+    }
+
+    fn get_transactions_txn(&self, txn: &RoTxn) -> Result<Vec<bitcoin::Transaction>, DbError> {
+        self.transactions_db
+            .iter(txn)?
+            .map(|entry| deserialize_transaction(&entry?.1))
+            .collect()
     }
 
     fn save_transaction(&self, txn: &mut RwTxn, tx: &bitcoin::Transaction) -> Result<(), DbError> {

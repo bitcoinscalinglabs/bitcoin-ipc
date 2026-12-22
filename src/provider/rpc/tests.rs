@@ -3882,3 +3882,74 @@ async fn checkpoint_plan_of_the_parent_finalities_at_the_cutoffs() {
         assert_eq!(plan.change_address, f.epoch_address(change), "{case}");
     }
 }
+
+/// Only the saved checkpoint transactions of the subnet are listed, by subnet height.
+#[test]
+fn checkpoints_missing_batch_transfer_lists_the_saved_checkpoint_transactions_of_the_subnet() {
+    crate::eth_utils::set_fvm_network();
+    let db = create_test_db();
+    let a = generate_subnet(3);
+    let b = generate_subnet(3);
+    let checkpoint_tx = |source: &db::SubnetState, height: u64| {
+        let msg = IpcCheckpointSubnetMsg {
+            subnet_id: source.id,
+            checkpoint_hash:
+                <bitcoin::hashes::sha256::Hash as bitcoin::hashes::Hash>::from_byte_array(
+                    [height as u8; 32],
+                ),
+            checkpoint_height: height,
+            next_committee_configuration_number: 0,
+            withdrawals: vec![],
+            transfers: vec![crate::ipc_lib::IpcCrossSubnetTransfer {
+                amount: Amount::from_sat(30_000),
+                destination_subnet_id: a.id,
+                subnet_multisig_address: Some(a.committee.multisig_address.clone()),
+                subnet_user_address: create_rand_eth_addr(),
+            }],
+            token_registrations: vec![],
+            token_supply_adjustments: vec![],
+            token_transfers: vec![],
+            slash_signatures: vec![],
+            unstakes: vec![],
+            change_address: Some(source.committee.multisig_address.clone()),
+            is_kill_checkpoint: false,
+            is_rotation_checkpoint: false,
+        };
+        let mut utxo = crate::test_utils::create_rand_utxo_entry(Some(Amount::from_sat(200_000)));
+        utxo.script_pub_key = source.committee.address_checked().script_pubkey();
+        msg.to_checkpoint_psbt(
+            &source.committee,
+            &source.committee,
+            crate::DEFAULT_BTC_FEE_RATE,
+            &[utxo],
+        )
+        .unwrap()
+        .unsigned_tx
+    };
+    let mut txn = db.write_txn().unwrap();
+    for subnet in [&a, &b] {
+        db.save_subnet_state(&mut txn, subnet.id, subnet).unwrap();
+    }
+    for tx in [
+        checkpoint_tx(&a, 30),
+        checkpoint_tx(&b, 20),
+        checkpoint_tx(&a, 10),
+    ] {
+        db.save_transaction(&mut txn, &tx).unwrap();
+    }
+    txn.commit().unwrap();
+
+    assert_eq!(
+        checkpoints_missing_batch_transfer(&db, a.id).unwrap(),
+        vec![10, 30]
+    );
+    assert_eq!(
+        checkpoints_missing_batch_transfer(&db, b.id).unwrap(),
+        vec![20]
+    );
+    assert!(
+        checkpoints_missing_batch_transfer(&db, generate_subnet_id())
+            .unwrap()
+            .is_empty()
+    );
+}
