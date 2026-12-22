@@ -46,6 +46,9 @@ services:
       - HOST_ADDR=${HOST_ADDR:-host.docker.internal}
       # Seconds between blocks mined by the devnet miner (scripts/miner.sh)
       - BLOCK_INTERVAL=${BLOCK_INTERVAL:-20}
+      # Seconds between two reads of the Bitcoin tip by each monitor, kept well below BLOCK_INTERVAL
+      # because a provider refuses transactions until its monitor has processed tip - CONFIRMATIONS
+      - MONITOR_POLL_INTERVAL=${MONITOR_POLL_INTERVAL:-0.2}
       # A Bitcoin block is final once at least this many Bitcoin blocks are on top of it (every monitor and provider)
       - CONFIRMATIONS=${CONFIRMATIONS:-0}
       # Emission-chain runtime config for the monitor/provider (default off). ACTIVATION_HEIGHT

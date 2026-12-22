@@ -28,6 +28,16 @@ impl<T: DatabaseCore + DatabaseRewardExtensions + Clone> Database for T {}
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// The time between two reads of the Bitcoin tip, from `MONITOR_POLL_INTERVAL` in seconds (a
+/// fraction allowed); the default for a missing, unparsable or non-positive value.
+fn poll_interval_of(value: Option<&str>) -> Duration {
+    value
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|&secs| secs > 0.0)
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .unwrap_or(DEFAULT_POLL_INTERVAL)
+}
+
 /// Default blocks per batched fetch during cold sync; override with
 /// `MONITOR_SYNC_BATCH_SIZE`. Higher cuts round-trips but raises per-batch
 /// memory (≈ N × block size).
@@ -85,9 +95,7 @@ async fn main() {
     let cancel_token = CancellationToken::new();
 
     // Set poll interval
-    let poll_interval = std::env::var("MONITOR_POLL_INTERVAL")
-        .map(|s| Duration::from_secs(s.parse::<u64>().unwrap_or(DEFAULT_POLL_INTERVAL.as_secs())))
-        .unwrap_or(DEFAULT_POLL_INTERVAL);
+    let poll_interval = poll_interval_of(std::env::var("MONITOR_POLL_INTERVAL").ok().as_deref());
 
     // Cold-sync batch size (number of blocks per batched RPC round-trip)
     let sync_batch_size = std::env::var("MONITOR_SYNC_BATCH_SIZE")
@@ -1016,6 +1024,23 @@ pub enum MonitorError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_poll_interval_accepts_a_fraction_of_a_second() {
+        assert_eq!(poll_interval_of(Some("0.2")), Duration::from_millis(200));
+        assert_eq!(poll_interval_of(Some("3")), Duration::from_secs(3));
+        for value in [
+            None,
+            Some(""),
+            Some("fast"),
+            Some("0"),
+            Some("-1"),
+            Some("NaN"),
+            Some("inf"),
+        ] {
+            assert_eq!(poll_interval_of(value), DEFAULT_POLL_INTERVAL, "{value:?}");
+        }
+    }
     use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::{sha256, Hash};
