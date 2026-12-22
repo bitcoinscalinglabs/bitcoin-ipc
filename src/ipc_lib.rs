@@ -2290,7 +2290,7 @@ impl IpcCheckpointSubnetMsg {
         let outputs = self.checkpoint_outputs();
         if self.has_batch_data() {
             debug_assert_eq!(tx_outs.len(), outputs.commitment());
-            let (commit_tx_out, _, _) = self.make_batched_transfer(fee_rate, &signer.address)?;
+            let (commit_tx_out, _, _) = self.make_batched_transfer(fee_rate, change_address)?;
             tx_outs.push(commit_tx_out);
 
             for (txid20, total_amount) in transfer_batches(&self.transfers) {
