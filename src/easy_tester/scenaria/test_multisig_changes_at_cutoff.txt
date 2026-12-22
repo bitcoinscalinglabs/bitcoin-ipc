@@ -1,4 +1,4 @@
-# A multisig stake or unstake in the cutoff block H_1 is in C_2, one in H_1 + 1 or H_1 + 2 is in C_3, and C_e is empty when every member unstakes its whole collateral.
+# A multisig stake or unstake in the cutoff block H_1 is in C_2, one in H_1 + 1 or H_1 + 2 is in C_3, and C_e is empty when every member unstakes its whole collateral. Output 0 of the batch-transfer transaction of the rotation checkpoint of epoch 2 is a fund UTXO of C_2.
 
 setup
 
@@ -67,10 +67,21 @@ expect result.validator4.collateral = 100_000_000
 read withdrawals subnet1
 expect result.count = 1
 expect result.validator2 = 10_000_000
-# the rotation checkpoint of epoch 2
+# the rotation checkpoint of epoch 2, with a batch-transfer transaction
+register_token subnet1 TokenA TKA 1000
 checkpoint subnet1 subnet2
 
 block 124
+read subnet_state subnet1
+expect result.last_rotation_epoch = 2
+expect result.committee_number = 3
+# Output 0 of the batch-transfer transaction, then the change, both of C_2 (configuration 3)
+read fund_utxos subnet1
+expect result.count = 2
+expect result.0.accepted_height = 123
+expect result.0.value = 1100
+expect result.0.committee_number = 3
+expect result.1.committee_number = 3
 read validators subnet1 current
 expect result.waiting = false
 expect result.validator1.collateral = 150_000_000

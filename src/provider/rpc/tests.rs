@@ -662,14 +662,30 @@ async fn checkpoint_of_params(
     data: &Arc<ServerData>,
     params: serde_json::Value,
 ) -> (bitcoin::Psbt, Option<bitcoin::Transaction>) {
-    let response = gen_checkpoint_psbt(Data::new(data.clone()), Params(params))
-        .await
-        .unwrap_or_else(|e| {
-            panic!(
-                "checkpoint RPC failed: {}",
-                serde_json::to_string(&e).unwrap()
-            )
-        });
+    checkpoint_of_response(gen_checkpoint_psbt(Data::new(data.clone()), Params(params)).await)
+}
+
+/// The checkpoint and batch-transfer transaction from the provider's dev route
+#[cfg(feature = "dev")]
+async fn dev_checkpoint_and_reveal(
+    data: &Arc<ServerData>,
+    msg: IpcCheckpointSubnetMsg,
+    previous: Option<u64>,
+    p_h: u64,
+) -> (bitcoin::Psbt, Option<bitcoin::Transaction>) {
+    let params = checkpoint_request(&msg, previous, p_h);
+    checkpoint_of_response(dev_gen_checkpoint_psbt(Data::new(data.clone()), Params(params)).await)
+}
+
+fn checkpoint_of_response(
+    response: Result<GenCheckpointPsbtResponse, JsonRpcError>,
+) -> (bitcoin::Psbt, Option<bitcoin::Transaction>) {
+    let response = response.unwrap_or_else(|e| {
+        panic!(
+            "checkpoint RPC failed: {}",
+            serde_json::to_string(&e).unwrap()
+        )
+    });
     let response = serde_json::to_value(response).unwrap();
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(response["unsigned_psbt_base64"].as_str().unwrap())
@@ -2006,7 +2022,8 @@ async fn providers_with_and_without_the_recorded_rotation_checkpoint_build_the_s
 }
 
 /// Output 0 of the batch-transfer transaction pays `MS` of the checkpoint's configuration: `MS(C_2)`
-/// for the rotation checkpoint of epoch 2 (`P_h = 1090`), `MS(C_1)` for the checkpoint before it.
+/// for the rotation checkpoint of epoch 2 (`P_h = 1090`), `MS(C_1)` for the checkpoint before it,
+/// from the provider's checkpoint route and from its dev route.
 #[tokio::test]
 async fn the_batch_transfer_transaction_pays_output_0_to_the_multisig_of_the_checkpoint_configuration(
 ) {
@@ -2024,14 +2041,25 @@ async fn the_batch_transfer_transaction_pays_output_0_to_the_multisig_of_the_che
     set_processed(&data, 1095);
     for (previous, p_h, rotation, multisig) in [(1089, 1090, true, &c_2), (1088, 1089, false, &c_1)]
     {
-        let (psbt, reveal) =
-            provider_checkpoint_and_reveal(&data, request.clone(), Some(previous), p_h).await;
-        assert_checkpoint(&psbt, rotation, &c_1, multisig);
-        assert_eq!(
-            reveal.unwrap().output[0].script_pubkey,
-            multisig.script_pubkey(),
-            "P_h = {p_h}"
-        );
+        let built = vec![
+            (
+                "checkpoint route",
+                provider_checkpoint_and_reveal(&data, request.clone(), Some(previous), p_h).await,
+            ),
+            #[cfg(feature = "dev")]
+            (
+                "dev route",
+                dev_checkpoint_and_reveal(&data, request.clone(), Some(previous), p_h).await,
+            ),
+        ];
+        for (route, (psbt, reveal)) in built {
+            assert_checkpoint(&psbt, rotation, &c_1, multisig);
+            assert_eq!(
+                reveal.unwrap().output[0].script_pubkey,
+                multisig.script_pubkey(),
+                "{route}, P_h = {p_h}"
+            );
+        }
     }
 }
 
