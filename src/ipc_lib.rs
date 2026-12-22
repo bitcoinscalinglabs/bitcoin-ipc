@@ -450,6 +450,7 @@ impl IpcCreateSubnetMsg {
     pub fn submit_to_bitcoin(
         &self,
         rpc: &bitcoincore_rpc::Client,
+        tip: u64,
     ) -> Result<SubnetId, IpcLibError> {
         let subnet_data = self.to_bytes().map_err(|e| {
             error!("Could not serialize create subnet msg: {}", e);
@@ -469,6 +470,7 @@ impl IpcCreateSubnetMsg {
             &subnet_data,
             None,
             None,
+            tip,
         )?;
 
         let commit_txid = commit_tx.compute_txid();
@@ -745,6 +747,7 @@ impl IpcJoinSubnetMsg {
         &self,
         rpc: &bitcoincore_rpc::Client,
         multisig_address: &bitcoin::Address,
+        tip: u64,
     ) -> Result<Txid, IpcLibError> {
         let subnet_data = self.to_bytes().map_err(|e| {
             error!("Could not serialize join subnet msg: {}", e);
@@ -764,6 +767,7 @@ impl IpcJoinSubnetMsg {
             &subnet_data,
             Some(self.collateral),
             None,
+            tip,
         )?;
 
         let commit_txid = commit_tx.compute_txid();
@@ -1104,6 +1108,7 @@ impl IpcJoinUeMsg {
             &data,
             None,
             Some(collateral),
+            next_height - 1,
         )?;
 
         crate::collateral::check_join_ue(&secp, &reveal_tx, 0, &commit_tx, next_height, context)?;
@@ -1386,6 +1391,7 @@ impl IpcFundSubnetMsg {
         &self,
         rpc: &bitcoincore_rpc::Client,
         multisig_address: &bitcoin::Address,
+        tip: u64,
     ) -> Result<Txid, IpcLibError> {
         info!(
             "Submitting fund subnet msg to bitcoin. Multisig address = {}. Amount={}",
@@ -1395,7 +1401,7 @@ impl IpcFundSubnetMsg {
         let fund_tx = self.to_tx(multisig_address)?;
 
         // Construct, fund and sign the transaction
-        let fund_tx = crate::wallet::fund_tx(rpc, fund_tx, None)?;
+        let fund_tx = crate::wallet::fund_tx(rpc, fund_tx, tip, None)?;
         trace!("Fund msg funded TX: {fund_tx:?}");
         let fund_tx = crate::wallet::sign_tx(rpc, fund_tx)?;
         trace!("Fund msg signed TX: {fund_tx:?}");
@@ -3730,6 +3736,7 @@ impl IpcStakeCollateralMsg {
         &self,
         rpc: &bitcoincore_rpc::Client,
         multisig_address: &bitcoin::Address,
+        tip: u64,
     ) -> Result<Txid, IpcLibError> {
         info!(
             "Submitting stake collateral msg to bitcoin. Multisig address = {}. Amount={}",
@@ -3739,7 +3746,7 @@ impl IpcStakeCollateralMsg {
         let tx = self.to_tx(multisig_address)?;
 
         // Construct, fund and sign the stake transaction
-        let tx = crate::wallet::fund_tx(rpc, tx, None)?;
+        let tx = crate::wallet::fund_tx(rpc, tx, tip, None)?;
         trace!("Stake msg funded TX: {tx:?}");
         let tx = crate::wallet::sign_tx(rpc, tx)?;
         trace!("Stake msg signed TX: {tx:?}");
@@ -4191,6 +4198,7 @@ impl IpcUnstakeCollateralMsg {
         rpc: &bitcoincore_rpc::Client,
         multisig_address: &bitcoin::Address,
         secret_key: bitcoin::secp256k1::SecretKey,
+        tip: u64,
     ) -> Result<Txid, IpcLibError> {
         info!(
             "Submitting unstake collateral msg to bitcoin. Multisig address = {} Validator XPK = {:?} Amount={}",
@@ -4204,7 +4212,7 @@ impl IpcUnstakeCollateralMsg {
         let tx = self.to_tx(fee_rate, multisig_address, signature)?;
 
         // Construct, fund and sign the stake transaction
-        let mut tx = crate::wallet::fund_tx(rpc, tx, None)?;
+        let mut tx = crate::wallet::fund_tx(rpc, tx, tip, None)?;
         trace!("Unstake msg funded TX (empty signature): {tx:?}");
 
         let first_prev_txid = tx
@@ -4587,6 +4595,7 @@ impl IpcKillSubnetMsg {
         rpc: &bitcoincore_rpc::Client,
         multisig_address: &bitcoin::Address,
         secret_key: bitcoin::secp256k1::SecretKey,
+        tip: u64,
     ) -> Result<Txid, IpcLibError> {
         info!(
             "Submitting kill subnet msg to bitcoin. Multisig address = {} Validator XPK = {:?}",
@@ -4600,7 +4609,7 @@ impl IpcKillSubnetMsg {
         let tx = self.to_tx(fee_rate, multisig_address, signature)?;
 
         // Construct, fund and sign the stake transaction
-        let mut tx = crate::wallet::fund_tx(rpc, tx, None)?;
+        let mut tx = crate::wallet::fund_tx(rpc, tx, tip, None)?;
         trace!("Kill subnet msg funded TX (empty signature): {tx:?}");
 
         let first_prev_txid = tx

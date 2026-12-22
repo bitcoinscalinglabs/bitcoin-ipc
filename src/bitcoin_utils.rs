@@ -9,7 +9,7 @@ use bitcoin::{
     blockdata::{
         locktime::absolute::LockTime,
         script::{self, Builder},
-        transaction::{self, OutPoint, Transaction, TxIn, TxOut},
+        transaction::{self, OutPoint, Sequence, Transaction, TxIn, TxOut},
         witness::Witness,
     },
     hashes::Hash,
@@ -428,6 +428,7 @@ pub fn message_op_return_data(
 /// The reveal transaction spends to the specified final address.
 /// `extra_commit_output`, if given, becomes output 1 of the commit transaction, before
 /// the wallet's change.
+/// Both transactions have nLockTime `tip` and nSequence `0xfffffffe` on every input.
 pub fn create_commit_reveal_txs(
     rpc: &Client,
     secp: &Secp256k1<bitcoin::secp256k1::All>,
@@ -435,6 +436,7 @@ pub fn create_commit_reveal_txs(
     data: &[u8],
     amount_to_send: Option<Amount>,
     extra_commit_output: Option<TxOut>,
+    tip: u64,
 ) -> Result<(Transaction, Transaction), BitcoinUtilsError> {
     trace!(
         "Creating commit-reveal tx for address={}, data={:02x?}",
@@ -509,6 +511,7 @@ pub fn create_commit_reveal_txs(
                 // Second, the taproot control block
                 control_block.serialize(),
             ]),
+            sequence: Sequence::ENABLE_LOCKTIME_NO_RBF,
             ..Default::default()
         }],
         output: vec![TxOut {
@@ -555,7 +558,8 @@ pub fn create_commit_reveal_txs(
     // Fund commit tx
     //
 
-    let commit_tx = crate::wallet::fund_tx(rpc, commit_tx, None)?;
+    let commit_tx = crate::wallet::fund_tx(rpc, commit_tx, tip, None)?;
+    reveal_tx.lock_time = commit_tx.lock_time;
 
     trace!("Commit TX funded: {}", commit_tx.raw_hex());
 

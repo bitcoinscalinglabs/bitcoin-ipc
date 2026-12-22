@@ -2154,6 +2154,147 @@ fn chain_join_ue_and_exit() {
         .is_none());
 }
 
+/// Run with `cargo test --lib nlocktime_tip -- --ignored`: needs bitcoind in PATH.
+/// Each kind, built at `tip`, enters the mempool with nLockTime `tip` and nSequence
+/// `0xfffffffe` on every input.
+#[test]
+#[ignore]
+fn built_transactions_have_nlocktime_tip() {
+    use crate::ipc_lib::{IpcFundSubnetMsg, IpcKillSubnetMsg, IpcStakeCollateralMsg};
+    use bitcoincore_rpc::{Client, RpcApi};
+    let secp = setup();
+    let node = start_bitcoind();
+    let rpc = &node.client;
+    let keypair = test_keypair();
+    let (pubkey, _) = keypair.x_only_public_key();
+    let secret_key = keypair.secret_key();
+    let multisig = rpc.get_new_address(None, None).unwrap().assume_checked();
+    let subnet_id = test_join_msg(pubkey).subnet_id;
+    let create = IpcCreateSubnetMsg {
+        min_validator_stake: Amount::from_sat(10_000),
+        power_unit_exponent: 4,
+        min_validators: 1,
+        bottomup_check_period: 10,
+        active_validators_limit: 10,
+        min_cross_msg_fee: Amount::from_sat(1),
+        whitelist: vec![pubkey],
+        epoch_length: 10,
+        min_timeout: 1,
+        max_timeout: 1000,
+        min_deposit: Amount::from_sat(330),
+        kill_vote_period: 36,
+        kill_delay_period: 5,
+    };
+    let mut join = test_join_msg(pubkey);
+    join.collateral = COLLATERAL;
+    let deposit = IpcFundSubnetMsg {
+        subnet_id,
+        amount: COLLATERAL,
+        address: alloy_primitives::Address::repeat_byte(7),
+    };
+    let stake = IpcStakeCollateralMsg {
+        subnet_id,
+        amount: COLLATERAL,
+        pubkey,
+    };
+    let unstake = IpcUnstakeCollateralMsg {
+        subnet_id,
+        amount: COLLATERAL,
+        pubkey: Some(pubkey),
+    };
+    let kill = IpcKillSubnetMsg {
+        subnet_id,
+        pubkey: Some(pubkey),
+    };
+    let join_ue = |tip: u64| {
+        let mut join = test_join_msg(pubkey);
+        join.collateral = COLLATERAL;
+        IpcJoinUeMsg::new_signed(
+            &secp,
+            join,
+            (tip + 1 + 4 * 10) as u32,
+            &secret_key,
+            &eots_key_of(&pubkey),
+            test_commitment(),
+        )
+    };
+
+    type Submit<'a> = Box<dyn Fn(&Client, u64) + 'a>;
+    let kinds: Vec<(&str, Submit)> = vec![
+        (
+            "create subnet",
+            Box::new(|rpc, tip| {
+                create.submit_to_bitcoin(rpc, tip).unwrap();
+            }),
+        ),
+        (
+            "join",
+            Box::new(|rpc, tip| {
+                join.submit_to_bitcoin(rpc, &multisig, tip).unwrap();
+            }),
+        ),
+        (
+            "join-ue",
+            Box::new(|rpc, tip| {
+                let (commit, reveal) = join_ue(tip)
+                    .build_transactions(rpc, &context(), tip + 1)
+                    .unwrap();
+                crate::bitcoin_utils::submit_to_mempool(rpc, vec![commit, reveal]).unwrap();
+            }),
+        ),
+        (
+            "deposit",
+            Box::new(|rpc, tip| {
+                deposit.submit_to_bitcoin(rpc, &multisig, tip).unwrap();
+            }),
+        ),
+        (
+            "stake",
+            Box::new(|rpc, tip| {
+                stake.submit_to_bitcoin(rpc, &multisig, tip).unwrap();
+            }),
+        ),
+        (
+            "unstake",
+            Box::new(|rpc, tip| {
+                unstake
+                    .submit_to_bitcoin(rpc, &multisig, secret_key, tip)
+                    .unwrap();
+            }),
+        ),
+        (
+            "kill",
+            Box::new(|rpc, tip| {
+                kill.submit_to_bitcoin(rpc, &multisig, secret_key, tip)
+                    .unwrap();
+            }),
+        ),
+    ];
+    let mine_to = rpc.get_new_address(None, None).unwrap().assume_checked();
+    for (kind, submit) in kinds {
+        let tip = rpc.get_block_count().unwrap();
+        submit(rpc, tip);
+        let txids = rpc.get_raw_mempool().unwrap();
+        assert!(!txids.is_empty(), "{kind}: nothing in the mempool");
+        for txid in txids {
+            let tx = rpc.get_raw_transaction(&txid, None).unwrap();
+            assert_eq!(
+                tx.lock_time,
+                absolute::LockTime::from_height(tip as u32).unwrap(),
+                "{kind}"
+            );
+            assert!(
+                tx.input
+                    .iter()
+                    .all(|input| input.sequence == bitcoin::Sequence::ENABLE_LOCKTIME_NO_RBF),
+                "{kind}: {:?}",
+                tx.input
+            );
+        }
+        rpc.generate_to_address(1, &mine_to).unwrap();
+    }
+}
+
 /// Rule 2.6 with `K = 10`, `min_timeout = 1`, `max_timeout = 2`: `E_T` from the join's
 /// block before activation, from `H_0` afterwards
 #[test]

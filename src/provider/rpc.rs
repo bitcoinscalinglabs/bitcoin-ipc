@@ -209,10 +209,10 @@ pub async fn create_subnet(
         error!("Invalid create message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
-    run_blocking(&data, processed_tip).await?;
+    let tip = run_blocking(&data, processed_tip).await?;
 
     let subnet_id = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc)
+        msg.submit_to_bitcoin(&data.btc_rpc, tip)
             .map_err(|e| JsonRpcError::internal(e.to_string()))
     })
     .await?;
@@ -284,7 +284,7 @@ pub async fn join_subnet(
         let join_txid = spawn_join_subnet_ue(server, msg, epochs, nonce_range).await?;
         return Ok(JoinSubnetResponse { join_txid });
     }
-    run_blocking(&data, processed_tip).await?;
+    let tip = run_blocking(&data, processed_tip).await?;
     let genesis_info = subnet_genesis_info(&data, msg.subnet_id)?;
     check_subnet(&data, &genesis_info, &msg)
         .and_then(|()| {
@@ -309,7 +309,7 @@ pub async fn join_subnet(
     let multisig_address = genesis_info.multisig_address();
 
     let join_txid = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address)
+        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, tip)
             .map_err(|e| JsonRpcError::internal(e.to_string()))
     })
     .await?;
@@ -928,7 +928,7 @@ pub async fn fund_subnet(
         error!("Invalid fund message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
-    run_blocking(&data, processed_tip).await?;
+    let tip = run_blocking(&data, processed_tip).await?;
 
     let subnet_state = data
         .db
@@ -960,7 +960,7 @@ pub async fn fund_subnet(
     };
 
     let fund_txid = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address)
+        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, tip)
             .map_err(|e| JsonRpcError::internal(e.to_string()))
     })
     .await?;
@@ -1964,7 +1964,7 @@ pub async fn stake_collateral(
         error!("Invalid stake collateral message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
-    run_blocking(&data, processed_tip).await?;
+    let tip = run_blocking(&data, processed_tip).await?;
 
     let subnet_state = data
         .db
@@ -2019,7 +2019,7 @@ pub async fn stake_collateral(
     let multisig_address = subnet_state.multisig_address();
 
     let txid = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address)
+        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, tip)
             .map_err(|e| JsonRpcError::internal(e.to_string()))
     })
     .await?;
@@ -2115,7 +2115,7 @@ pub async fn unstake_collateral(
         error!("Invalid unstake collateral message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
-    run_blocking(&data, processed_tip).await?;
+    let tip = run_blocking(&data, processed_tip).await?;
 
     let genesis_info = data
         .db
@@ -2174,7 +2174,7 @@ pub async fn unstake_collateral(
     let multisig_address = subnet_state.multisig_address();
 
     let txid = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, validator_sk)
+        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, validator_sk, tip)
             .map_err(|e| JsonRpcError::internal(e.to_string()))
     })
     .await?;
@@ -2356,7 +2356,7 @@ pub async fn kill_subnet(
         error!("Invalid kill subnet message={msg:?}: {err}");
         return Err(RpcError::InvalidParams(err.to_string()).into());
     }
-    run_blocking(&data, processed_tip).await?;
+    let tip = run_blocking(&data, processed_tip).await?;
 
     let genesis_info = data
         .db
@@ -2413,7 +2413,7 @@ pub async fn kill_subnet(
     let multisig_address = subnet_state.multisig_address();
 
     let txid = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, validator_sk)
+        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, validator_sk, tip)
             .map_err(|e| JsonRpcError::internal(e.to_string()))
     })
     .await?;
@@ -2486,7 +2486,7 @@ fn dev_kill_subnet_blocking(
         params.subnet_id,
         params.secret_keys.len()
     );
-    processed_tip(data)?;
+    let tip = processed_tip(data)?;
 
     let genesis_info = data
         .db
@@ -2563,7 +2563,7 @@ fn dev_kill_subnet_blocking(
 
         // Submit to Bitcoin
         let txid = msg
-            .submit_to_bitcoin(&data.btc_rpc, &multisig_address, secret_key)
+            .submit_to_bitcoin(&data.btc_rpc, &multisig_address, secret_key, tip)
             .map_err(|e| {
                 error!("Error submitting kill subnet transaction: {}", e);
                 JsonRpcError::internal(e.to_string())

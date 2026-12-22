@@ -13,7 +13,7 @@ use bitcoin::{
     key::Secp256k1,
     Transaction,
 };
-use bitcoincore_rpc::{Auth, Client};
+use bitcoincore_rpc::{Auth, Client, RpcApi};
 use log::{info, warn};
 use tempfile::TempDir;
 
@@ -42,6 +42,12 @@ use crate::{
     SubnetId, WATCHONLY_WALLET_SUFFIX,
 };
 
+/// The node's tip, the nLockTime of the transactions built here
+fn node_tip(rpc: &Client) -> Result<u64, EasyTesterError> {
+    rpc.get_block_count()
+        .map_err(|e| EasyTesterError::runtime(format!("tip: {e}")))
+}
+
 /// A reveal that carries no message, its commit submitted: for the rebuilt reveals
 fn empty_reveal(
     rpc: &Client,
@@ -50,7 +56,8 @@ fn empty_reveal(
     let err = |e: &dyn std::fmt::Display| EasyTesterError::runtime(format!("filler reveal: {e}"));
     let address = crate::wallet::get_new_address(rpc).map_err(|e| err(&e))?;
     let (commit, reveal) =
-        create_commit_reveal_txs(rpc, secp, &address, &[], None, None).map_err(|e| err(&e))?;
+        create_commit_reveal_txs(rpc, secp, &address, &[], None, None, node_tip(rpc)?)
+            .map_err(|e| err(&e))?;
     submit_to_mempool(rpc, vec![commit]).map_err(|e| err(&e))?;
     Ok(reveal)
 }
@@ -1372,6 +1379,7 @@ impl Tester for MonitorTester {
                 &data,
                 Some(bitcoin::Amount::from_sat(2_000)),
                 None,
+                node_tip(&rpc)?,
             )
             .map_err(|e| err(&e))?;
             submit_to_mempool(&rpc, vec![commit]).map_err(|e| err(&e))?;
@@ -1417,7 +1425,7 @@ impl Tester for MonitorTester {
                 pubkey: v.pubkey,
             };
             let txid = msg
-                .submit_to_bitcoin(&rpc, &multisig)
+                .submit_to_bitcoin(&rpc, &multisig, node_tip(&rpc)?)
                 .map_err(|e| EasyTesterError::runtime(format!("raw join: {e}")))?;
             info!(
                 "Submitted a hand-built join of {} sats for '{}' to subnet '{}': {}",
@@ -1591,6 +1599,7 @@ impl Tester for MonitorTester {
                 &data,
                 None,
                 Some(collateral_output),
+                node_tip(&rpc)?,
             )
             .map_err(|e| err(&e))?;
             let outpoint =
@@ -1654,7 +1663,9 @@ impl Tester for MonitorTester {
             };
             let rpc = self.wallet_client()?;
             let address = crate::wallet::get_new_address(&rpc).map_err(|e| err(&e))?;
-            let txid = msg.submit_to_bitcoin(&rpc, &address).map_err(|e| err(&e))?;
+            let txid = msg
+                .submit_to_bitcoin(&rpc, &address, node_tip(&rpc)?)
+                .map_err(|e| err(&e))?;
             info!(
                 "Submitted a deposit of {} sats to '{}' on subnet '{}' whose output 1 pays {}: {}",
                 amount_sats, address_name, subnet_name, address, txid
@@ -1692,7 +1703,7 @@ impl Tester for MonitorTester {
                 pubkey: v.pubkey,
             };
             let txid = msg
-                .submit_to_bitcoin(&rpc, &multisig)
+                .submit_to_bitcoin(&rpc, &multisig, node_tip(&rpc)?)
                 .map_err(|e| EasyTesterError::runtime(format!("raw stake: {e}")))?;
             info!(
                 "Submitted a hand-built stake of {} sats for '{}' on subnet '{}': {}",
@@ -1736,7 +1747,7 @@ impl Tester for MonitorTester {
                 pubkey: Some(v.pubkey),
             };
             let txid = msg
-                .submit_to_bitcoin(&rpc, &multisig, v.secret_key)
+                .submit_to_bitcoin(&rpc, &multisig, v.secret_key, node_tip(&rpc)?)
                 .map_err(|e| EasyTesterError::runtime(format!("raw unstake: {e}")))?;
             info!(
                 "Submitted a hand-built unstake of {} sats for '{}' from subnet '{}': {}",

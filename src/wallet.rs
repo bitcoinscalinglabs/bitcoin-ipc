@@ -4,7 +4,7 @@ use thiserror::Error;
 use bitcoin::{
     blockdata::{
         locktime::absolute::LockTime,
-        transaction::{self, Transaction, TxOut},
+        transaction::{Sequence, Transaction},
     },
     consensus::Encodable,
 };
@@ -14,9 +14,11 @@ use bitcoincore_rpc::{
     Client, RawTx, RpcApi,
 };
 
+/// Funds `tx` from the wallet, with nLockTime `tip` and nSequence `0xfffffffe` on every input.
 pub fn fund_tx(
     rpc: &Client,
     tx: Transaction,
+    tip: u64,
     mode: Option<EstimateMode>,
 ) -> Result<Transaction, WalletError> {
     trace!("Funding transaction: {:?}", &tx);
@@ -65,26 +67,16 @@ pub fn fund_tx(
     };
 
     let funded = rpc.fund_raw_transaction(&tx_hex, Some(&opts), None)?;
-    let funded_tx: Transaction = funded.transaction()?;
+    let mut funded_tx: Transaction = funded.transaction()?;
+    funded_tx.lock_time = u32::try_from(tip)
+        .ok()
+        .and_then(|height| LockTime::from_height(height).ok())
+        .ok_or(WalletError::InvalidTip(tip))?;
+    for input in &mut funded_tx.input {
+        input.sequence = Sequence::ENABLE_LOCKTIME_NO_RBF;
+    }
 
     trace!("Funded transaction: {}", funded_tx.raw_hex());
-
-    Ok(funded_tx)
-}
-
-pub fn fund_outputs(
-    rpc: &Client,
-    outputs: Vec<TxOut>,
-    mode: Option<EstimateMode>,
-) -> Result<Transaction, WalletError> {
-    let tx = Transaction {
-        version: transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: Vec::with_capacity(0),
-        output: outputs,
-    };
-
-    let funded_tx: Transaction = fund_tx(rpc, tx, mode)?;
 
     Ok(funded_tx)
 }
@@ -222,4 +214,7 @@ pub enum WalletError {
 
     #[error("transaction signed but not complete {0}")]
     IncompleteSignature(String),
+
+    #[error("Bitcoin height {0} is not an nLockTime height")]
+    InvalidTip(u64),
 }

@@ -1729,6 +1729,12 @@ fn test_exhaust_unspent() {
         tx_normal.input.len(),
         utxos.len()
     );
+    // As the checkpoint and its batch-transfer transaction: nLockTime 0, nSequence 0xffffffff
+    assert_eq!(tx_normal.lock_time, bitcoin::absolute::LockTime::ZERO);
+    assert!(tx_normal
+        .input
+        .iter()
+        .all(|input| input.sequence == bitcoin::Sequence::MAX));
 
     // Case 2: Exhaust UTXOs
     let tx_exhaust = construct_spend_unsigned_transaction(
