@@ -7,6 +7,7 @@
 # - Registration of a token with a registration record is rejected
 # - Registration above 2^255 - 1 is rejected, mint above the bound is rejected
 # - Native transfer to the zero address is credited
+# - ERC20 transfer to the zero recipient between two valid ones: the valid ones and the native transfer apply
 
 setup
 validator1
@@ -246,3 +247,31 @@ expect result.balance = 0
 
 read token_balance subnet1 TokenD
 expect result.balance = 10
+
+# ──────────────────────────────────────────────────
+# Test 8: An ERC20 transfer to the zero recipient between two valid ones: both valid ones and the
+# native transfer of the same batch-transfer transaction apply
+# ──────────────────────────────────────────────────
+
+erc_transfer subnet1 subnet2 TokenA 20 0x1111111111111111111111111111111111111111
+erc_transfer subnet1 subnet2 TokenA 30 0x0000000000000000000000000000000000000000
+erc_transfer subnet1 subnet2 TokenA 5 0x2222222222222222222222222222222222222222
+transfer subnet1 subnet2 0x3333333333333333333333333333333333333333 330
+checkpoint subnet1
+
+block 128
+
+read token_balance subnet1 TokenA
+expect result.balance = 965
+
+read token_balance subnet2 TokenA
+expect result.balance = 35
+
+# the fund message, then the two ERC20 transfers
+read rootnet_msgs subnet2
+expect result.count = 14
+expect result.11.kind = fund
+expect result.12.kind = erc_transfer
+expect result.12.amount = 20
+expect result.13.kind = erc_transfer
+expect result.13.amount = 5

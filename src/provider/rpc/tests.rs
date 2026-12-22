@@ -2207,6 +2207,40 @@ async fn a_checkpoint_leaves_out_the_withdrawals_to_a_mainnet_address_and_to_an_
     assert_eq!(built[0], built[1]);
 }
 
+#[test]
+fn leaving_out_an_invalid_withdrawal_keeps_the_other_withdrawals_and_fields() {
+    use serde_json::{json, Value};
+    let first = json!({ "address": REGTEST_ADDRESS, "amount": 546 });
+    let last = json!({ "address": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080", "amount": 777 });
+    for invalid in [
+        json!("not a bitcoin address"),
+        json!("0x1111111111111111111111111111111111111111"),
+        json!(MAINNET_ADDRESS),
+        Value::Null,
+        json!(12),
+    ] {
+        let mut params = json!({
+            "withdrawals": [first.clone(), { "address": invalid, "amount": 600 }, last.clone()],
+            "transfers": [{ "amount": 330 }],
+            "token_registrations": [{ "name": "Token" }],
+            "parent_finality_height": 100,
+        });
+        drop_invalid_withdrawals(&mut params);
+        assert_eq!(
+            params["withdrawals"],
+            json!([first.clone(), last.clone()]),
+            "{invalid}"
+        );
+        assert_eq!(params["transfers"], json!([{ "amount": 330 }]), "{invalid}");
+        assert_eq!(
+            params["token_registrations"],
+            json!([{ "name": "Token" }]),
+            "{invalid}"
+        );
+        assert_eq!(params["parent_finality_height"], 100, "{invalid}");
+    }
+}
+
 /// At `P_h = 100`, a transfer pays its destination only if the destination is active or to be
 /// killed, and the transfers to a destination sum to its dust limit. Every other transfer is left
 /// out.
