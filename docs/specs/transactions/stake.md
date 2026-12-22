@@ -21,7 +21,7 @@ This form carries no signature of the validator: anyone may add a collateral UTX
 
 ### Stake with an EOTS nonce commitment
 
-A [commit-reveal pair](../encoding.md#commit-reveal-pair) as for a [join transaction](join.md#transaction-format): output 0 of the commit transaction is the commitment to `D`. The reveal transaction keeps nLockTime 0 and pays its output to an address of the validator's wallet.
+A [commit-reveal pair](../encoding.md#commit-reveal-pair) as for a [join transaction](join.md#transaction-format): output 0 of the commit transaction is the commitment to `D`. The reveal transaction pays its output to an address of the validator's wallet.
 
 Data `D`:
 
