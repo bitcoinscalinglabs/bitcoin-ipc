@@ -5785,23 +5785,32 @@ fn destination_status_is_read_at_the_checkpoint_bitcoin_height() {
 #[test]
 fn a_group_output_spent_before_the_batch_transfer_is_not_a_fund_utxo() {
     set_test_fvm_network();
-    let db = test_utils::create_test_db();
-    let source = test_utils::generate_subnet(3);
-    let dest = test_utils::generate_subnet(2);
-    save_subnets(&db, &[&source, &dest]);
-    let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
-    let tx = checkpoint_tx(&msg, &source);
-    record_checkpoint(&db, &msg, &tx);
-    let spend = test_utils::transaction(&[output_paying(&tx, &dest.committee)], vec![]);
-    let mut txn = db.write_txn().unwrap();
-    db.save_transaction(&mut txn, &spend).unwrap();
-    crate::fund_utxos::record_spends(&db, &mut txn, &spend, CHECKPOINT_BLOCK + 1).unwrap();
-    txn.commit().unwrap();
+    // Bitcoin height of the spend: after the checkpoint transaction in its Bitcoin block, in a
+    // Bitcoin block between, before the batch-transfer transaction in its Bitcoin block
+    for spent_at in [CHECKPOINT_BLOCK, CHECKPOINT_BLOCK + 1, REVEAL_BLOCK] {
+        let db = test_utils::create_test_db();
+        let source = test_utils::generate_subnet(3);
+        let dest = test_utils::generate_subnet(2);
+        save_subnets(&db, &[&source, &dest]);
+        let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
+        let tx = checkpoint_tx(&msg, &source);
+        record_checkpoint(&db, &msg, &tx);
+        let spend = test_utils::transaction(&[output_paying(&tx, &dest.committee)], vec![]);
+        let mut txn = db.write_txn().unwrap();
+        crate::fund_utxos::record_spends(&db, &mut txn, &spend, spent_at).unwrap();
+        txn.commit().unwrap();
 
-    process_batch(&db, &reveal_of(&msg, &tx), 0).unwrap();
-    test_utils::set_last_processed(&db, REVEAL_BLOCK);
+        process_batch(&db, &reveal_of(&msg, &tx), 0).unwrap();
+        test_utils::set_last_processed(&db, REVEAL_BLOCK + 1);
 
-    assert!(fund_utxos_at(&db, &dest, REVEAL_BLOCK).is_empty());
+        assert_eq!(credited(&db, &dest), vec![1_000], "spent at {spent_at}");
+        for height in CHECKPOINT_BLOCK..=REVEAL_BLOCK + 1 {
+            assert!(
+                fund_utxos_at(&db, &dest, height).is_empty(),
+                "spent at {spent_at}, Bitcoin height {height}"
+            );
+        }
+    }
 }
 
 #[test]

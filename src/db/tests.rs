@@ -539,6 +539,50 @@ fn test_saved_transaction_keeps_its_txid_without_witnesses() {
 }
 
 #[test]
+fn test_deleting_a_saved_transaction_deletes_only_its_output_spends() {
+    let db = create_test_db();
+    let output = bitcoin::TxOut {
+        value: Amount::from_sat(1_000),
+        script_pubkey: bitcoin::ScriptBuf::new(),
+    };
+    let kept = transaction(&[], vec![output.clone(), output.clone()]);
+    let deleted = transaction(
+        &[OutPoint::new(create_rand_txid(), 0)],
+        vec![output.clone(), output],
+    );
+    let outpoints =
+        |tx: &bitcoin::Transaction| [0, 1].map(|vout| OutPoint::new(tx.compute_txid(), vout));
+    let spend = Spend {
+        height: 100,
+        txid: create_rand_txid(),
+    };
+
+    let mut wtxn = db.write_txn().unwrap();
+    for tx in [&kept, &deleted] {
+        db.save_transaction(&mut wtxn, tx).unwrap();
+        for outpoint in outpoints(tx) {
+            db.put_saved_output_spend(&mut wtxn, &outpoint, &spend)
+                .unwrap();
+        }
+    }
+    db.delete_transaction(&mut wtxn, &deleted.compute_txid())
+        .unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    for outpoint in outpoints(&kept) {
+        let saved = db.get_saved_output_spend_txn(&rtxn, &outpoint).unwrap();
+        assert_eq!(saved, Some(spend));
+    }
+    for outpoint in outpoints(&deleted) {
+        assert!(db
+            .get_saved_output_spend_txn(&rtxn, &outpoint)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
 fn test_subnet_committee_join_validator() {
     // Setup: Create a subnet ID and initial committee
     let subnet_id = generate_subnet_id();
