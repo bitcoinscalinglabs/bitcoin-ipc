@@ -1755,6 +1755,8 @@ pub struct FinalizeCheckpointPsbtResponse {
     txid: String,
     tx_hex: String,
     batch_transfer_txid: Option<String>,
+    /// The transactions that the Bitcoin L1 node already held, the others were sent now.
+    already_held: Vec<String>,
 }
 
 pub async fn finalize_checkpoint_psbt(
@@ -1850,26 +1852,41 @@ fn finalize_checkpoint_psbt_blocking(
         trace!("batch_transfer_txid = {}", *batch_transfer_txid);
     }
 
-    let mut tx_to_submit = vec![finalized_tx.clone()];
-
-    if let Some(batch_transfer_tx) = batch_transfer_tx {
-        tx_to_submit.push(batch_transfer_tx);
+    // The checkpoint, then once it counts as submitted, its batch-transfer transaction
+    let mut already_held = vec![];
+    for tx in std::iter::once(&finalized_tx).chain(batch_transfer_tx.as_ref()) {
+        let sent = bitcoin_utils::submit_transaction(&data.btc_rpc, tx).map_err(|e| {
+            error!(
+                "Error sending transaction {} to Bitcoin network: {}",
+                tx.compute_txid(),
+                e
+            );
+            RpcError::InternalError(format!(
+                "Error sending transaction {} to Bitcoin network: {}",
+                tx.compute_txid(),
+                e
+            ))
+        })?;
+        if sent {
+            info!(
+                "Transaction {} sent to the Bitcoin network",
+                tx.compute_txid()
+            );
+        } else {
+            info!(
+                "Transaction {} already held by the Bitcoin L1 node",
+                tx.compute_txid()
+            );
+            already_held.push(tx.compute_txid().to_string());
+        }
     }
-
-    // Send the transaction to the Bitcoin network
-    bitcoin_utils::submit_to_mempool(&data.btc_rpc, tx_to_submit).map_err(|e| {
-        error!("Error sending transaction to Bitcoin network: {}", e);
-        RpcError::InternalError(format!(
-            "Error sending transaction to Bitcoin network: {}",
-            e
-        ))
-    })?;
 
     Ok(FinalizeCheckpointPsbtResponse {
         tx: finalized_tx,
         txid,
         tx_hex,
         batch_transfer_txid,
+        already_held,
     })
 }
 

@@ -272,6 +272,65 @@ pub fn submit_to_mempool(
     Ok(())
 }
 
+/// Sends `tx` to the mempool on its own. Returns `false` when the node already holds `tx`, in its
+/// mempool or in a Bitcoin block (looked up with the transaction index), and `true` when `tx` is
+/// sent now. The error names the transaction that spent an input of `tx` when the mempool holds
+/// it, else the spent input.
+pub fn submit_transaction(rpc: &Client, tx: &Transaction) -> Result<bool, BitcoinUtilsError> {
+    let txid = tx.compute_txid();
+    match rpc.call::<serde_json::Value>("getrawtransaction", &[serde_json::json!(txid)]) {
+        Ok(_) => return Ok(false),
+        // -5: no such transaction
+        Err(bitcoincore_rpc::Error::JsonRpc(bitcoincore_rpc::jsonrpc::Error::Rpc(e)))
+            if e.code == -5 => {}
+        Err(e) => return Err(e.into()),
+    }
+    // A raw call: bitcoincore-rpc 0.19 requires `allowed` in every entry
+    let entries: Vec<MempoolAcceptEntry> =
+        rpc.call("testmempoolaccept", &[serde_json::json!([tx.raw_hex()])])?;
+    if let Some(reason) = mempool_rejection(&entries) {
+        return Err(
+            spent_input(rpc, tx)?.unwrap_or(BitcoinUtilsError::MempoolAcceptanceFailed(reason))
+        );
+    }
+    rpc.send_raw_transaction(tx.raw_hex())?;
+    Ok(true)
+}
+
+/// The error for the first input of `tx` that another transaction spent, `None` if none is spent.
+fn spent_input(
+    rpc: &Client,
+    tx: &Transaction,
+) -> Result<Option<BitcoinUtilsError>, BitcoinUtilsError> {
+    let outpoints: Vec<serde_json::Value> = tx
+        .input
+        .iter()
+        .map(
+            |i| serde_json::json!({"txid": i.previous_output.txid, "vout": i.previous_output.vout}),
+        )
+        .collect();
+    let spends: Vec<serde_json::Value> =
+        rpc.call("gettxspendingprevout", &[serde_json::json!(outpoints)])?;
+    for (input, spend) in tx.input.iter().zip(&spends) {
+        if let Some(spender) = spend.get("spendingtxid").and_then(|s| s.as_str()) {
+            return Ok(Some(BitcoinUtilsError::InputSpent(format!(
+                "{} by transaction {spender}",
+                input.previous_output
+            ))));
+        }
+    }
+    for input in &tx.input {
+        let outpoint = input.previous_output;
+        if rpc
+            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?
+            .is_none()
+        {
+            return Ok(Some(BitcoinUtilsError::InputSpent(outpoint.to_string())));
+        }
+    }
+    Ok(None)
+}
+
 /// The data leaf script of `data`: each 520-byte chunk as a minimal push followed by
 /// `OP_DROP`, then `OP_TRUE`.
 pub fn make_push_data_script(data: &[u8]) -> ScriptBuf {
@@ -805,6 +864,9 @@ pub enum BitcoinUtilsError {
 
     #[error("transaction rejected by mempool: {0}")]
     MempoolAcceptanceFailed(String),
+
+    #[error("input spent: {0}")]
+    InputSpent(String),
 
     #[error("insufficient public keys provided")]
     InsufficientPublicKeys,

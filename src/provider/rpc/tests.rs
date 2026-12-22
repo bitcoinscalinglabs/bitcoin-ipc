@@ -541,6 +541,8 @@ struct WalletState {
     funds: Vec<ListUnspentResultEntry>,
     /// In the mempool
     submitted: Vec<bitcoin::Transaction>,
+    /// In a Bitcoin block
+    confirmed: Vec<bitcoin::Transaction>,
     tip: u64,
     /// The next `sendrawtransaction` is refused by the node
     fail_next_send: bool,
@@ -695,12 +697,63 @@ impl jsonrpc::client::Transport for WalletRpc {
             "signrawtransactionwithwallet" => serde_json::json!({"hex": args[0], "complete": true}),
             "testmempoolaccept" => {
                 let hexes: Vec<String> = serde_json::from_value(args[0].clone()).unwrap();
+                let state = self.0.lock().unwrap();
                 serde_json::json!(hexes
                     .iter()
                     .map(|raw| {
                         let tx: bitcoin::Transaction =
                             bitcoin::consensus::deserialize(&hex::decode(raw).unwrap()).unwrap();
-                        serde_json::json!({"txid": tx.compute_txid(), "allowed": true})
+                        if tx.input.iter().any(|i| state.spent(&i.previous_output)) {
+                            serde_json::json!({"txid": tx.compute_txid(), "allowed": false, "reject-reason": "txn-mempool-conflict"})
+                        } else {
+                            serde_json::json!({"txid": tx.compute_txid(), "allowed": true})
+                        }
+                    })
+                    .collect::<Vec<_>>())
+            }
+            "getrawtransaction" => {
+                let txid: Txid = serde_json::from_value(args[0].clone()).unwrap();
+                let state = self.0.lock().unwrap();
+                match state
+                    .submitted
+                    .iter()
+                    .chain(&state.confirmed)
+                    .find(|tx| tx.compute_txid() == txid)
+                {
+                    Some(tx) => serde_json::json!(bitcoin::consensus::encode::serialize_hex(tx)),
+                    None => {
+                        return Ok(jsonrpc::Response {
+                            result: None,
+                            error: Some(jsonrpc::error::RpcError {
+                                code: -5,
+                                message: "No such mempool or blockchain transaction".to_string(),
+                                data: None,
+                            }),
+                            id: request.id,
+                            jsonrpc: Some("2.0".into()),
+                        })
+                    }
+                }
+            }
+            "gettxspendingprevout" => {
+                let outpoints: Vec<serde_json::Value> =
+                    serde_json::from_value(args[0].clone()).unwrap();
+                let state = self.0.lock().unwrap();
+                serde_json::json!(outpoints
+                    .into_iter()
+                    .map(|mut entry| {
+                        let outpoint = OutPoint::new(
+                            serde_json::from_value(entry["txid"].clone()).unwrap(),
+                            entry["vout"].as_u64().unwrap() as u32,
+                        );
+                        if let Some(spender) = state
+                            .submitted
+                            .iter()
+                            .find(|tx| tx.input.iter().any(|i| i.previous_output == outpoint))
+                        {
+                            entry["spendingtxid"] = serde_json::json!(spender.compute_txid());
+                        }
+                        entry
                     })
                     .collect::<Vec<_>>())
             }
@@ -998,6 +1051,146 @@ async fn finalize_checkpoint_psbt_with_a_malformed_signature_below_the_threshold
         .await
         .is_err());
     assert!(wallet.0.lock().unwrap().submitted.is_empty());
+}
+
+/// `params` with a batch-transfer transaction that spends the first output of the checkpoint.
+/// Also returns the txids of the checkpoint and of the batch-transfer transaction.
+fn with_batch_transfer(
+    params: &FinalizeCheckpointPsbtParams,
+) -> (FinalizeCheckpointPsbtParams, Txid, Txid) {
+    let mut params: FinalizeCheckpointPsbtParams =
+        serde_json::from_value(serde_json::to_value(params).unwrap()).unwrap();
+    let psbt = bitcoin::Psbt::deserialize(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&params.unsigned_psbt_base64)
+            .unwrap(),
+    )
+    .unwrap();
+    let checkpoint = psbt.unsigned_tx.compute_txid();
+    let batch_transfer = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: OutPoint::new(checkpoint, 0),
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: Amount::from_sat(1000),
+            script_pubkey: bitcoin::ScriptBuf::new(),
+        }],
+    };
+    params.batch_transfer_tx_hex = Some(bitcoin::consensus::encode::serialize_hex(&batch_transfer));
+    (params, checkpoint, batch_transfer.compute_txid())
+}
+
+/// `finalize_checkpoint_psbt` on a copy of `params`: the response, or the error as JSON text.
+async fn finalize(
+    data: &Arc<ServerData>,
+    params: &FinalizeCheckpointPsbtParams,
+) -> Result<serde_json::Value, String> {
+    let params = serde_json::from_value(serde_json::to_value(params).unwrap()).unwrap();
+    finalize_checkpoint_psbt(Data::new(data.clone()), Params(params))
+        .await
+        .map(|response| serde_json::to_value(response).unwrap())
+        .map_err(|e| serde_json::to_string(&e).unwrap())
+}
+
+fn txids(txs: &[bitcoin::Transaction]) -> Vec<Txid> {
+    txs.iter().map(|tx| tx.compute_txid()).collect()
+}
+
+/// A checkpoint that the node holds, in its mempool or in a Bitcoin block, counts as submitted:
+/// only its new batch-transfer transaction is sent.
+#[tokio::test]
+async fn finalize_checkpoint_psbt_sends_the_batch_transfer_of_a_checkpoint_the_node_holds() {
+    for in_block in [false, true] {
+        let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
+        params.signatures = posted;
+        let (with_batch, checkpoint, batch_transfer) = with_batch_transfer(&params);
+        finalize(&data, &params).await.unwrap();
+        if in_block {
+            let mut state = wallet.0.lock().unwrap();
+            state.confirmed = std::mem::take(&mut state.submitted);
+        }
+
+        let response = finalize(&data, &with_batch).await.unwrap();
+
+        let state = wallet.0.lock().unwrap();
+        let expected = if in_block {
+            vec![batch_transfer]
+        } else {
+            vec![checkpoint, batch_transfer]
+        };
+        assert_eq!(
+            txids(&state.submitted),
+            expected,
+            "in a Bitcoin block: {in_block}"
+        );
+        assert_eq!(response["already_held"], serde_json::json!([checkpoint]));
+    }
+}
+
+/// A checkpoint and a batch-transfer transaction that the node both holds: success, nothing sent.
+#[tokio::test]
+async fn finalize_checkpoint_psbt_of_transactions_the_node_holds_sends_nothing() {
+    let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
+    params.signatures = posted;
+    let (params, checkpoint, batch_transfer) = with_batch_transfer(&params);
+    finalize(&data, &params).await.unwrap();
+    let sends = |wallet: &WalletRpc| {
+        let state = wallet.0.lock().unwrap();
+        state
+            .calls
+            .iter()
+            .filter(|c| *c == "sendrawtransaction")
+            .count()
+    };
+    assert_eq!(sends(&wallet), 2);
+
+    let response = finalize(&data, &params).await.unwrap();
+
+    assert_eq!(sends(&wallet), 2);
+    assert_eq!(
+        txids(&wallet.0.lock().unwrap().submitted),
+        vec![checkpoint, batch_transfer]
+    );
+    assert_eq!(
+        response["already_held"],
+        serde_json::json!([checkpoint, batch_transfer])
+    );
+}
+
+/// An input of the checkpoint spent by another transaction in the mempool: the error names that
+/// transaction and nothing is sent.
+#[tokio::test]
+async fn finalize_checkpoint_psbt_with_an_input_spent_by_another_transaction_names_it() {
+    let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
+    params.signatures = posted;
+    let (params, _, _) = with_batch_transfer(&params);
+    let psbt = bitcoin::Psbt::deserialize(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&params.unsigned_psbt_base64)
+            .unwrap(),
+    )
+    .unwrap();
+    let conflict = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![psbt.unsigned_tx.input[0].clone()],
+        output: vec![],
+    };
+    wallet.0.lock().unwrap().submitted.push(conflict.clone());
+
+    let error = finalize(&data, &params).await.unwrap_err();
+
+    assert!(
+        error.contains(&conflict.compute_txid().to_string()),
+        "{error}"
+    );
+    assert_eq!(
+        txids(&wallet.0.lock().unwrap().submitted),
+        vec![conflict.compute_txid()]
+    );
 }
 
 /// A checkpoint transaction whose sending stalls at the node leaves a read-only method answering
