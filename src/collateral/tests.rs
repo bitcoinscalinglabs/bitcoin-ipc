@@ -1186,7 +1186,8 @@ fn activate(db: &HeedDb, subnet_id: SubnetId, h_0: u64) {
     .unwrap();
     db.save_epoch_committee_number(&mut wtxn, subnet_id, 1, state.committee_number)
         .unwrap();
-    db.save_subnet_state(&mut wtxn, subnet_id, &state).unwrap();
+    db.save_subnet_state(&mut wtxn, subnet_id, &state, h_0)
+        .unwrap();
     wtxn.commit().unwrap();
 }
 
@@ -1236,7 +1237,8 @@ fn rotate(db: &HeedDb, subnet_id: SubnetId) {
         .expect("a cutoff");
     state.adopt_committee(epoch, number, next);
     let mut wtxn = db.write_txn().unwrap();
-    db.save_subnet_state(&mut wtxn, subnet_id, &state).unwrap();
+    db.save_subnet_state(&mut wtxn, subnet_id, &state, BLOCK)
+        .unwrap();
     wtxn.commit().unwrap();
 }
 
@@ -1310,7 +1312,8 @@ fn multisig_unstake_of_the_only_member_withdraws_its_whole_collateral() {
     state.committee = crate::db::SubnetValidators::to_committee(&vec![member], &subnet_id, 1);
     state.committee_number = 1;
     let mut wtxn = db.write_txn().unwrap();
-    db.save_subnet_state(&mut wtxn, subnet_id, &state).unwrap();
+    db.save_subnet_state(&mut wtxn, subnet_id, &state, BLOCK)
+        .unwrap();
     wtxn.commit().unwrap();
     activate(&db, subnet_id, BLOCK);
 
@@ -1389,7 +1392,7 @@ fn process_join_ue_bootstraps_records_and_rejects_duplicates() {
     assert_eq!(record.outpoint, checked.outpoint);
     assert_eq!(record.value, COLLATERAL);
     assert_eq!(record.timeout, TIMEOUT);
-    assert!(!record.spent);
+    assert!(record.spent.is_none());
     assert!(is_ue_validator(&db, &db.read_txn().unwrap(), subnet_id, join_txid, &pks[0]).unwrap());
     assert!(!is_ue_validator(&db, &db.read_txn().unwrap(), subnet_id, join_txid, &pks[1]).unwrap());
 
@@ -1885,7 +1888,8 @@ fn ue_record(
         ip: join.ip,
         backup_address: join.backup_address,
         join_txid,
-        spent: false,
+        accepted_height: 0,
+        spent: None,
     }
 }
 
@@ -2364,6 +2368,7 @@ fn record_checkpoint(
                 state.committee.multisig_address.clone()
             })
         },
+        change_output: None,
         is_kill_checkpoint: false,
         is_rotation_checkpoint,
     };
@@ -2460,7 +2465,8 @@ fn the_rotation_checkpoint_of_epoch_1_with_c_1_equal_to_c_gen_leaves_c_wlist() {
     let mut state = db.get_subnet_state(subnet_id).unwrap().unwrap();
     state.last_rotation_epoch = 0;
     let mut wtxn = db.write_txn().unwrap();
-    db.save_subnet_state(&mut wtxn, subnet_id, &state).unwrap();
+    db.save_subnet_state(&mut wtxn, subnet_id, &state, BLOCK)
+        .unwrap();
     wtxn.commit().unwrap();
 
     // A regular checkpoint before it records `C_wlist`

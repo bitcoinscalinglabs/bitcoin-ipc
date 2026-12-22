@@ -1,7 +1,7 @@
 use crate::{
     bitcoin_utils, collateral,
     db::{self, DatabaseCore, StakingChange},
-    eots, epochs,
+    eots, epochs, fund_utxos,
     ipc_lib::{
         self, IpcCheckpointSubnetMsg, IpcCreateSubnetMsg, IpcFundSubnetMsg, IpcJoinSubnetMsg,
         IpcJoinUeMsg, IpcKillSubnetMsg, IpcLibError, IpcStakeCollateralMsg,
@@ -38,7 +38,7 @@ pub enum RpcError {
     InvalidParams(String),
 
     #[error("Database error occurred: {0}")]
-    DbError(#[from] db::DbError),
+    DbError(db::DbError),
 
     #[error("Internal server error: {0}")]
     InternalError(String),
@@ -51,6 +51,21 @@ pub enum RpcError {
     /// The signatures of an input have not reached the threshold of its configuration yet.
     #[error("{0}")]
     SignaturesMissing(String),
+}
+
+impl From<db::DbError> for RpcError {
+    fn from(e: db::DbError) -> Self {
+        match e {
+            db::DbError::NotProcessed {
+                requested,
+                processed,
+            } => RpcError::MonitorBehind {
+                requested,
+                processed,
+            },
+            e => RpcError::DbError(e),
+        }
+    }
 }
 
 impl ErrorLike for RpcError {
@@ -857,59 +872,60 @@ pub async fn get_subnet(
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct GetSubnetBalanceParams {
+    pub subnet_id: SubnetId,
+    /// Bitcoin height of the answer, the last processed one by default
+    #[serde(default)]
+    pub height: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct GetSubnetBalanceResponse {
-    /// Address of the subnet's current committee multisig. Useful for callers
-    /// that want to top up (refund) the multisig.
-    pub multisig_address: String,
+    /// Bitcoin height of the answer
+    pub height: u64,
     pub balance_sats: u64,
     pub utxo_count: usize,
 }
 
-/// Returns the on-chain balance of the subnet — i.e. the sats held by the
-/// current committee multisig, summed across all unspent outputs the watch-only
-/// wallet tracks for it.
+/// Returns the fund UTXOs of the subnet at a Bitcoin height: their sum over every configuration
+/// that holds funds, and their number.
 pub async fn get_subnet_balance(
     data: Data<Arc<ServerData>>,
-    Params(params): Params<GetSubnetParams>,
+    Params(params): Params<GetSubnetBalanceParams>,
 ) -> Result<GetSubnetBalanceResponse, JsonRpcError> {
     run_blocking(&data, move |data| get_subnet_balance_blocking(data, params)).await
 }
 
 fn get_subnet_balance_blocking(
     data: &ServerData,
-    params: GetSubnetParams,
+    params: GetSubnetBalanceParams,
 ) -> Result<GetSubnetBalanceResponse, JsonRpcError> {
-    info!("getsubnetbalance: {}", params.subnet_id);
-
-    let subnet_state = data
+    info!(
+        "getsubnetbalance: {} at {:?}",
+        params.subnet_id, params.height
+    );
+    let txn = data.db.read_txn().map_err(RpcError::DbError)?;
+    let state = data
         .db
-        .get_subnet_state(params.subnet_id)
-        .map_err(|e| {
-            error!("Error getting subnet state from Db: {}", e);
-            RpcError::DbError(e)
-        })?
-        .ok_or_else(|| {
-            error!("Subnet {} not found.", params.subnet_id);
-            RpcError::InvalidParams(format!("Subnet {} not found.", params.subnet_id))
-        })?;
-
-    let multisig_address = subnet_state.multisig_address();
-
-    let unspent = wallet::get_unspent_for_address(&data.btc_watchonly_rpc, &multisig_address)
-        .map_err(|e| {
-            error!(
-                "Error listing unspent for multisig {}: {}",
-                multisig_address, e
-            );
-            RpcError::InternalError(e.to_string())
-        })?;
-
-    let balance_sats: u64 = unspent.iter().map(|u| u.amount.to_sat()).sum();
-
+        .state_at(&txn, params.height)
+        .map_err(RpcError::from)?;
+    if state
+        .subnet_state(params.subnet_id)
+        .map_err(RpcError::DbError)?
+        .is_none()
+    {
+        return Err(RpcError::InvalidParams(format!(
+            "Subnet {} not found at Bitcoin height {}.",
+            params.subnet_id,
+            state.height()
+        ))
+        .into());
+    }
+    let utxos = fund_utxos::at(&state, params.subnet_id).map_err(RpcError::DbError)?;
     Ok(GetSubnetBalanceResponse {
-        multisig_address: multisig_address.to_string(),
-        balance_sats,
-        utxo_count: unspent.len(),
+        height: state.height(),
+        balance_sats: utxos.iter().map(|u| u.value.to_sat()).sum(),
+        utxo_count: utxos.len(),
     })
 }
 
@@ -2223,7 +2239,7 @@ fn unstake_ue_blocking(
         .get_ue_collaterals(params.subnet_id)
         .map_err(RpcError::DbError)?
         .into_iter()
-        .filter(|r| r.pubkey == validator_xpk && !r.spent)
+        .filter(|r| r.pubkey == validator_xpk && r.spent.is_none())
         .collect::<Vec<_>>();
     if records.is_empty() {
         return Err(invalid(format!(
@@ -2970,7 +2986,7 @@ pub async fn get_unslashable_outputs(
         .get_ue_collaterals(params.subnet_id)
         .map_err(RpcError::DbError)?;
     for record in records {
-        if record.spent
+        if record.spent.is_some()
             || data
                 .db
                 .get_slash_presigs(params.subnet_id, &record.outpoint)
@@ -2979,11 +2995,9 @@ pub async fn get_unslashable_outputs(
         {
             continue;
         }
-        let (block_height, configuration) = {
+        let configuration = {
             let txn = data.db.read_txn().map_err(RpcError::DbError)?;
-            let block_height = collateral::join_block_height(&*data.db, &txn, &record)
-                .map_err(RpcError::DbError)?;
-            let configuration = collateral::configuration_by_number(
+            collateral::configuration_by_number(
                 &*data.db,
                 &txn,
                 params.subnet_id,
@@ -2992,8 +3006,7 @@ pub async fn get_unslashable_outputs(
             .map_err(|e| RpcError::InternalError(e.to_string()))?
             .ok_or_else(|| {
                 RpcError::InternalError(format!("No committee {}", record.committee_number))
-            })?;
-            (block_height, configuration)
+            })?
         };
         let keys = configuration.sorted_keys();
         outputs.push(UnslashableOutput {
@@ -3001,7 +3014,7 @@ pub async fn get_unslashable_outputs(
             vout: record.outpoint.vout,
             pubkey: record.pubkey,
             join_txid: record.join_txid,
-            block_height,
+            block_height: record.accepted_height,
             committee_number: record.committee_number,
             threshold: configuration.threshold,
             signer: validator.is_some_and(|v| keys.iter().any(|(k, _)| *k == v)),
@@ -3040,15 +3053,8 @@ pub(crate) fn carried_slash_entries<D: DatabaseCore>(
         if !checked.reaches_threshold() {
             continue;
         }
-        let join_height = match collateral::join_block_height(db, txn, &checked.record) {
-            Ok(height) => height,
-            Err(e) => {
-                warn!("Slash pre-signatures of {} left out: {e}", entry.outpoint());
-                continue;
-            }
-        };
         entries.push((
-            join_height,
+            checked.record.accepted_height,
             crate::slash::SlashSignatureEntry::new(
                 entry.outpoint(),
                 checked.signatures_to_threshold(),

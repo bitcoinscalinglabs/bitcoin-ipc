@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use bitcoin::XOnlyPublicKey;
 
-use crate::db::{DatabaseCore, StakingChange};
+use crate::db::{DatabaseCore, HeedDb, StakingChange};
 use crate::easy_tester::{error::EasyTesterError, model::OutputExpectTarget};
 use crate::epochs::is_ue_validator;
-use crate::SubnetId;
+use crate::{fund_utxos, SubnetId};
 
 /// Validator pubkey -> scenario name
 pub type Names = HashMap<XOnlyPublicKey, String>;
@@ -27,8 +27,40 @@ fn name(names: &Names, pubkey: &XOnlyPublicKey) -> String {
         .unwrap_or_else(|| pubkey.to_string())
 }
 
-fn db_err(e: impl std::fmt::Display) -> EasyTesterError {
+pub(crate) fn db_err(e: impl std::fmt::Display) -> EasyTesterError {
     EasyTesterError::runtime(format!("db read failed: {e}"))
+}
+
+/// The fund UTXOs of the subnet at the last processed Bitcoin height. Fields: `count`, `balance`
+/// and, per fund UTXO in the order of their accepting Bitcoin height, then value,
+/// `<i>.value`, `<i>.committee_number`, `<i>.accepted_height`.
+pub fn read_fund_utxos(
+    db: &HeedDb,
+    subnet_id: SubnetId,
+    subnet_name: &str,
+) -> Result<UeRead, EasyTesterError> {
+    let txn = db.read_txn().map_err(db_err)?;
+    let state = db.state_at(&txn, None).map_err(db_err)?;
+    let mut records = fund_utxos::at(&state, subnet_id).map_err(db_err)?;
+    records.sort_by_key(|r| (r.accepted_height, r.value));
+    let mut fields = BTreeMap::new();
+    fields.insert("count".to_string(), records.len().to_string());
+    let balance = fund_utxos::balance_at(&state, subnet_id).map_err(db_err)?;
+    fields.insert("balance".to_string(), balance.to_sat().to_string());
+    for (i, r) in records.iter().enumerate() {
+        fields.insert(format!("{i}.value"), r.value.to_sat().to_string());
+        fields.insert(
+            format!("{i}.committee_number"),
+            r.committee_number.to_string(),
+        );
+        fields.insert(
+            format!("{i}.accepted_height"),
+            r.accepted_height.to_string(),
+        );
+    }
+    let what = format!("fund_utxos {subnet_name}");
+    print_read(&what, &fields);
+    Ok(UeRead { what, fields })
 }
 
 pub fn read_validators<D: DatabaseCore>(
@@ -149,7 +181,11 @@ pub fn read_ue_collaterals<D: DatabaseCore>(
     fields.insert("count".to_string(), records.len().to_string());
     fields.insert(
         "spent_count".to_string(),
-        records.iter().filter(|r| r.spent).count().to_string(),
+        records
+            .iter()
+            .filter(|r| r.spent.is_some())
+            .count()
+            .to_string(),
     );
     let slashable = db.get_all_slash_presigs(subnet_id).map_err(db_err)?;
     fields.insert("slashable_count".to_string(), slashable.len().to_string());
@@ -163,7 +199,7 @@ pub fn read_ue_collaterals<D: DatabaseCore>(
         fields.insert(format!("{n}.count"), rs.len().to_string());
         fields.insert(format!("{n}.value"), last.value.to_sat().to_string());
         fields.insert(format!("{n}.timeout"), last.timeout.to_string());
-        fields.insert(format!("{n}.spent"), last.spent.to_string());
+        fields.insert(format!("{n}.spent"), last.spent.is_some().to_string());
         fields.insert(
             format!("{n}.slashable"),
             slashable

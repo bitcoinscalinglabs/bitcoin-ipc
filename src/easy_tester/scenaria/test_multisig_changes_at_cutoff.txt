@@ -33,6 +33,9 @@ join subnet2 validator4 100_000_000
 
 # the rotation checkpoint of epoch 1
 block 114
+# Funds for the checkpoints, deposited in a Bitcoin block after the joins
+deposit subnet1 validator1 100_000_000
+deposit subnet2 validator1 100_000_000
 checkpoint subnet1 subnet2
 
 block 115

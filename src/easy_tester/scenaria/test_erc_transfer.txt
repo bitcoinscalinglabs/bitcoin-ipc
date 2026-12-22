@@ -55,6 +55,10 @@ join subnet3 validator4 100_000_000
 # The first checkpoints of subnet2 and subnet3 activate them: a subnet receives transfers
 # from its activation on
 block 105
+# Funds for the checkpoints, deposited in a Bitcoin block after the joins
+deposit subnet1 validator1 100_000_000
+deposit subnet2 validator1 100_000_000
+deposit subnet3 validator1 100_000_000
 checkpoint subnet2
 checkpoint subnet3
 
@@ -70,20 +74,20 @@ block 111
 
 # subnet2 should have 1 ErcRegistration
 read rootnet_msgs subnet2
-expect result.count = 1
-expect result.0.kind = erc_registration
-expect result.0.tokenName = MyToken
-expect result.0.tokenDecimals = 18
+expect result.count = 2
+expect result.1.kind = erc_registration
+expect result.1.tokenName = MyToken
+expect result.1.tokenDecimals = 18
 
 # subnet3 should ALSO have 1 ErcRegistration (fan-out to all non-home subnets)
 read rootnet_msgs subnet3
-expect result.count = 1
-expect result.0.kind = erc_registration
-expect result.0.tokenName = MyToken
+expect result.count = 2
+expect result.1.kind = erc_registration
+expect result.1.tokenName = MyToken
 
 # subnet1 (home) should have NO rootnet messages
 read rootnet_msgs subnet1
-expect result.count = 0
+expect result.count = 1
 
 # ──────────────────────────────────────────────────
 # Test 2: ETX goes only to destination subnet
@@ -96,14 +100,14 @@ block 112
 
 # subnet2 gets the transfer (nonce 1, after the registration at nonce 0)
 read rootnet_msgs subnet2
-expect result.count = 2
-expect result.0.kind = erc_registration
-expect result.1.kind = erc_transfer
-expect result.1.amount = 1000
+expect result.count = 3
+expect result.1.kind = erc_registration
+expect result.2.kind = erc_transfer
+expect result.2.amount = 1000
 
 # subnet3 should NOT get the transfer (it was only for subnet2)
 read rootnet_msgs subnet3
-expect result.count = 1
+expect result.count = 2
 
 # ──────────────────────────────────────────────────
 # Test 3: Mixed ETR + ETX in same checkpoint
@@ -117,18 +121,18 @@ block 114
 
 # subnet2: registration(2) + transfer(3) = 4 total
 read rootnet_msgs subnet2
-expect result.count = 4
-expect result.2.kind = erc_registration
-expect result.2.tokenName = AnotherToken
-expect result.2.tokenDecimals = 18
-expect result.3.kind = erc_transfer
-expect result.3.amount = 5000
+expect result.count = 5
+expect result.3.kind = erc_registration
+expect result.3.tokenName = AnotherToken
+expect result.3.tokenDecimals = 18
+expect result.4.kind = erc_transfer
+expect result.4.amount = 5000
 
 # subnet3: only gets the new registration (nonce 1), no transfer
 read rootnet_msgs subnet3
-expect result.count = 2
-expect result.1.kind = erc_registration
-expect result.1.tokenName = AnotherToken
+expect result.count = 3
+expect result.2.kind = erc_registration
+expect result.2.tokenName = AnotherToken
 
 # ──────────────────────────────────────────────────
 # Test 4: Transfer to subnet3 (different destination)
@@ -143,13 +147,13 @@ block 116
 
 # subnet3 gets the transfer now
 read rootnet_msgs subnet3
-expect result.count = 3
-expect result.2.kind = erc_transfer
-expect result.2.amount = 7777
+expect result.count = 4
+expect result.3.kind = erc_transfer
+expect result.3.amount = 7777
 
 # subnet2 is unaffected
 read rootnet_msgs subnet2
-expect result.count = 4
+expect result.count = 5
 
 # ──────────────────────────────────────────────────
 # Test 5: Duplicate token registration (same homeSubnet + homeToken)
@@ -166,10 +170,10 @@ block 123
 
 # Registration rejected — counts unchanged
 read rootnet_msgs subnet2
-expect result.count = 4
+expect result.count = 5
 
 read rootnet_msgs subnet3
-expect result.count = 3
+expect result.count = 4
 
 # ──────────────────────────────────────────────────
 # Test 6 (edge): Full 256-bit arithmetic
@@ -188,14 +192,14 @@ block 131
 
 # Fan-out: subnet2 and subnet3 each receive the BigToken registration
 read rootnet_msgs subnet2
+expect result.count = 6
+expect result.5.kind = erc_registration
+expect result.5.tokenName = BigToken
+
+read rootnet_msgs subnet3
 expect result.count = 5
 expect result.4.kind = erc_registration
 expect result.4.tokenName = BigToken
-
-read rootnet_msgs subnet3
-expect result.count = 4
-expect result.3.kind = erc_registration
-expect result.3.tokenName = BigToken
 
 # Transfer U256::MAX — subnet1 sends its entire BigToken balance to subnet2
 erc_transfer subnet1 subnet2 BigToken 57896044618658097711785492504343953926634992332820282019728792003956564819967
@@ -204,9 +208,9 @@ checkpoint subnet1
 block 132
 
 read rootnet_msgs subnet2
-expect result.count = 6
-expect result.5.kind = erc_transfer
-expect result.5.amount = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+expect result.count = 7
+expect result.6.kind = erc_transfer
+expect result.6.amount = 57896044618658097711785492504343953926634992332820282019728792003956564819967
 
 # subnet2 forwards half (U256::MAX/2) to subnet3
 erc_transfer subnet2 subnet3 BigToken 28948022309329048855892746252171976963317496166410141009864396001978282409983
@@ -215,9 +219,9 @@ checkpoint subnet2
 block 133
 
 read rootnet_msgs subnet3
-expect result.count = 5
-expect result.4.kind = erc_transfer
-expect result.4.amount = 28948022309329048855892746252171976963317496166410141009864396001978282409983
+expect result.count = 6
+expect result.5.kind = erc_transfer
+expect result.5.amount = 28948022309329048855892746252171976963317496166410141009864396001978282409983
 
 # ──────────────────────────────────────────────────
 # Test 7: Zero-amount transfer is rejected
@@ -233,4 +237,4 @@ block 141
 
 # Transfer rejected — count unchanged
 read rootnet_msgs subnet2
-expect result.count = 6
+expect result.count = 7

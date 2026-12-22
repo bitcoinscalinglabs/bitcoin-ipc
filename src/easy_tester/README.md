@@ -91,7 +91,7 @@ minimum deposit 330 sat).
 | `erc_transfer <src_subnet> <dst_subnet> <token> <amount> [<recipient>]` | Queue a cross-subnet ERC20 transfer (ETX). `<dst_subnet>` is a subnet name or a literal subnet id (a subnet that does not exist). `<recipient>` is an address, e.g. the zero address; by default a random one. |
 | `transfer <src_subnet> <dst_subnet> <recipient> <amount_sats>` | Queue a native transfer for the next `checkpoint` of `<src_subnet>`; the destination is credited with a fund rootnet message (`kind = fund`). Db tester only. |
 | `wait <seconds>` | Pause execution for a fixed duration. |
-| `deposit <subnet> <validator> <amount_sats> [@other-output]` | Deposit BTC into the subnet for the validator's subnet address (`fundsubnet`). `@other-output` (monitor tester): the deposit transaction is built with the library and the tester's wallet, output 1 paying the wallet's own address. The db tester ignores deposits. |
+| `deposit <subnet> <validator> <amount_sats> [@other-output]` | Deposit BTC into the subnet for the validator's subnet address (`fundsubnet`). `@other-output` (monitor tester): the deposit transaction is built with the library and the tester's wallet, output 1 paying the wallet's own address; the db tester pays another script. |
 | `read rootnet_msgs <subnet>` | Read rootnet messages for the subnet (from all Bitcoin blocks). |
 | `read token_balance <subnet> <token>` | Read and cache the token balance on the subnet. |
 | `read reward_results <snapshot>` | Read reward results for the given snapshot. |
@@ -100,6 +100,7 @@ minimum deposit 330 sat).
 | `read validators <subnet> [current]` | The latest committee (the waiting one if any), or the current one. Fields: `count`, `names` (sorted, comma-separated), `waiting`, `<validator>.collateral`, `<validator>.ue`. |
 | `read ue_collaterals <subnet>` | The unilateral-exit collateral records. Fields: `count`, `spent_count`, the records whose collateral outpoint a Bitcoin transaction has spent; `slashable_count`, the outputs the monitor recorded as slashable; per validator `<validator>.count`, and for the validator's record with the greatest timeout `<validator>.value`, `<validator>.timeout`, `<validator>.spent`, `<validator>.slashable`; the monitor tester adds `<validator>.backup_utxos`, the unspent outputs paying the validator's backup address. |
 | `read eots_key <subnet> <validator>` | Monitor tester only. The EOTS key of the subnet in the provider that holds the validator's key. Fields: `files`, whether the provider's key directory holds the subnet's EOTS key file and nonce seed file; `vote`, whether the provider signs an EOTS vote for the subnet (at the subnet height equal to the current Bitcoin block height) with the EOTS key of the validator's accepted join. |
+| `read fund_utxos <subnet>` | The fund UTXOs at the last processed Bitcoin height. Fields: `count`, `balance`, and per fund UTXO, in the order of their accepting Bitcoin height, then value, `<i>.value`, `<i>.committee_number`, `<i>.accepted_height`. |
 | `read withdrawals <subnet>` | The Withdraw stake changes not yet confirmed by a checkpoint. Fields: `count`, `<validator>` (amount). |
 | `expect result.<path> = <value>` | Assert a field in the **last** `read` result. |
 
@@ -114,8 +115,8 @@ The monitor tester reads `validators`, `ue_collaterals`, `withdrawals` and `subn
 | Scenarios | Tester configs |
 |-----------|----------------|
 | `test_erc_*.txt`, `test_reveal_shapes_batch.txt`, `test_reveal_shapes_create.txt`, `test_rewards.txt` | `testers/db.txt` or `testers/monitor.txt` |
-| `test_ue_exit.txt`, `test_epoch_zero_deposit_release.txt`, `test_deposit_output_1.txt`, `test_ue_collateral_spent_before_reveal.txt`, `test_validator_key_per_subnet.txt` | `testers/monitor-ue.txt` only (the db tester's `deposit` does nothing, `unstake-ue` and `@collateral-spent` spend real outputs, and the provider commands need providers) |
-| `test_batch_transfer_records.txt` | `testers/db.txt` only (uses `transfer`) |
+| `test_ue_exit.txt`, `test_epoch_zero_deposit_release.txt`, `test_deposit_output_1.txt`, `test_ue_collateral_spent_before_reveal.txt`, `test_validator_key_per_subnet.txt` | `testers/monitor-ue.txt` only (`unstake-ue` and `@collateral-spent` spend real outputs, and the provider commands need providers) |
+| `test_batch_transfer_records.txt`, `test_fund_utxo_records.txt` | `testers/db.txt` only (uses `transfer`) |
 | `test_multisig_join_stake_unstake.txt` | `testers/db-ue.txt` only (collaterals above the regtest supply) |
 | every other `test_*.txt` except `test_fendermint_transfers.txt` | `testers/db-ue.txt` or `testers/monitor-ue.txt` |
 

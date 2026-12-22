@@ -125,8 +125,9 @@ fn a_batch_reveal_of_an_unprocessed_transaction_is_rejected() {
     let source = crate::test_utils::generate_subnet(3);
     let destination = crate::test_utils::generate_subnet(3);
     let mut wtxn = db.write_txn().unwrap();
-    db.save_subnet_state(&mut wtxn, source.id, &source).unwrap();
-    db.save_subnet_state(&mut wtxn, destination.id, &destination)
+    db.save_subnet_state(&mut wtxn, source.id, &source, 0)
+        .unwrap();
+    db.save_subnet_state(&mut wtxn, destination.id, &destination, 0)
         .unwrap();
     wtxn.commit().unwrap();
     let msg = IpcCheckpointSubnetMsg {
@@ -149,6 +150,7 @@ fn a_batch_reveal_of_an_unprocessed_transaction_is_rejected() {
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(source.committee.multisig_address.clone()),
+        change_output: None,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
     };
@@ -175,7 +177,7 @@ fn a_batch_reveal_of_an_unprocessed_transaction_is_rejected() {
             &mut txn,
             200,
             <bitcoin::BlockHash as bitcoin::hashes::Hash>::all_zeros(),
-            reveal.compute_txid(),
+            &reveal,
         )
         .unwrap_err();
     txn.commit().unwrap();
@@ -200,11 +202,18 @@ fn block_hash() -> bitcoin::BlockHash {
     <bitcoin::BlockHash as bitcoin::hashes::Hash>::all_zeros()
 }
 
+/// Saves the subnet states as set up before the Bitcoin blocks of the test
 fn save_subnets(db: &db::HeedDb, subnets: &[&db::SubnetState]) {
-    let mut wtxn = db.write_txn().unwrap();
     for subnet in subnets {
-        db.save_subnet_state(&mut wtxn, subnet.id, subnet).unwrap();
+        save_subnet_at(db, subnet, 0);
     }
+}
+
+/// Saves the subnet state as changed by the Bitcoin block at `height`
+fn save_subnet_at(db: &db::HeedDb, subnet: &db::SubnetState, height: u64) {
+    let mut wtxn = db.write_txn().unwrap();
+    db.save_subnet_state(&mut wtxn, subnet.id, subnet, height)
+        .unwrap();
     wtxn.commit().unwrap();
 }
 
@@ -249,6 +258,7 @@ fn checkpoint_msg(
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(source.committee.multisig_address.clone()),
+        change_output: None,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
     }
@@ -315,13 +325,7 @@ fn process_batch(
         unreachable!()
     };
     let mut txn = db.write_txn().unwrap();
-    let checkpoint = batch.process(
-        db,
-        &mut txn,
-        REVEAL_BLOCK,
-        block_hash(),
-        reveal.compute_txid(),
-    );
+    let checkpoint = batch.process(db, &mut txn, REVEAL_BLOCK, block_hash(), reveal);
     txn.commit().unwrap();
     checkpoint
 }
@@ -997,13 +1001,7 @@ fn a_batch_to_a_destination_bootstrapped_by_an_earlier_input_is_not_credited() {
                 assert_eq!(index, 1);
                 let mut txn = db.write_txn().unwrap();
                 batch
-                    .process(
-                        &db,
-                        &mut txn,
-                        REVEAL_BLOCK,
-                        block_hash(),
-                        reveal.compute_txid(),
-                    )
+                    .process(&db, &mut txn, REVEAL_BLOCK, block_hash(), &reveal)
                     .unwrap();
                 txn.commit().unwrap();
             }
@@ -1024,7 +1022,7 @@ fn a_batch_credits_a_live_destination() {
     let token = test_utils::create_rand_eth_addr();
     {
         let mut wtxn = db.write_txn().unwrap();
-        db.set_token_balance(&mut wtxn, source.id, token, source.id, U256::from(100))
+        db.set_token_balance(&mut wtxn, source.id, token, source.id, U256::from(100), 0)
             .unwrap();
         wtxn.commit().unwrap();
     }
@@ -2359,7 +2357,7 @@ proptest! {
         let subnet = test_utils::generate_subnet(2);
         {
             let mut wtxn = db.write_txn().unwrap();
-            db.save_subnet_state(&mut wtxn, subnet.id, &subnet).unwrap();
+            db.save_subnet_state(&mut wtxn, subnet.id, &subnet, 0).unwrap();
             wtxn.commit().unwrap();
         }
         let msg = IpcCheckpointSubnetMsg {
@@ -2375,6 +2373,7 @@ proptest! {
             slash_signatures: slash_signatures.clone(),
             unstakes: vec![],
             change_address: Some(subnet.committee.multisig_address.clone()),
+            change_output: None,
             is_kill_checkpoint: false,
             is_rotation_checkpoint: rotation,
         };
@@ -2424,7 +2423,7 @@ fn test_checkpoint_with_unstakes() {
     // Save subnets to database
     {
         let mut wtxn = db.write_txn().expect("Should create transaction");
-        db.save_subnet_state(&mut wtxn, subnet.id, &subnet)
+        db.save_subnet_state(&mut wtxn, subnet.id, &subnet, 0)
             .expect("Should save subnet");
         wtxn.commit().unwrap();
     }
@@ -2535,6 +2534,7 @@ fn create_test_checkpoint_msg() -> IpcCheckpointSubnetMsg {
         token_supply_adjustments: vec![],
         token_transfers: vec![],
         change_address: Some(subnet_state.committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 30, // arbitrary test number
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -2578,6 +2578,7 @@ fn create_test_checkpoint_msg_multiple_transfers(n_transfers: usize) -> IpcCheck
         token_supply_adjustments: vec![],
         token_transfers: vec![],
         change_address: Some(subnet_state.committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 30, // arbitrary test number
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -2650,6 +2651,7 @@ fn checkpoint_and_batch_reveal_are_deterministic() {
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(committee.multisig_address.clone()),
+        change_output: None,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
     };
@@ -2824,6 +2826,7 @@ fn test_checkpoint_without_transfers() {
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -2908,6 +2911,7 @@ fn test_checkpoint_empty() {
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -3053,7 +3057,7 @@ fn batch_transfer_is_read_from_the_input_that_spends_the_commitment() {
     let destination = test_utils::generate_subnet(3);
     {
         let mut wtxn = db.write_txn().unwrap();
-        db.save_subnet_state(&mut wtxn, destination.id, &destination)
+        db.save_subnet_state(&mut wtxn, destination.id, &destination, 0)
             .unwrap();
         wtxn.commit().unwrap();
     }
@@ -3081,6 +3085,7 @@ fn batch_transfer_is_read_from_the_input_that_spends_the_commitment() {
         token_supply_adjustments: vec![],
         token_transfers: vec![],
         change_address: Some(source.committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -3412,6 +3417,7 @@ fn test_checkpoint_batch_transfers_to_same_subnet() {
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -3541,7 +3547,7 @@ fn test_stake_collateral_from_tx() {
 
     {
         let mut wtxn = db.write_txn().unwrap();
-        db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state)
+        db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state, 0)
             .expect("saves subnet");
         wtxn.commit().expect("commits transaction");
     }
@@ -3598,7 +3604,7 @@ fn test_unstake_collateral_from_tx() {
 
     {
         let mut wtxn = db.write_txn().unwrap();
-        db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state)
+        db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state, 0)
             .expect("saves subnet");
         wtxn.commit().expect("commits transaction");
     }
@@ -3691,7 +3697,7 @@ fn test_unstake_collateral_unknown_signature() {
 
     {
         let mut wtxn = db.write_txn().unwrap();
-        db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state)
+        db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state, 0)
             .expect("saves subnet");
         wtxn.commit().expect("commits transaction");
     }
@@ -3795,6 +3801,7 @@ fn test_kill_checkpoint_change_distribution() {
         slash_signatures: vec![],
         unstakes: vec![unstake1.clone(), unstake2.clone(), unstake3.clone()],
         change_address: None, // Kill checkpoints shouldn't have change address
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: true,
         is_rotation_checkpoint: false,
@@ -3938,7 +3945,7 @@ fn test_unstake_collateral_replay_attack() {
 
     {
         let mut wtxn = db.write_txn().unwrap();
-        db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state)
+        db.save_subnet_state(&mut wtxn, subnet_id, &subnet_state, 0)
             .expect("saves subnet");
         wtxn.commit().expect("commits transaction");
     }
@@ -4037,6 +4044,7 @@ fn create_test_checkpoint_msg_with_etr_etx() -> IpcCheckpointSubnetMsg {
         token_supply_adjustments: vec![],
         token_transfers: vec![etx],
         change_address: Some(subnet_state.committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -4109,6 +4117,7 @@ fn test_etr_only_checkpoint_has_batch_transfer() {
         token_supply_adjustments: vec![],
         token_transfers: vec![],
         change_address: Some(subnet_state.committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -4153,6 +4162,7 @@ fn test_etx_only_checkpoint_has_batch_transfer() {
             destination_subnet.id,
         )],
         change_address: Some(subnet_state.committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -4211,6 +4221,7 @@ fn test_multiple_erc_transfers_to_different_subnets_roundtrip() {
         token_supply_adjustments: vec![],
         token_transfers: vec![etx1, etx2, etx3],
         change_address: Some(subnet_state.committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -4300,6 +4311,7 @@ fn test_etr_only_checkpoint_output_structure() {
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -4370,6 +4382,7 @@ fn test_etx_only_checkpoint_output_structure() {
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -4429,6 +4442,7 @@ fn test_mixed_native_and_erc_checkpoint_output_structure() {
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(committee.multisig_address.clone()),
+        change_output: None,
         next_committee_configuration_number: 1,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
@@ -4533,7 +4547,7 @@ fn set_balance(
     balance: u64,
 ) {
     let mut wtxn = db.write_txn().unwrap();
-    db.set_token_balance(&mut wtxn, home.id, token, holder.id, U256::from(balance))
+    db.set_token_balance(&mut wtxn, home.id, token, holder.id, U256::from(balance), 0)
         .unwrap();
     wtxn.commit().unwrap();
 }
@@ -4563,9 +4577,10 @@ fn seed_token(
     balances: &[(&db::SubnetState, U256)],
 ) {
     let mut wtxn = db.write_txn().unwrap();
-    db.set_token_registered(&mut wtxn, home.id, token).unwrap();
+    db.set_token_registered(&mut wtxn, home.id, token, 0)
+        .unwrap();
     for (holder, balance) in balances {
-        db.set_token_balance(&mut wtxn, home.id, token, holder.id, *balance)
+        db.set_token_balance(&mut wtxn, home.id, token, holder.id, *balance, 0)
             .unwrap();
     }
     wtxn.commit().unwrap();
@@ -5562,7 +5577,6 @@ fn a_group_to_a_destination_not_yet_active_is_not_credited() {
 }
 
 #[test]
-#[ignore = "unimplemented: the destination's status at the Bitcoin block that includes the checkpoint (batch-transfer.md, rule 3)"]
 fn a_group_to_a_destination_killed_after_the_checkpoint_bitcoin_block_is_credited() {
     set_test_fvm_network();
     for (case, killed, accepted) in [
@@ -5586,14 +5600,54 @@ fn a_group_to_a_destination_killed_after_the_checkpoint_bitcoin_block_is_credite
         let db = test_utils::create_test_db();
         let source = test_utils::generate_subnet(3);
         let mut dest = test_utils::generate_subnet(2);
-        dest.killed = killed;
         save_subnets(&db, &[&source, &dest]);
+        // The kill state as the Bitcoin block that changed it recorded it
+        let changed_at = match killed {
+            db::SubnetKillState::Killed { parent_height } => parent_height,
+            _ => 0,
+        };
+        dest.killed = killed;
+        save_subnet_at(&db, &dest, changed_at);
 
         let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
         process_checkpoint(&db, &source, &msg);
 
         assert_eq!(credited(&db, &dest).len(), usize::from(accepted), "{case}");
     }
+}
+
+/// A destination activated after the checkpoint's Bitcoin block receives neither the native nor
+/// the ERC20 transfer, although it is active when the batch-transfer transaction is processed
+#[test]
+fn destination_is_checked_at_the_checkpoint_bitcoin_height() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let mut dest = test_utils::generate_subnet(2);
+    let token = test_utils::create_rand_eth_addr();
+    let mut active_dest = dest.clone();
+    active_dest.h_0 = Some(CHECKPOINT_BLOCK + 1);
+    dest.h_0 = None;
+    save_subnets(&db, &[&source, &dest]);
+    seed_token(&db, &source, token, &[(&source, U256::from(100u64))]);
+
+    let mut msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
+    msg.token_transfers = vec![etx(source.id, token, 40, dest.id)];
+    let tx = checkpoint_tx(&msg, &source);
+    record_checkpoint(&db, &msg, &tx);
+    save_subnet_at(&db, &active_dest, CHECKPOINT_BLOCK + 1);
+    process_batch(&db, &reveal_of(&msg, &tx), 0).unwrap();
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(100u64));
+    assert_eq!(balance(&db, &source, token, &dest), U256::ZERO);
+    assert!(credited(&db, &dest).is_empty());
+    let mut wtxn = db.write_txn().unwrap();
+    db.set_last_processed_block(&mut wtxn, REVEAL_BLOCK)
+        .unwrap();
+    wtxn.commit().unwrap();
+    let txn = db.read_txn().unwrap();
+    let state = db.state_at(&txn, None).unwrap();
+    assert!(crate::fund_utxos::at(&state, dest.id).unwrap().is_empty());
 }
 
 #[test]
@@ -5959,7 +6013,7 @@ fn assert_checkpoint_parses_back(
             })
             .expect("a batch transfer in the reveal");
         batch
-            .validate_for_checkpoint(&db, &db.read_txn().unwrap(), &tx)
+            .validate_for_checkpoint(&db, &db.read_txn().unwrap(), &tx, CHECKPOINT_BLOCK)
             .unwrap();
     }
 }
@@ -6099,7 +6153,7 @@ fn one_batch_with_more_than_255_transfers_is_valid() {
     assert!(parsed.change_address.is_some());
     let batch = batch_of(&reveal_of(&msg, &tx));
     batch
-        .validate_for_checkpoint(&db, &db.read_txn().unwrap(), &tx)
+        .validate_for_checkpoint(&db, &db.read_txn().unwrap(), &tx, CHECKPOINT_BLOCK)
         .unwrap();
     assert_eq!(batch.transfers.len(), 300);
 }
@@ -6231,7 +6285,7 @@ fn the_reveal_spends_the_commitment_and_is_the_same_with_several_destinations() 
     IpcCheckpointSubnetMsg::from_checkpoint_tx(&db, &db.read_txn().unwrap(), &tx).unwrap();
     let batch = batch_of(&reveal);
     batch
-        .validate_for_checkpoint(&db, &db.read_txn().unwrap(), &tx)
+        .validate_for_checkpoint(&db, &db.read_txn().unwrap(), &tx, CHECKPOINT_BLOCK)
         .unwrap();
     assert_eq!(batch.transfers.len(), msg.transfers.len());
 }
@@ -6261,13 +6315,7 @@ fn apply_reveal(db: &db::HeedDb, reveal: &Transaction, block_height: u64) {
     let mut batch = batch_of(reveal);
     let mut txn = db.write_txn().unwrap();
     batch
-        .process(
-            db,
-            &mut txn,
-            block_height,
-            block_hash(),
-            reveal.compute_txid(),
-        )
+        .process(db, &mut txn, block_height, block_hash(), reveal)
         .unwrap();
     txn.commit().unwrap();
 }
@@ -6538,11 +6586,13 @@ fn a_batch_transfer_needs_op_return_and_one_minimal_push_in_output_0_of_its_chec
     };
     let txn = db.read_txn().unwrap();
 
-    assert!(batch.validate_for_checkpoint(&db, &txn, &tx).is_ok());
+    assert!(batch
+        .validate_for_checkpoint(&db, &txn, &tx, CHECKPOINT_BLOCK)
+        .is_ok());
     for malformed in with_malformed_output_0(&tx) {
         batch.checkpoint_txid = malformed.compute_txid();
         assert!(batch
-            .validate_for_checkpoint(&db, &txn, &malformed)
+            .validate_for_checkpoint(&db, &txn, &malformed, CHECKPOINT_BLOCK)
             .is_err());
     }
 }

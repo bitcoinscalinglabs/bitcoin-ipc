@@ -473,6 +473,7 @@ impl EpochZeroFixture {
             slash_signatures: signatures,
             unstakes: vec![],
             change_address: Some(self.signer().address.as_unchecked().clone()),
+            change_output: None,
             is_kill_checkpoint: false,
             is_rotation_checkpoint: false,
         }
@@ -544,7 +545,7 @@ impl EpochZeroFixture {
             &mut txn,
             height,
             BlockHash::from_byte_array([height as u8; 32]),
-            reveal.compute_txid(),
+            reveal,
         )?;
         txn.commit()?;
         Ok(checkpoint)
@@ -1026,4 +1027,71 @@ impl jsonrpc::client::Transport for WalletRpc {
 
 pub fn txids(txs: &[bitcoin::Transaction]) -> Vec<Txid> {
     txs.iter().map(|tx| tx.compute_txid()).collect()
+}
+
+/// A transaction spending `inputs`, with `outputs`
+pub fn transaction(inputs: &[OutPoint], outputs: Vec<bitcoin::TxOut>) -> bitcoin::Transaction {
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: inputs
+            .iter()
+            .map(|previous_output| bitcoin::TxIn {
+                previous_output: *previous_output,
+                ..Default::default()
+            })
+            .collect(),
+        output: outputs,
+    }
+}
+
+/// A deposit transaction of `sats` to `subnet_id`, its output 1 paying `script_pubkey`
+pub fn deposit_tx(
+    subnet_id: crate::SubnetId,
+    sats: u64,
+    script_pubkey: &bitcoin::Script,
+) -> bitcoin::Transaction {
+    let msg = crate::ipc_lib::IpcFundSubnetMsg {
+        subnet_id,
+        amount: Amount::from_sat(sats),
+        address: create_rand_eth_addr(),
+    };
+    let mut tx = msg.to_tx(&create_rand_addr()).unwrap();
+    tx.output[1].script_pubkey = script_pubkey.into();
+    tx.input = transaction(&[OutPoint::new(create_rand_txid(), 0)], vec![]).input;
+    tx
+}
+
+/// Processes `tx` in the Bitcoin block at `height` as the monitor does with a deposit or a
+/// checkpoint transaction: the spends it records, then its message. A rejected message records
+/// nothing.
+pub fn process_tx(db: &HeedDb, tx: &bitcoin::Transaction, height: u64) {
+    use crate::ipc_lib::IpcValidate;
+    let txid = tx.compute_txid();
+    let block_hash = BlockHash::from_byte_array([height as u8; 32]);
+    let mut txn = db.write_txn().unwrap();
+    crate::fund_utxos::record_spends(db, &mut txn, tx, height).unwrap();
+    if let Ok(msg) = crate::ipc_lib::IpcFundSubnetMsg::from_tx(tx) {
+        let mut wtxn = db.nested_write_txn(&mut txn).unwrap();
+        let script_pubkey = &tx.output[1].script_pubkey;
+        if msg
+            .save_to_db(db, &mut wtxn, script_pubkey, height, block_hash, txid)
+            .is_ok()
+        {
+            wtxn.commit().unwrap();
+        }
+    } else if let Ok(msg) = IpcCheckpointSubnetMsg::from_checkpoint_tx(db, &txn, tx) {
+        msg.validate().unwrap();
+        msg.save_to_db(db, &mut txn, height, block_hash, txid)
+            .unwrap();
+    }
+    db.set_last_processed_block(&mut txn, height).unwrap();
+    txn.commit().unwrap();
+}
+
+/// Sets the last processed Bitcoin height
+pub fn set_last_processed(db: &HeedDb, height: u64) {
+    let mut txn = db.write_txn().unwrap();
+    db.set_last_processed_block(&mut txn, height).unwrap();
+    txn.commit().unwrap();
 }

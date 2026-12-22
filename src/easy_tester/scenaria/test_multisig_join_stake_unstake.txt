@@ -46,6 +46,11 @@ join subnet3 validator3 100_000_000
 join subnet3 validator4 100_000_000
 join subnet3 validator5 100_000_000
 
+# Funds for the checkpoints of subnet1, subnet2 and subnet3
+deposit subnet1 validator1 100_000_000
+deposit subnet2 validator1 100_000_000
+deposit subnet3 validator1 100_000_000
+
 # the rotation checkpoint of epoch 1
 block 114
 checkpoint subnet1 subnet2 subnet3

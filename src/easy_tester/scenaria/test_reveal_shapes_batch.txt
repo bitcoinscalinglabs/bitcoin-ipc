@@ -41,6 +41,10 @@ join subnet3 validator4 100_000_000
 # The first checkpoints of subnet2 and subnet3 activate them: a subnet receives transfers
 # from its activation on
 block 105
+# Funds for the checkpoints, deposited in a Bitcoin block after the joins
+deposit subnet1 validator1 100_000_000
+deposit subnet2 validator1 100_000_000
+deposit subnet3 validator1 100_000_000
 checkpoint subnet2
 checkpoint subnet3
 
@@ -51,10 +55,10 @@ checkpoint subnet1
 
 block 111
 read rootnet_msgs subnet2
-expect result.count = 1
-expect result.0.kind = erc_registration
+expect result.count = 2
+expect result.1.kind = erc_registration
 read rootnet_msgs subnet3
-expect result.count = 1
+expect result.count = 2
 
 # An input that carries no message before the data input
 erc_transfer subnet1 subnet2 TokenA 100
@@ -62,8 +66,8 @@ checkpoint subnet1 @input-before
 
 block 112
 read rootnet_msgs subnet2
-expect result.count = 2
-expect result.1.kind = erc_transfer
+expect result.count = 3
+expect result.2.kind = erc_transfer
 read token_balance subnet2 TokenA
 expect result.balance = 100
 
@@ -73,7 +77,7 @@ checkpoint subnet1 @inputs-around
 
 block 113
 read rootnet_msgs subnet2
-expect result.count = 3
+expect result.count = 4
 read token_balance subnet2 TokenA
 expect result.balance = 300
 
@@ -83,7 +87,7 @@ checkpoint subnet1 @other-output
 
 block 114
 read rootnet_msgs subnet3
-expect result.count = 2
+expect result.count = 3
 read token_balance subnet3 TokenA
 expect result.balance = 50
 
@@ -94,10 +98,10 @@ checkpoint subnet1 subnet2
 
 block 115
 read rootnet_msgs subnet3
-expect result.count = 4
+expect result.count = 5
 read rootnet_msgs subnet1
-expect result.count = 1
-expect result.0.kind = erc_registration
+expect result.count = 2
+expect result.1.kind = erc_registration
 read token_balance subnet3 TokenA
 expect result.balance = 75
 
@@ -108,7 +112,7 @@ checkpoint subnet1 subnet2 @reversed
 
 block 116
 read rootnet_msgs subnet3
-expect result.count = 6
+expect result.count = 7
 read token_balance subnet3 TokenA
 expect result.balance = 85
 read token_balance subnet3 TokenB
@@ -120,7 +124,7 @@ checkpoint subnet1 subnet2 @input-before
 
 block 117
 read rootnet_msgs subnet3
-expect result.count = 8
+expect result.count = 9
 read token_balance subnet3 TokenA
 expect result.balance = 95
 read token_balance subnet3 TokenB

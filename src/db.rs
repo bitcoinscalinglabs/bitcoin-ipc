@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use bitcoin::{address::NetworkUnchecked, Address, BlockHash, Txid, XOnlyPublicKey};
 use heed::{types::*, Database as HeedDatabase, Env, EnvOpenOptions, RoTxn, RwTxn};
 use log::{debug, error, trace};
-use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{io, ops::Bound, path::Path};
 use thiserror::Error;
 
 /// Genesis committee configuration number
@@ -49,12 +49,13 @@ const EPOCH_COMMITTEES_KEY: &str = "epoch_committee:";
 const TOKEN_BALANCE_KEY: &str = "token_balance:";
 // token_registration:<home_subnet_id>:<home_token_address>
 const TOKEN_REGISTRATION_KEY: &str = "token_registration:";
+// fund_utxo:<subnet_id>:<txid>:<vout>
+const FUND_UTXO_KEY: &str = "fund_utxo:";
+// fund_outpoint:<txid>:<vout>, the same records by their outpoint
+const FUND_OUTPOINT_KEY: &str = "fund_outpoint:";
 
 // Number of LMDB databases (`heed::Database`) we open/create in this environment.
 const MAX_DBS: u32 = 32;
-
-// LMDB map size: maximum virtual address space for the environment (10 GiB).
-const MAP_SIZE: usize = 10 * 1024 * 1024 * 1024;
 
 // Kill request validity duration in blocks
 #[cfg(feature = "dev")]
@@ -228,6 +229,56 @@ fn ue_collateral_key(subnet_id: SubnetId, join_txid: Txid, pubkey: &XOnlyPublicK
 
 fn ue_outpoint_key(outpoint: &bitcoin::OutPoint) -> String {
     format!("{UE_OUTPOINT_KEY}{}", outpoint)
+}
+
+fn fund_utxos_prefix(subnet_id: SubnetId) -> String {
+    format!("{FUND_UTXO_KEY}{subnet_id}:")
+}
+
+fn fund_utxo_key(subnet_id: SubnetId, outpoint: &bitcoin::OutPoint) -> String {
+    format!("{FUND_UTXO_KEY}{subnet_id}:{outpoint}")
+}
+
+fn fund_outpoint_key(outpoint: &bitcoin::OutPoint) -> String {
+    format!("{FUND_OUTPOINT_KEY}{outpoint}")
+}
+
+/// The key of the copy of the value of `key` at Bitcoin height `height`.
+fn history_key(key: &str, height: u64) -> String {
+    format!("{key}:{height:020}")
+}
+
+/// Writes `value` as the value of `key` at Bitcoin height `height`.
+fn put_at<T: Serialize + 'static>(
+    db: &HeedDatabase<Str, Bytes>,
+    txn: &mut RwTxn,
+    key: &str,
+    height: u64,
+    value: &T,
+) -> Result<(), DbError> {
+    db.remap_data_type::<SerdeBincode<T>>()
+        .put(txn, &history_key(key, height), value)?;
+    Ok(())
+}
+
+/// The value of `key` at Bitcoin height `height`: the last copy at or below `height`.
+fn get_at<T: DeserializeOwned + 'static>(
+    db: &HeedDatabase<Str, Bytes>,
+    txn: &RoTxn,
+    key: &str,
+    height: u64,
+) -> Result<Option<T>, DbError> {
+    let (first, last) = (history_key(key, 0), history_key(key, height));
+    let range = (
+        Bound::Included(first.as_str()),
+        Bound::Included(last.as_str()),
+    );
+    Ok(db
+        .remap_data_type::<SerdeBincode<T>>()
+        .rev_range(txn, &range)?
+        .next()
+        .transpose()?
+        .map(|(_, value)| value))
 }
 
 fn eots_commitments_prefix(subnet_id: SubnetId, pk_eots: &XOnlyPublicKey) -> String {
@@ -919,8 +970,32 @@ pub struct UeCollateral {
     pub backup_address: Address<NetworkUnchecked>,
     /// The reveal txid, the validator's `join_txid` in the configuration
     pub join_txid: Txid,
-    /// Set once a Bitcoin block spends the outpoint
-    pub spent: bool,
+    /// Bitcoin height of the join that accepted the collateral
+    pub accepted_height: u64,
+    /// The transaction that spent the outpoint, once a Bitcoin block spends it
+    pub spent: Option<Spend>,
+}
+
+/// A transaction spending a recorded output, and its Bitcoin height.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spend {
+    pub height: u64,
+    pub txid: Txid,
+}
+
+/// A fund UTXO: an accepted output locked under the multisig of a configuration of the subnet.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct FundUtxo {
+    pub subnet_id: SubnetId,
+    pub outpoint: bitcoin::OutPoint,
+    #[serde(with = "bitcoin::amount::serde::as_sat")]
+    pub value: bitcoin::Amount,
+    /// The number of the configuration whose multisig the output pays (0 for `C_wlist`)
+    pub committee_number: u64,
+    pub accepted_height: u64,
+    /// The outpoint's txid, except for a credited transfer: its batch-transfer txid
+    pub accepted_txid: Txid,
+    pub spent: Option<Spend>,
 }
 
 /// An EOTS nonce commitment of an accepted join-ue or stake transaction.
@@ -1064,12 +1139,15 @@ pub struct HeedDb {
     pub(crate) reward_results_db: HeedDatabase<Str, SerdeBincode<SnapshotResult>>,
     /// Per-token per-subnet balance ledger.
     token_balances_db: HeedDatabase<Str, SerdeBincode<alloy_primitives::U256>>,
-    /// Registration records of ERC20 tokens, by home subnet and token.
-    token_registrations_db: HeedDatabase<Str, Unit>,
+    /// Registration records of ERC20 tokens, by home subnet and token: the registering Bitcoin height.
+    token_registrations_db: HeedDatabase<Str, SerdeBincode<u64>>,
     ue_collaterals_db: HeedDatabase<Str, SerdeBincode<UeCollateral>>,
     eots_commitments_db: HeedDatabase<Str, SerdeBincode<EotsCommitmentRecord>>,
     slash_presigs_db: HeedDatabase<Str, SerdeBincode<SlashPresigRecord>>,
     epoch_committees_db: HeedDatabase<Str, SerdeBincode<u64>>,
+    fund_utxos_db: HeedDatabase<Str, SerdeBincode<FundUtxo>>,
+    /// Copies of overwritten values, per Bitcoin height that changed them (`put_at`, `get_at`).
+    history_db: HeedDatabase<Str, Bytes>,
 }
 
 impl HeedDb {
@@ -1123,7 +1201,7 @@ impl HeedDb {
                 .flags(flags)
                 // TODO set max_dbs automatically
                 .max_dbs(MAX_DBS)
-                .map_size(MAP_SIZE)
+                .map_size(crate::database_size_gib() << 30)
                 .open(database_path)?
         };
 
@@ -1181,6 +1259,12 @@ impl HeedDb {
             let epoch_committees_db = env
                 .open_database(&rtxn, Some("epoch_committees_db"))?
                 .ok_or(DbError::DbNotFound("epoch_committees_db".to_string()))?;
+            let fund_utxos_db = env
+                .open_database(&rtxn, Some("fund_utxos_db"))?
+                .ok_or(DbError::DbNotFound("fund_utxos_db".to_string()))?;
+            let history_db = env
+                .open_database(&rtxn, Some("history_db"))?
+                .ok_or(DbError::DbNotFound("history_db".to_string()))?;
             rtxn.commit()?;
 
             Ok(Self {
@@ -1202,6 +1286,8 @@ impl HeedDb {
                 eots_commitments_db,
                 slash_presigs_db,
                 epoch_committees_db,
+                fund_utxos_db,
+                history_db,
             })
         } else {
             // In write mode, we can create the databases if they don't exist
@@ -1225,6 +1311,8 @@ impl HeedDb {
             let eots_commitments_db = env.create_database(&mut txn, Some("eots_commitments_db"))?;
             let slash_presigs_db = env.create_database(&mut txn, Some("slash_presigs_db"))?;
             let epoch_committees_db = env.create_database(&mut txn, Some("epoch_committees_db"))?;
+            let fund_utxos_db = env.create_database(&mut txn, Some("fund_utxos_db"))?;
+            let history_db = env.create_database(&mut txn, Some("history_db"))?;
             txn.commit()?;
 
             Ok(Self {
@@ -1246,8 +1334,173 @@ impl HeedDb {
                 eots_commitments_db,
                 slash_presigs_db,
                 epoch_committees_db,
+                fund_utxos_db,
+                history_db,
             })
         }
+    }
+}
+
+/// The recorded state at a Bitcoin height that the monitor has processed. Every read returns a
+/// record as it was at that height: a field that a Bitcoin block above it wrote reads as empty.
+pub struct StateAt<'t> {
+    // pub(crate) for the db tester, which reads a Bitcoin block's state before marking it processed
+    pub(crate) db: &'t HeedDb,
+    pub(crate) txn: &'t RoTxn<'t>,
+    pub(crate) height: u64,
+}
+
+impl HeedDb {
+    /// The state at `height`, or at the last processed Bitcoin height when `height` is `None`.
+    /// The last processed Bitcoin height is read in `txn`.
+    pub fn state_at<'t>(
+        &'t self,
+        txn: &'t RoTxn<'t>,
+        height: Option<u64>,
+    ) -> Result<StateAt<'t>, DbError> {
+        let processed = self
+            .monitor_info
+            .get(txn, LAST_PROCESSED_BLOCK_KEY)?
+            .map(|info| info.last_processed_block);
+        match (processed, height) {
+            (Some(processed), height) if height.is_none_or(|h| h <= processed) => Ok(StateAt {
+                db: self,
+                txn,
+                height: height.unwrap_or(processed),
+            }),
+            (processed, height) => Err(DbError::NotProcessed {
+                requested: height.unwrap_or(0),
+                processed: processed.unwrap_or(0),
+            }),
+        }
+    }
+}
+
+impl StateAt<'_> {
+    pub fn height(&self) -> u64 {
+        self.height
+    }
+
+    pub fn subnet_state(&self, subnet_id: SubnetId) -> Result<Option<SubnetState>, DbError> {
+        self.db
+            .get_subnet_state_at_txn(self.txn, subnet_id, self.height)
+    }
+
+    pub fn checkpoint(
+        &self,
+        subnet_id: SubnetId,
+        number: u64,
+    ) -> Result<Option<SubnetCheckpoint>, DbError> {
+        let checkpoint = self.db.get_checkpoint_txn(self.txn, subnet_id, number)?;
+        Ok(checkpoint
+            .filter(|c| c.block_height <= self.height)
+            .map(|mut c| {
+                if c.batch_transfer_block_height
+                    .is_some_and(|h| h > self.height)
+                {
+                    c.batch_transfer_txid = None;
+                    c.batch_transfer_block_height = None;
+                }
+                c
+            }))
+    }
+
+    /// The configuration updates recorded at or below the height that no checkpoint recorded at or
+    /// below it has applied.
+    pub fn unapplied_stake_changes(
+        &self,
+        subnet_id: SubnetId,
+    ) -> Result<Vec<StakeChangeRequest>, DbError> {
+        let prefix = stake_changes_prefix(subnet_id);
+        let mut changes = Vec::new();
+        // Checkpoints apply the updates in number order: the unapplied ones are the last ones.
+        for entry in self
+            .db
+            .stake_changes_db
+            .rev_prefix_iter(self.txn, &prefix)?
+        {
+            let (_, mut change) = entry?;
+            if change.block_height > self.height {
+                continue;
+            }
+            if change
+                .checkpoint_block_height
+                .is_some_and(|h| h <= self.height)
+            {
+                break;
+            }
+            change.checkpoint_block_height = None;
+            change.checkpoint_block_hash = None;
+            changes.push(change);
+        }
+        changes.reverse();
+        Ok(changes)
+    }
+
+    /// Every collateral UTXO record accepted at or below the height, spent ones included.
+    pub fn ue_collaterals(&self, subnet_id: SubnetId) -> Result<Vec<UeCollateral>, DbError> {
+        let prefix = ue_collaterals_prefix(subnet_id);
+        let records = self.db.ue_collaterals_with_prefix(self.txn, &prefix)?;
+        Ok(records
+            .into_iter()
+            .filter_map(|r| self.collateral_at(r))
+            .collect())
+    }
+
+    pub fn ue_collateral_by_outpoint(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<UeCollateral>, DbError> {
+        let record = self
+            .db
+            .get_ue_collateral_by_outpoint_txn(self.txn, outpoint)?;
+        Ok(record.and_then(|r| self.collateral_at(r)))
+    }
+
+    fn collateral_at(&self, mut record: UeCollateral) -> Option<UeCollateral> {
+        record.spent = record.spent.filter(|s| s.height <= self.height);
+        (record.accepted_height <= self.height).then_some(record)
+    }
+
+    pub fn slash_presigs(
+        &self,
+        subnet_id: SubnetId,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<SlashPresigRecord>, DbError> {
+        let record = self
+            .db
+            .get_slash_presigs_txn(self.txn, subnet_id, outpoint)?;
+        Ok(record.filter(|r| r.block_height <= self.height))
+    }
+
+    pub fn token_balance(
+        &self,
+        home_subnet_id: SubnetId,
+        home_token_address: alloy_primitives::Address,
+        holder_subnet_id: SubnetId,
+    ) -> Result<alloy_primitives::U256, DbError> {
+        let key = token_balance_key(home_subnet_id, home_token_address, holder_subnet_id);
+        Ok(get_at(&self.db.history_db, self.txn, &key, self.height)?.unwrap_or_default())
+    }
+
+    pub fn token_registered(
+        &self,
+        home_subnet_id: SubnetId,
+        home_token_address: alloy_primitives::Address,
+    ) -> Result<bool, DbError> {
+        let key = token_registration_key(home_subnet_id, home_token_address);
+        let registered = self.db.token_registrations_db.get(self.txn, &key)?;
+        Ok(registered.is_some_and(|h| h <= self.height))
+    }
+
+    /// Every fund UTXO record of the subnet, in key order, as stored
+    pub(crate) fn fund_utxo_records(&self, subnet_id: SubnetId) -> Result<Vec<FundUtxo>, DbError> {
+        let prefix = fund_utxos_prefix(subnet_id);
+        self.db
+            .fund_utxos_db
+            .prefix_iter(self.txn, &prefix)?
+            .map(|entry| Ok(entry?.1))
+            .collect()
     }
 }
 
@@ -1290,11 +1543,20 @@ pub trait DatabaseCore {
         txn: &RoTxn,
         subnet_id: SubnetId,
     ) -> Result<Option<SubnetState>, DbError>;
+    /// The subnet state at Bitcoin height `height`
+    fn get_subnet_state_at_txn(
+        &self,
+        txn: &RoTxn,
+        subnet_id: SubnetId,
+        height: u64,
+    ) -> Result<Option<SubnetState>, DbError>;
+    /// Saves the subnet state, which a Bitcoin block at `height` changed
     fn save_subnet_state(
         &self,
         txn: &mut RwTxn,
         subnet_id: SubnetId,
         subnet_state: &SubnetState,
+        height: u64,
     ) -> Result<(), DbError>;
 
     /// Returns all subnet states stored in the database.
@@ -1558,15 +1820,17 @@ pub trait DatabaseCore {
         &self,
         txn: &mut RwTxn,
         outpoint: &bitcoin::OutPoint,
+        spend: Spend,
     ) -> Result<(), DbError>;
 
-    fn delete_ue_collateral(
+    // Fund UTXOs
+    fn get_fund_utxo_txn(
         &self,
-        txn: &mut RwTxn,
-        subnet_id: SubnetId,
-        join_txid: Txid,
-        pubkey: &XOnlyPublicKey,
-    ) -> Result<(), DbError>;
+        txn: &RoTxn,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<FundUtxo>, DbError>;
+    /// Writes the record under its subnet and under its outpoint
+    fn put_fund_utxo(&self, txn: &mut RwTxn, record: &FundUtxo) -> Result<(), DbError>;
 
     fn add_eots_commitment(
         &self,
@@ -1661,7 +1925,8 @@ pub trait DatabaseCore {
         holder_subnet_id: SubnetId,
     ) -> Result<alloy_primitives::U256, DbError>;
 
-    /// Set the token balance for a specific (homeSubnet, homeToken, holderSubnet) triple.
+    /// Set the token balance for a specific (homeSubnet, homeToken, holderSubnet) triple, which a
+    /// Bitcoin block at `height` changed.
     fn set_token_balance(
         &self,
         txn: &mut RwTxn,
@@ -1669,6 +1934,7 @@ pub trait DatabaseCore {
         home_token_address: alloy_primitives::Address,
         holder_subnet_id: SubnetId,
         balance: alloy_primitives::U256,
+        height: u64,
     ) -> Result<(), DbError>;
 
     /// The sum of the balances of the token `(homeSubnet, homeToken)` over all subnets.
@@ -1687,12 +1953,13 @@ pub trait DatabaseCore {
         home_token_address: alloy_primitives::Address,
     ) -> Result<bool, DbError>;
 
-    /// Records the registration of the token `(homeSubnet, homeToken)`.
+    /// Records the registration of the token `(homeSubnet, homeToken)` at Bitcoin height `height`.
     fn set_token_registered(
         &self,
         txn: &mut RwTxn,
         home_subnet_id: SubnetId,
         home_token_address: alloy_primitives::Address,
+        height: u64,
     ) -> Result<(), DbError>;
 }
 
@@ -1801,15 +2068,25 @@ impl DatabaseCore for HeedDb {
         Ok(subnet)
     }
 
+    fn get_subnet_state_at_txn(
+        &self,
+        txn: &RoTxn,
+        subnet_id: SubnetId,
+        height: u64,
+    ) -> Result<Option<SubnetState>, DbError> {
+        get_at(&self.history_db, txn, &subnet_state_key(subnet_id), height)
+    }
+
     fn save_subnet_state(
         &self,
         txn: &mut RwTxn,
         subnet_id: SubnetId,
         subnet_state: &SubnetState,
+        height: u64,
     ) -> Result<(), DbError> {
         let key = subnet_state_key(subnet_id);
         self.subnet_db.put(txn, &key, subnet_state)?;
-        Ok(())
+        put_at(&self.history_db, txn, &key, height, subnet_state)
     }
 
     fn get_all_subnets(&self) -> Result<Vec<SubnetState>, DbError> {
@@ -2413,13 +2690,14 @@ impl DatabaseCore for HeedDb {
         &self,
         txn: &mut RwTxn,
         outpoint: &bitcoin::OutPoint,
+        spend: Spend,
     ) -> Result<(), DbError> {
         let db = self.ue_collaterals_db;
         let outpoint_key = ue_outpoint_key(outpoint);
         let mut collateral = db
             .get(txn, &outpoint_key)?
             .ok_or_else(|| DbError::KeyValueNotFound(outpoint_key.clone()))?;
-        collateral.spent = true;
+        collateral.spent = Some(spend);
         db.put(txn, &outpoint_key, &collateral)?;
         db.put(
             txn,
@@ -2433,19 +2711,22 @@ impl DatabaseCore for HeedDb {
         Ok(())
     }
 
-    fn delete_ue_collateral(
+    fn get_fund_utxo_txn(
         &self,
-        txn: &mut RwTxn,
-        subnet_id: SubnetId,
-        join_txid: Txid,
-        pubkey: &XOnlyPublicKey,
-    ) -> Result<(), DbError> {
-        let db = self.ue_collaterals_db;
-        let key = ue_collateral_key(subnet_id, join_txid, pubkey);
-        if let Some(collateral) = db.get(txn, &key)? {
-            db.delete(txn, &ue_outpoint_key(&collateral.outpoint))?;
-        }
-        db.delete(txn, &key)?;
+        txn: &RoTxn,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<FundUtxo>, DbError> {
+        Ok(self.fund_utxos_db.get(txn, &fund_outpoint_key(outpoint))?)
+    }
+
+    fn put_fund_utxo(&self, txn: &mut RwTxn, record: &FundUtxo) -> Result<(), DbError> {
+        let db = self.fund_utxos_db;
+        db.put(txn, &fund_outpoint_key(&record.outpoint), record)?;
+        db.put(
+            txn,
+            &fund_utxo_key(record.subnet_id, &record.outpoint),
+            record,
+        )?;
         Ok(())
     }
 
@@ -2674,10 +2955,11 @@ impl DatabaseCore for HeedDb {
         home_token_address: alloy_primitives::Address,
         holder_subnet_id: SubnetId,
         balance: alloy_primitives::U256,
+        height: u64,
     ) -> Result<(), DbError> {
         let key = token_balance_key(home_subnet_id, home_token_address, holder_subnet_id);
         self.token_balances_db.put(txn, &key, &balance)?;
-        Ok(())
+        put_at(&self.history_db, txn, &key, height, &balance)
     }
 
     fn get_token_supply_txn(
@@ -2713,9 +2995,10 @@ impl DatabaseCore for HeedDb {
         txn: &mut RwTxn,
         home_subnet_id: SubnetId,
         home_token_address: alloy_primitives::Address,
+        height: u64,
     ) -> Result<(), DbError> {
         let key = token_registration_key(home_subnet_id, home_token_address);
-        self.token_registrations_db.put(txn, &key, &())?;
+        self.token_registrations_db.put(txn, &key, &height)?;
         Ok(())
     }
 }
@@ -2748,6 +3031,9 @@ pub enum DbError {
 
     #[error("Type conversion error: {0}")]
     TypeConversionError(String),
+
+    #[error("Bitcoin height {requested} is not processed: last processed {processed}")]
+    NotProcessed { requested: u64, processed: u64 },
 }
 
 #[cfg(test)]

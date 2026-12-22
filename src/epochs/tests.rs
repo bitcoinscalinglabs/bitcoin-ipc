@@ -1,8 +1,8 @@
 use super::*;
 use crate::collateral::process_join_ue;
 use crate::db::{
-    HeedDb, RootnetMessage, SlashPresigRecord, StakingChange, SubnetKillState, SubnetValidators,
-    UeCollateral,
+    HeedDb, RootnetMessage, SlashPresigRecord, Spend, StakingChange, SubnetKillState,
+    SubnetValidators, UeCollateral,
 };
 use crate::ipc_lib::{IpcCheckpointSubnetMsg, IpcCreateSubnetMsg, IpcFundSubnetMsg};
 use crate::test_utils::{
@@ -114,7 +114,7 @@ impl Fixture {
         let mut txn = db.write_txn().unwrap();
         db.save_subnet_genesis_info(&mut txn, id(), &genesis)
             .unwrap();
-        db.save_subnet_state(&mut txn, id(), &state).unwrap();
+        db.save_subnet_state(&mut txn, id(), &state, 101).unwrap();
         db.save_committee(&mut txn, id(), 1, &c).unwrap();
         db.save_epoch_committee_number(&mut txn, id(), 1, 1)
             .unwrap();
@@ -138,7 +138,11 @@ impl Fixture {
             ip: v.ip,
             backup_address: v.backup_address,
             join_txid: v.join_txid,
-            spent,
+            accepted_height: 0,
+            spent: spent.then(|| Spend {
+                height: 101,
+                txid: Txid::from_byte_array([n + 60; 32]),
+            }),
         };
         let presigs = if slashable {
             let secp = Secp256k1::new();
@@ -195,7 +199,9 @@ impl Fixture {
         state.last_checkpoint_number = None;
         state.last_rotation_epoch = 0;
         let mut txn = self.db.write_txn().unwrap();
-        self.db.save_subnet_state(&mut txn, id(), &state).unwrap();
+        self.db
+            .save_subnet_state(&mut txn, id(), &state, 101)
+            .unwrap();
         txn.commit().unwrap();
     }
     fn cutoff(&self, height: u64) {
@@ -543,7 +549,7 @@ async fn multisig_value_increase_waits_for_the_cutoff_and_is_consumed_once() {
             amount: Amount::from_sat(25_001),
         });
     let mut txn = f.db.write_txn().unwrap();
-    f.db.save_subnet_state(&mut txn, id(), &state).unwrap();
+    f.db.save_subnet_state(&mut txn, id(), &state, 101).unwrap();
     txn.commit().unwrap();
     f.cutoff(109);
     assert_eq!(
@@ -585,7 +591,7 @@ async fn multisig_value_decrease_waits_for_the_cutoff() {
             amount: Amount::from_sat(25_001),
         });
     let mut txn = f.db.write_txn().unwrap();
-    f.db.save_subnet_state(&mut txn, id(), &state).unwrap();
+    f.db.save_subnet_state(&mut txn, id(), &state, 101).unwrap();
     txn.commit().unwrap();
     f.cutoff(109);
     assert!(f.changes().is_empty());
@@ -700,7 +706,7 @@ async fn active_join_counts_pending_multisig_changes_in_the_total_power() {
     let mut state = f.state();
     state.pending_multisig_changes = vec![PendingMultisigChange::Join(member(6, 100_000))];
     let mut txn = f.db.write_txn().unwrap();
-    f.db.save_subnet_state(&mut txn, id(), &state).unwrap();
+    f.db.save_subnet_state(&mut txn, id(), &state, 101).unwrap();
     txn.commit().unwrap();
     // The exact total power limit without the 10 units of the pending join
     let join = active_join((2_147_483_647u64 - 40) * 10_000);
@@ -839,7 +845,7 @@ async fn multisig_join_and_stake_count_pending_multisig_changes_in_the_total_pow
         let mut state = f.state();
         state.pending_multisig_changes = vec![pending];
         let mut txn = f.db.write_txn().unwrap();
-        f.db.save_subnet_state(&mut txn, id(), &state).unwrap();
+        f.db.save_subnet_state(&mut txn, id(), &state, 101).unwrap();
         txn.commit().unwrap();
         assert!(refused_for_total_power(multisig_join(&f, JOIN_AT_LIMIT)));
         assert!(refused_for_total_power(multisig_stake(&f, STAKE_AT_LIMIT)));
@@ -1184,8 +1190,15 @@ async fn a_c_gen_collateral_slashed_in_epoch_zero_is_left_out_of_c_1() {
             .find(|r| r.pubkey == pubkey(1))
             .unwrap();
     let mut txn = f.db.write_txn().unwrap();
-    f.db.set_ue_collateral_spent(&mut txn, &slashed.outpoint)
-        .unwrap();
+    f.db.set_ue_collateral_spent(
+        &mut txn,
+        &slashed.outpoint,
+        Spend {
+            height: 111,
+            txid: Txid::from_byte_array([0x70; 32]),
+        },
+    )
+    .unwrap();
     txn.commit().unwrap();
     f.cutoff(111);
     let state = f.state();
@@ -1545,4 +1558,153 @@ async fn every_checkpoint_but_the_kill_checkpoint_pays_its_change_to_ms_of_its_c
     regular.change_address = Some(c_1);
     assert_change_refused(&f, &regular, &[Some(c_wlist), None], 114);
     assert!(!accept(&regular, 114).is_rotation_checkpoint);
+}
+
+/// A checkpoint record of `id()` recorded at Bitcoin height `block_height`
+fn checkpoint_record(number: u64, block_height: u64) -> crate::db::SubnetCheckpoint {
+    crate::db::SubnetCheckpoint {
+        checkpoint_number: number,
+        checkpoint_hash: bitcoin::hashes::sha256::Hash::all_zeros(),
+        checkpoint_height: 30 * (number + 1),
+        block_height,
+        txid: Txid::from_byte_array([0x80 + number as u8; 32]),
+        batch_transfer_txid: None,
+        batch_transfer_block_height: None,
+        signed_committee_number: 1,
+        next_committee_number: 1,
+        next_configuration_number: 0,
+        is_kill_checkpoint: false,
+        epoch: 1,
+        is_rotation_checkpoint: false,
+    }
+}
+
+/// The values the checkpoint builder reads at Bitcoin height `height`, as text
+fn builder_reads(
+    f: &Fixture,
+    height: u64,
+    collateral: OutPoint,
+    token: alloy_primitives::Address,
+) -> Vec<String> {
+    let txn = f.db.read_txn().unwrap();
+    let state = f.db.state_at(&txn, Some(height)).unwrap();
+    vec![
+        format!("{:?}", state.subnet_state(id()).unwrap()),
+        format!("{:?}", state.unapplied_stake_changes(id()).unwrap()),
+        format!("{:?}", state.ue_collaterals(id()).unwrap()),
+        format!("{:?}", state.checkpoint(id(), 0).unwrap()),
+        format!("{:?}", state.slash_presigs(id(), &collateral).unwrap()),
+        format!("{:?}", state.token_balance(id(), token, id()).unwrap()),
+        format!("{:?}", crate::fund_utxos::at(&state, id()).unwrap()),
+    ]
+}
+
+#[tokio::test]
+async fn state_at_height_is_unchanged_by_later_bitcoin_blocks() {
+    let f = Fixture::new().await;
+    // Validator 2 holds no collateral UTXO: a multisig member, whose stake is a configuration update
+    let collateral = f.collateral(1, 2000, true, false);
+    for n in [3, 4] {
+        f.collateral(n, 2000, true, false);
+    }
+    let token = alloy_primitives::Address::from([0x77; 20]);
+    let deposit = OutPoint::new(Txid::from_byte_array([0x78; 32]), 1);
+    let mut txn = f.db.write_txn().unwrap();
+    f.db.save_checkpoint(&mut txn, id(), &checkpoint_record(0, 105), 0)
+        .unwrap();
+    crate::fund_utxos::record_accepted(
+        &f.db,
+        &mut txn,
+        id(),
+        deposit,
+        Amount::from_sat(50_000),
+        1,
+        105,
+        deposit.txid,
+    )
+    .unwrap();
+    f.db.set_token_registered(&mut txn, id(), token, 109)
+        .unwrap();
+    f.db.set_token_balance(
+        &mut txn,
+        id(),
+        token,
+        id(),
+        alloy_primitives::U256::from(100u64),
+        109,
+    )
+    .unwrap();
+    f.db.set_last_processed_block(&mut txn, 109).unwrap();
+    txn.commit().unwrap();
+    multisig_stake(&f, 10_000).unwrap();
+    let at_109 = builder_reads(&f, 109, collateral, token);
+
+    // 110: the cutoff turns the multisig stake into a configuration update
+    f.cutoff(110);
+    // 111: the batch-transfer transaction of checkpoint 0 and a rotation checkpoint that applies
+    // every configuration update
+    let mut txn = f.db.write_txn().unwrap();
+    let mut first = checkpoint_record(0, 105);
+    first.batch_transfer_txid = Some(Txid::from_byte_array([0x90; 32]));
+    first.batch_transfer_block_height = Some(111);
+    f.db.save_checkpoint(&mut txn, id(), &first, 0).unwrap();
+    let mut rotation = checkpoint_record(1, 111);
+    rotation.is_rotation_checkpoint = true;
+    rotation.epoch = 2;
+    f.db.save_checkpoint(&mut txn, id(), &rotation, 1).unwrap();
+    f.db.confirm_stake_changes(&mut txn, id(), u64::MAX, 111, hash())
+        .unwrap();
+    let mut state = f.state();
+    state.last_checkpoint_number = Some(1);
+    state.last_rotation_epoch = 2;
+    f.db.save_subnet_state(&mut txn, id(), &state, 111).unwrap();
+    f.db.set_last_processed_block(&mut txn, 111).unwrap();
+    txn.commit().unwrap();
+    // 112: a transaction spends collateral 1 and the fund UTXO
+    let spend = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: [collateral, deposit]
+            .map(|previous_output| bitcoin::TxIn {
+                previous_output,
+                ..Default::default()
+            })
+            .to_vec(),
+        output: vec![],
+    };
+    let mut txn = f.db.write_txn().unwrap();
+    crate::collateral::record_collateral_spends(&f.db, &mut txn, &spend, 112).unwrap();
+    crate::fund_utxos::record_spends(&f.db, &mut txn, &spend, 112).unwrap();
+    f.db.set_last_processed_block(&mut txn, 112).unwrap();
+    txn.commit().unwrap();
+    // 113: an ERC20 transfer moves part of the balance
+    let mut txn = f.db.write_txn().unwrap();
+    f.db.set_token_balance(
+        &mut txn,
+        id(),
+        token,
+        id(),
+        alloy_primitives::U256::from(60u64),
+        113,
+    )
+    .unwrap();
+    f.db.set_last_processed_block(&mut txn, 113).unwrap();
+    txn.commit().unwrap();
+
+    let names = [
+        "subnet_state",
+        "unapplied_stake_changes",
+        "ue_collaterals",
+        "checkpoint",
+        "slash_presigs",
+        "token_balance",
+        "fund_utxos",
+    ];
+    for ((name, now), then) in names
+        .iter()
+        .zip(builder_reads(&f, 109, collateral, token))
+        .zip(at_109)
+    {
+        assert_eq!(now, then, "{name} at 109");
+    }
 }

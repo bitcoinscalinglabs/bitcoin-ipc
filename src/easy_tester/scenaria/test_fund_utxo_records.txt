@@ -1,0 +1,118 @@
+# Test the fund UTXO records: a fund UTXO is held from the Bitcoin block that accepts it until the
+# Bitcoin block that spends it
+#
+# Scenario:
+# - Three subnets: subnet1 (source), subnet2 (active destination), subnet3 (destination without
+#   joins, not bootstrapped)
+# - A deposit paying the multisig is a fund UTXO from its Bitcoin block on, a deposit paying another
+#   script never is
+# - A checkpoint spends the deposit; its change is a fund UTXO of the source. The first checkpoint
+#   of a subnet is its rotation checkpoint: output 0 of its batch-transfer transaction pays the
+#   multisig that signed it, not the checkpoint's configuration, and is no fund UTXO
+# - A credited transfer is a fund UTXO of the destination; a transfer to subnet3 is not
+# - A second checkpoint, with a transfer, spends the change of the first; its change and output 0
+#   of its batch-transfer transaction are fund UTXOs
+#
+# `read fund_utxos` lists the fund UTXOs at the current Bitcoin height, by accepting Bitcoin height,
+# then by value
+
+setup
+validator1
+validator2
+validator3
+validator4
+subnet1
+whitelist validator1 validator2 validator3 validator4
+min 4
+subnet2
+whitelist validator1 validator2 validator3 validator4
+min 4
+subnet3
+whitelist validator1 validator2 validator3 validator4
+min 4
+
+scenario
+
+block 102
+create subnet1
+create subnet2
+create subnet3
+
+block 103
+join subnet1 validator1 100_000_000
+join subnet1 validator2 100_000_000
+join subnet1 validator3 100_000_000
+join subnet1 validator4 100_000_000
+
+join subnet2 validator1 100_000_000
+join subnet2 validator2 100_000_000
+join subnet2 validator3 100_000_000
+join subnet2 validator4 100_000_000
+
+block 104
+deposit subnet2 validator1 100_000_000
+
+# The first checkpoint of subnet2 activates it
+block 105
+checkpoint subnet2
+
+# ──────────────────────────────────────────────────
+# Test 1: A deposit paying the multisig is a fund UTXO, one paying another script is not
+# ──────────────────────────────────────────────────
+
+block 106
+deposit subnet1 validator1 100_000_000
+deposit subnet1 validator2 50_000 @other-output
+
+block 107
+
+read fund_utxos subnet1
+expect result.count = 1
+expect result.balance = 100000000
+expect result.0.accepted_height = 106
+expect result.0.value = 100000000
+expect result.0.committee_number = 0
+
+# The change of the rotation checkpoint of subnet2
+read fund_utxos subnet2
+expect result.count = 1
+expect result.0.accepted_height = 105
+
+# ──────────────────────────────────────────────────
+# Test 2: The rotation checkpoint of subnet1 spends the deposit. Its change is a fund UTXO. The
+# transfer to subnet2 is credited, the one to subnet3 is not.
+# ──────────────────────────────────────────────────
+
+transfer subnet1 subnet2 0x0000000000000000000000000000000000000001 100_000
+transfer subnet1 subnet3 0x0000000000000000000000000000000000000002 100_000
+checkpoint subnet1
+
+block 108
+
+read fund_utxos subnet1
+expect result.count = 1
+expect result.0.accepted_height = 107
+
+read fund_utxos subnet2
+expect result.count = 2
+expect result.1.accepted_height = 107
+expect result.1.value = 100000
+
+read fund_utxos subnet3
+expect result.count = 0
+expect result.balance = 0
+
+# ──────────────────────────────────────────────────
+# Test 3: A second checkpoint, with a transfer, spends the change of the first. Its change and
+# output 0 of its batch-transfer transaction are fund UTXOs.
+# ──────────────────────────────────────────────────
+
+transfer subnet1 subnet2 0x0000000000000000000000000000000000000003 100_000
+checkpoint subnet1
+
+block 109
+
+read fund_utxos subnet1
+expect result.count = 2
+expect result.0.accepted_height = 108
+expect result.1.accepted_height = 108

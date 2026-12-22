@@ -1446,6 +1446,7 @@ fn validate_scenario(
                     | OutputDb::Committee
                     | OutputDb::Validators
                     | OutputDb::UeCollaterals
+                    | OutputDb::FundUtxos
                     | OutputDb::Withdrawals
                     | OutputDb::SubnetState
                     | OutputDb::EotsKey
@@ -1528,6 +1529,7 @@ fn validate_scenario(
                         | Some(OutputDb::TokenMetadata)
                         | Some(OutputDb::Validators)
                         | Some(OutputDb::UeCollaterals)
+                        | Some(OutputDb::FundUtxos)
                         | Some(OutputDb::Withdrawals)
                         | Some(OutputDb::SubnetGenesis)
                         | Some(OutputDb::SubnetState)
@@ -1670,6 +1672,7 @@ fn parse_output_db(s: &str) -> Result<OutputDb, String> {
         "token_metadata" => Ok(OutputDb::TokenMetadata),
         "validators" => Ok(OutputDb::Validators),
         "ue_collaterals" => Ok(OutputDb::UeCollaterals),
+        "fund_utxos" => Ok(OutputDb::FundUtxos),
         "withdrawals" => Ok(OutputDb::Withdrawals),
         "subnet_state" => Ok(OutputDb::SubnetState),
         "eots_key" => Ok(OutputDb::EotsKey),
@@ -1757,7 +1760,10 @@ fn validate_output_args(
                 return Err(err("expected: read validators <subnetName> [current]"));
             }
         }
-        OutputDb::UeCollaterals | OutputDb::Withdrawals | OutputDb::SubnetState => {
+        OutputDb::UeCollaterals
+        | OutputDb::FundUtxos
+        | OutputDb::Withdrawals
+        | OutputDb::SubnetState => {
             if args.len() != 1 {
                 return Err(err("expected: read <db> <subnetName>"));
             }

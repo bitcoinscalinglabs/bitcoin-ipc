@@ -641,15 +641,15 @@ mod tests {
         db.save_subnet_genesis_info(&mut wtxn, subnet6_id, &subnet6_genesis)
             .unwrap();
 
-        db.save_subnet_state(&mut wtxn, subnet2_id, &subnet2_state)
+        db.save_subnet_state(&mut wtxn, subnet2_id, &subnet2_state, 0)
             .unwrap();
-        db.save_subnet_state(&mut wtxn, subnet3_id, &subnet3_state)
+        db.save_subnet_state(&mut wtxn, subnet3_id, &subnet3_state, 0)
             .unwrap();
-        db.save_subnet_state(&mut wtxn, subnet4_id, &subnet4_state)
+        db.save_subnet_state(&mut wtxn, subnet4_id, &subnet4_state, 0)
             .unwrap();
-        db.save_subnet_state(&mut wtxn, subnet5_id, &subnet5_state)
+        db.save_subnet_state(&mut wtxn, subnet5_id, &subnet5_state, 0)
             .unwrap();
-        db.save_subnet_state(&mut wtxn, subnet6_id, &subnet6_state)
+        db.save_subnet_state(&mut wtxn, subnet6_id, &subnet6_state, 0)
             .unwrap();
         wtxn.commit().unwrap();
 

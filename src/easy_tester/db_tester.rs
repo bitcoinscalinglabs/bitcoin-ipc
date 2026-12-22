@@ -9,22 +9,27 @@ use tempfile::TempDir;
 use crate::{
     bitcoin_utils::unsigned_commit_reveal,
     collateral,
-    db::{DatabaseCore, DatabaseRewardExtensions, HeedDb, SubnetCheckpoint},
+    db::{
+        DatabaseCore, DatabaseRewardExtensions, FundUtxo, HeedDb, StateAt, SubnetCheckpoint,
+        SubnetState,
+    },
     easy_tester::{
         error::EasyTesterError,
         model::{
-            build_create_subnet_msg, create_rand_blockhash, create_rand_txid, JoinUeSpec, OutputDb,
-            OutputExpectTarget, SetupSpec, ValidatorSpec,
+            build_create_subnet_msg, create_rand_backup_address, create_rand_blockhash,
+            create_rand_txid, JoinUeSpec, OutputDb, OutputExpectTarget, SetupSpec, ValidatorSpec,
         },
         reveal::{merge_reveals, reshape_reveal, RevealShape},
         tester::Tester,
-        ue_reads::{self, Names, UeRead},
+        ue_reads::{self, db_err, Names, UeRead},
     },
-    eth_utils,
+    epochs::WHITELIST_COMMITTEE_NUMBER,
+    eth_utils, fund_utxos,
     ipc_lib::{
         CheckpointSigner, IpcCheckpointSubnetMsg, IpcCreateSubnetMsg, IpcCrossSubnetErcTransfer,
-        IpcCrossSubnetTransfer, IpcErcSupplyAdjustment, IpcErcTokenRegistration, IpcJoinSubnetMsg,
-        IpcLibError, IpcMessage, IpcStakeCollateralMsg, IpcUnstakeCollateralMsg, IpcValidate,
+        IpcCrossSubnetTransfer, IpcErcSupplyAdjustment, IpcErcTokenRegistration, IpcFundSubnetMsg,
+        IpcJoinSubnetMsg, IpcLibError, IpcMessage, IpcStakeCollateralMsg, IpcUnstakeCollateralMsg,
+        IpcValidate,
     },
     rewards::{RewardConfig, RewardTracker},
     SubnetId,
@@ -57,18 +62,21 @@ fn empty_reveal(secp: &Secp256k1<bitcoin::secp256k1::All>) -> Result<Transaction
         .map_err(|e| EasyTesterError::runtime(format!("filler reveal: {e}")))
 }
 
-/// A fund UTXO under `address` for the checkpoint transaction (no chain here)
-fn fund_utxo(address: &bitcoin::Address) -> bitcoincore_rpc::json::ListUnspentResultEntry {
+/// The fund UTXO `record`, under `address`, as an input of the checkpoint transaction
+fn fund_input(
+    record: &FundUtxo,
+    address: &bitcoin::Address,
+) -> bitcoincore_rpc::json::ListUnspentResultEntry {
     bitcoincore_rpc::json::ListUnspentResultEntry {
-        txid: create_rand_txid(),
-        vout: 0,
+        txid: record.outpoint.txid,
+        vout: record.outpoint.vout,
         address: None,
         label: None,
         redeem_script: None,
         witness_script: None,
         script_pub_key: address.script_pubkey(),
-        amount: Amount::from_sat(10_000_000_000),
-        confirmations: 10,
+        amount: record.value,
+        confirmations: 1,
         spendable: true,
         solvable: true,
         descriptor: None,
@@ -327,6 +335,30 @@ impl DbTester {
                     "subnet '{subnet_name}' not found in created subnets"
                 ))
             })
+    }
+
+    /// The number and the signer of the configuration that signs the next checkpoint's fund inputs:
+    /// `C_wlist` until the rotation checkpoint of epoch 1
+    fn checkpoint_signer(
+        &self,
+        subnet_state: &SubnetState,
+    ) -> Result<(u64, CheckpointSigner), EasyTesterError> {
+        let subnet_id = subnet_state.id;
+        if subnet_state.last_rotation_epoch != 0 {
+            let signer = CheckpointSigner::of_committee(&subnet_state.committee);
+            return Ok((subnet_state.committee_number, signer));
+        }
+        let genesis_info = self
+            .db
+            .get_subnet_genesis_info(subnet_id)
+            .map_err(db_err)?
+            .ok_or_else(|| {
+                EasyTesterError::runtime(format!("genesis info missing for {subnet_id}"))
+            })?;
+        let signer =
+            CheckpointSigner::of_configuration(&subnet_id, &genesis_info.whitelist_configuration())
+                .map_err(|e| EasyTesterError::runtime(format!("checkpoint signer: {e}")))?;
+        Ok((WHITELIST_COMMITTEE_NUMBER, signer))
     }
 
     fn resolve_validator(&self, validator_name: &str) -> Result<ValidatorSpec, EasyTesterError> {
@@ -634,26 +666,13 @@ impl DbTester {
             .waiting_committee
             .as_ref()
             .map_or(0, |configuration| configuration.configuration_number);
+        let (signer_number, signer) = self.checkpoint_signer(&subnet_state)?;
         let checkpoint_height = self
             .checkpoint_heights
             .entry(subnet_name.to_string())
             .and_modify(|h| *h += 1)
             .or_insert(1);
         let fee_rate = crate::DEFAULT_BTC_FEE_RATE;
-        // `C_wlist` signs until the rotation checkpoint of epoch 1
-        let signer = if subnet_state.last_rotation_epoch == 0 {
-            let genesis_info = self
-                .db
-                .get_subnet_genesis_info(subnet_id)
-                .map_err(|e| EasyTesterError::runtime(format!("db read failed: {e}")))?
-                .ok_or_else(|| {
-                    EasyTesterError::runtime(format!("genesis info missing for {subnet_id}"))
-                })?;
-            CheckpointSigner::of_configuration(&subnet_id, &genesis_info.whitelist_configuration())
-                .map_err(|e| EasyTesterError::runtime(format!("checkpoint signer: {e}")))?
-        } else {
-            CheckpointSigner::of_committee(&subnet_state.committee)
-        };
         let change_address = if is_rotation_checkpoint {
             subnet_state.latest_committee().address_checked()
         } else {
@@ -672,6 +691,7 @@ impl DbTester {
             slash_signatures,
             unstakes: vec![],
             change_address: Some(change_address.as_unchecked().clone()),
+            change_output: None,
             is_kill_checkpoint: false,
             is_rotation_checkpoint,
         };
@@ -680,18 +700,38 @@ impl DbTester {
         msg.validate()
             .map_err(|e| EasyTesterError::runtime(format!("checkpoint msg invalid: {e}")))?;
 
+        // The fund UTXOs of the signer's configuration at this Bitcoin height
+        let inputs: Vec<_> = {
+            let txn = self.db.read_txn().map_err(db_err)?;
+            // The block is marked processed only after its commands run
+            let state = StateAt {
+                db: &self.db,
+                txn: &txn,
+                height,
+            };
+            fund_utxos::at(&state, subnet_id)
+                .map_err(db_err)?
+                .iter()
+                .filter(|record| record.committee_number == signer_number)
+                .map(|record| fund_input(record, &signer.address))
+                .collect()
+        };
         let psbt = msg
             .build_checkpoint_psbt(
                 &signer,
                 &change_address,
                 change_address != signer.address,
                 fee_rate,
-                &[fund_utxo(&signer.address)],
+                &inputs,
             )
             .map_err(|e| EasyTesterError::runtime(format!("checkpoint transaction: {e}")))?;
         let checkpoint_tx = psbt.unsigned_tx;
         let txid = checkpoint_tx.compute_txid();
         let checkpoint = in_write_txn(&self.db, |txn| {
+            msg.change_output =
+                IpcCheckpointSubnetMsg::from_checkpoint_tx(&self.db, txn, &checkpoint_tx)?
+                    .change_output;
+            fund_utxos::record_spends(&self.db, txn, &checkpoint_tx, height)?;
             self.db.save_transaction(txn, &checkpoint_tx)?;
             msg.save_to_db(&self.db, txn, height, block_hash, txid)
         })
@@ -724,7 +764,6 @@ impl DbTester {
             || empty_reveal(&secp),
             &ScriptBuf::new_op_return([3]),
         )?;
-        let txid = reveal.compute_txid();
         let block_hash = self.block_hash(height);
         let names: BTreeMap<SubnetId, String> = self
             .created_subnets
@@ -738,7 +777,7 @@ impl DbTester {
             };
             batches += 1;
             let outcome = in_write_txn(&self.db, |txn| {
-                batch.process(&self.db, txn, height, block_hash, txid)
+                batch.process(&self.db, txn, height, block_hash, &reveal)
             });
             match outcome {
                 Ok(_) => println!(
@@ -1097,21 +1136,65 @@ impl Tester for DbTester {
         self.unstake_subnet(height, subnet_name, validator_name, amount_sats, raw)
     }
 
+    /// A deposit transaction, its input a random outpoint, its output 1 paying the multisig that
+    /// signs the subnet's next checkpoint (another script with `other_output`), processed as the
+    /// monitor processes it
     fn exec_deposit(
         &mut self,
-        _height: u64,
+        height: u64,
         subnet_name: &str,
         address_name: &str,
         amount_sats: u64,
-        _other_output: bool,
+        other_output: bool,
     ) -> Result<(), EasyTesterError> {
-        // The db tester has no real Bitcoin UTXOs, so deposit is a no-op.
-        // We still resolve the subnet to catch typos early.
-        self.resolve_subnet_id(subnet_name)?;
-        info!(
-            "Deposit (no-op for db tester): {} sats to '{}' on subnet '{}'",
-            amount_sats, address_name, subnet_name
-        );
+        let subnet_id = self.resolve_subnet_id(subnet_name)?;
+        let validator = self.resolve_validator(address_name)?;
+        let msg = IpcFundSubnetMsg {
+            subnet_id,
+            amount: Amount::from_sat(amount_sats),
+            address: eth_utils::eth_addr_from_x_only_pubkey(validator.pubkey),
+        };
+        let multisig = if other_output {
+            create_rand_backup_address(validator.pubkey).assume_checked()
+        } else {
+            let state = self.db.get_subnet_state(subnet_id).map_err(db_err)?;
+            let state = state.ok_or_else(|| {
+                EasyTesterError::runtime(format!(
+                    "deposit: subnet '{subnet_name}' is not bootstrapped"
+                ))
+            })?;
+            self.checkpoint_signer(&state)?.1.address
+        };
+        let mut tx = msg
+            .to_tx(&multisig)
+            .map_err(|e| EasyTesterError::runtime(format!("deposit transaction: {e}")))?;
+        tx.input.push(bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::new(create_rand_txid(), 0),
+            ..Default::default()
+        });
+        let txid = tx.compute_txid();
+        let block_hash = self.block_hash(height);
+        let outcome = in_write_txn(&self.db, |txn| {
+            let msg = IpcFundSubnetMsg::from_tx(&tx)?;
+            msg.validate()?;
+            msg.save_to_db(
+                &self.db,
+                txn,
+                &tx.output[1].script_pubkey,
+                height,
+                block_hash,
+                txid,
+            )
+        });
+        match outcome {
+            Ok(()) => println!(
+                "OUTPUT deposit subnet='{subnet_name}' height={height} amount={amount_sats} accepted"
+            ),
+            Err(IpcLibError::IpcValidateError(e)) => println!(
+                "OUTPUT deposit subnet='{subnet_name}' height={height} amount={amount_sats} rejected: {e}"
+            ),
+            Err(e) => return Err(EasyTesterError::runtime(format!("deposit failed: {e}"))),
+        }
         Ok(())
     }
 
@@ -1287,7 +1370,10 @@ impl Tester for DbTester {
         self.last_ue = None;
 
         match db {
-            OutputDb::Validators | OutputDb::UeCollaterals | OutputDb::Withdrawals => {
+            OutputDb::Validators
+            | OutputDb::UeCollaterals
+            | OutputDb::FundUtxos
+            | OutputDb::Withdrawals => {
                 let subnet_name = &args[0];
                 let subnet_id = self.resolve_subnet_id(subnet_name)?;
                 let names = self.validator_names();
@@ -1301,6 +1387,9 @@ impl Tester for DbTester {
                     )?,
                     OutputDb::UeCollaterals => {
                         ue_reads::read_ue_collaterals(&self.db, subnet_id, subnet_name, &names)?
+                    }
+                    OutputDb::FundUtxos => {
+                        ue_reads::read_fund_utxos(&self.db, subnet_id, subnet_name)?
                     }
                     _ => ue_reads::read_pending_withdraw_changes(
                         &self.db,

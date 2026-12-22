@@ -1,7 +1,7 @@
 use super::*;
 use crate::collateral::process_join_ue;
 use crate::db::{
-    SlashPresigRecord, SubnetCommittee, SubnetValidator, SubnetValidators, UeCollateral,
+    SlashPresigRecord, Spend, SubnetCommittee, SubnetValidator, SubnetValidators, UeCollateral,
 };
 use crate::ipc_lib::{IpcCrossSubnetErcTransfer, IpcCrossSubnetTransfer, IpcMessage};
 use crate::test_utils::{
@@ -38,7 +38,8 @@ fn latest_checkpoint_at_a_bitcoin_height_waits_for_the_monitor() {
         is_rotation_checkpoint: false,
     };
     let mut wtxn = db.write_txn().unwrap();
-    db.save_subnet_state(&mut wtxn, subnet_id, &subnet).unwrap();
+    db.save_subnet_state(&mut wtxn, subnet_id, &subnet, 0)
+        .unwrap();
     db.save_checkpoint(&mut wtxn, subnet_id, &checkpoint(0, 100), 0)
         .unwrap();
     db.save_checkpoint(&mut wtxn, subnet_id, &checkpoint(1, 120), 1)
@@ -104,7 +105,8 @@ fn eots_records_hold_what_was_recorded_above_a_height_and_at_or_below_the_answer
         is_rotation_checkpoint: false,
     };
     let mut wtxn = db.write_txn().unwrap();
-    db.save_subnet_state(&mut wtxn, subnet_id, &subnet).unwrap();
+    db.save_subnet_state(&mut wtxn, subnet_id, &subnet, 0)
+        .unwrap();
     db.save_checkpoint(&mut wtxn, subnet_id, &checkpoint, 0)
         .unwrap();
     // Validators 1 to 3 join at Bitcoin heights 21 to 23
@@ -123,7 +125,8 @@ fn eots_records_hold_what_was_recorded_above_a_height_and_at_or_below_the_answer
                 ip: "127.0.0.1:8080".parse().unwrap(),
                 backup_address: crate::test_utils::create_rand_addr().into_unchecked(),
                 join_txid,
-                spent: false,
+                accepted_height: 20 + u64::from(n),
+                spent: None,
             },
         )
         .unwrap();
@@ -203,7 +206,8 @@ fn eots_records_at_a_bitcoin_height_wait_for_the_monitor() {
         Err(RpcError::InvalidParams(_))
     ));
     let mut wtxn = db.write_txn().unwrap();
-    db.save_subnet_state(&mut wtxn, subnet.id, &subnet).unwrap();
+    db.save_subnet_state(&mut wtxn, subnet.id, &subnet, 0)
+        .unwrap();
     wtxn.commit().unwrap();
     assert!(matches!(
         eots_records_at(&db, subnet.id, None, Some(126)),
@@ -268,7 +272,8 @@ fn carried_entries_keep_complete_valid_ones_only() {
         ip: "127.0.0.1:8080".parse().unwrap(),
         backup_address: crate::test_utils::create_rand_addr().into_unchecked(),
         join_txid: create_rand_txid(),
-        spent: false,
+        accepted_height: 0,
+        spent: None,
     };
     let mut wtxn = db.write_txn().unwrap();
     db.save_subnet_genesis_info(&mut wtxn, subnet_id, &genesis)
@@ -334,6 +339,7 @@ fn carried_entries_keep_complete_valid_ones_only() {
     // A second collateral whose join is in an earlier block comes first, whatever its outpoint
     let older = UeCollateral {
         pubkey: pks[4],
+        accepted_height: 10,
         outpoint: bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([0xff; 32]), 1),
         pk_eots: pks[5],
         join_txid: create_rand_txid(),
@@ -341,6 +347,7 @@ fn carried_entries_keep_complete_valid_ones_only() {
     };
     let newer = UeCollateral {
         pubkey: pks[6],
+        accepted_height: 20,
         outpoint: bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([0x00; 32]), 1),
         pk_eots: pks[7],
         join_txid: create_rand_txid(),
@@ -416,6 +423,7 @@ fn checkpoint_carries_the_longest_prefix_of_entries_that_fits() {
         slash_signatures: (0..20).map(entry).collect(),
         unstakes: vec![],
         change_address: None,
+        change_output: None,
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
     };
@@ -724,7 +732,7 @@ async fn finalize_checkpoint_psbt_takes_the_keys_from_the_signing_configuration(
         .collect::<Vec<_>>()
         .to_committee(&id, state.committee.configuration_number + 1);
     let mut wtxn = data.db.write_txn().unwrap();
-    data.db.save_subnet_state(&mut wtxn, id, &state).unwrap();
+    data.db.save_subnet_state(&mut wtxn, id, &state, 0).unwrap();
     wtxn.commit().unwrap();
 
     let inputs = posted[0].len();
@@ -1500,9 +1508,7 @@ async fn checkpoint_epochs_across_periods_and_epoch_lengths() {
                         panic!("batch reveal")
                     };
                     let mut txn = db.write_txn().unwrap();
-                    batch
-                        .process(db, &mut txn, height, hash, reveal.compute_txid())
-                        .unwrap();
+                    batch.process(db, &mut txn, height, hash, &reveal).unwrap();
                     txn.commit().unwrap();
                 }
                 request.slash_signatures.clear();
@@ -2047,7 +2053,7 @@ async fn the_rotation_checkpoint_of_epoch_1_spends_every_fund_utxo_when_ms_c_1_e
             *committee = c_1.clone();
         }
     }
-    f.db.save_subnet_state(&mut txn, f.id, &state).unwrap();
+    f.db.save_subnet_state(&mut txn, f.id, &state, 0).unwrap();
     txn.commit().unwrap();
     assert_eq!(multisig_of_epoch(&f, 1), wlist);
 
@@ -2161,7 +2167,8 @@ fn save_destination(
     state.killed = killed;
     state.committee.multisig_address = destination_multisig(n).into_unchecked();
     let mut txn = f.db.write_txn().unwrap();
-    f.db.save_subnet_state(&mut txn, state.id, &state).unwrap();
+    f.db.save_subnet_state(&mut txn, state.id, &state, 0)
+        .unwrap();
     txn.commit().unwrap();
     state.id
 }
@@ -2352,11 +2359,8 @@ async fn unslashable_outputs_leave_out_spent_and_slashable_collaterals_oldest_fi
     };
     // Validator 1 joins at a later Bitcoin block; validator 5's output is in the transaction of
     // validator 4's.
-    let mut later =
-        f.db.get_eots_commitments(id, &record(1).pk_eots)
-            .unwrap()
-            .remove(0);
-    later.block_height = 105;
+    let mut later = record(1);
+    later.accepted_height = 105;
     let mut shared = record(4);
     shared.pubkey = pubkey(5);
     shared.outpoint.vout = 0;
@@ -2368,11 +2372,18 @@ async fn unslashable_outputs_leave_out_spent_and_slashable_collaterals_oldest_fi
         batch_transfer_txid: Txid::from_byte_array([0x71; 32]),
     };
     let mut txn = f.db.write_txn().unwrap();
-    f.db.add_eots_commitment(&mut txn, &later).unwrap();
+    f.db.add_ue_collateral(&mut txn, &later).unwrap();
     f.db.add_ue_collateral(&mut txn, &shared).unwrap();
     f.db.add_slash_presigs(&mut txn, &slashable).unwrap();
-    f.db.set_ue_collateral_spent(&mut txn, &record(3).outpoint)
-        .unwrap();
+    f.db.set_ue_collateral_spent(
+        &mut txn,
+        &record(3).outpoint,
+        Spend {
+            height: 106,
+            txid: Txid::from_byte_array([0x72; 32]),
+        },
+    )
+    .unwrap();
     txn.commit().unwrap();
     let (first, fourth) = (record(1), record(4));
 
@@ -2634,8 +2645,15 @@ async fn unstakeue_skips_spent_collateral() {
             .find(|r| r.pubkey == pubkey(1))
             .unwrap();
     let mut txn = f.db.write_txn().unwrap();
-    f.db.set_ue_collateral_spent(&mut txn, &spent.outpoint)
-        .unwrap();
+    f.db.set_ue_collateral_spent(
+        &mut txn,
+        &spent.outpoint,
+        Spend {
+            height: 111,
+            txid: Txid::from_byte_array([0x73; 32]),
+        },
+    )
+    .unwrap();
     txn.commit().unwrap();
     let id = f.id;
     let wallet = WalletRpc::default();
@@ -3540,7 +3558,7 @@ fn active_at_1087(
     state.h_0 = Some(1000);
     let mut txn = db.write_txn().unwrap();
     db.save_subnet_genesis_info(&mut txn, id, &genesis).unwrap();
-    db.save_subnet_state(&mut txn, id, &state).unwrap();
+    db.save_subnet_state(&mut txn, id, &state, 0).unwrap();
     txn.commit().unwrap();
     let data = provider_with_keys(db, dir.path(), wallet);
     set_processed(&data, 1093 - crate::confirmations());
@@ -3792,7 +3810,7 @@ impl SubnetFixture {
         let mut txn = db.write_txn().unwrap();
         db.save_subnet_genesis_info(&mut txn, id, &genesis).unwrap();
         if h_0.is_some() {
-            db.save_subnet_state(&mut txn, id, &state).unwrap();
+            db.save_subnet_state(&mut txn, id, &state, 0).unwrap();
         }
         db.save_committee(&mut txn, id, 0, &configuration_with(id, 4))
             .unwrap();
@@ -3884,7 +3902,8 @@ impl SubnetFixture {
             ip: "127.0.0.1:26656".parse().unwrap(),
             backup_address: backup_address().into_unchecked(),
             join_txid: Txid::from_byte_array([owner; 32]),
-            spent: false,
+            accepted_height: 0,
+            spent: None,
         };
         let mut txn = self.data.db.write_txn().unwrap();
         self.data.db.add_ue_collateral(&mut txn, &record).unwrap();
@@ -4141,6 +4160,7 @@ fn checkpoint_tx(
         slash_signatures: vec![],
         unstakes: vec![],
         change_address: Some(source.committee.multisig_address.clone()),
+        change_output: None,
         is_kill_checkpoint: kill,
         is_rotation_checkpoint: rotation,
     };
@@ -4179,7 +4199,8 @@ fn monitor_db(subnets: &[&db::SubnetState]) -> db::HeedDb {
     let db = create_test_db();
     let mut txn = db.write_txn().unwrap();
     for subnet in subnets {
-        db.save_subnet_state(&mut txn, subnet.id, subnet).unwrap();
+        db.save_subnet_state(&mut txn, subnet.id, subnet, 0)
+            .unwrap();
     }
     txn.commit().unwrap();
     db
@@ -4265,4 +4286,48 @@ fn checkpoints_missing_batch_transfer_drops_a_checkpoint_once_its_batch_transfer
         checkpoints_missing_batch_transfer(&db, subnet.id).unwrap(),
         vec![30]
     );
+}
+
+#[tokio::test]
+async fn getsubnetbalance_answers_with_the_fund_utxos_at_a_processed_bitcoin_height() {
+    let f = EpochZeroFixture::new([1000; 4]).await;
+    let id = f.id;
+    let multisig = f.signer().address.script_pubkey();
+    let deposit = crate::test_utils::deposit_tx(id, 50_000, &multisig);
+    crate::test_utils::process_tx(&f.db, &deposit, 110);
+    // A payment to the multisig without a message and a deposit paying another script
+    let payment = bitcoin::TxOut {
+        value: Amount::from_sat(40_000),
+        script_pubkey: multisig,
+    };
+    let random = OutPoint::new(crate::test_utils::create_rand_txid(), 0);
+    let payment = crate::test_utils::transaction(&[random], vec![payment]);
+    crate::test_utils::process_tx(&f.db, &payment, 110);
+    let other = crate::test_utils::create_rand_addr().script_pubkey();
+    crate::test_utils::process_tx(
+        &f.db,
+        &crate::test_utils::deposit_tx(id, 30_000, &other),
+        110,
+    );
+    crate::test_utils::set_last_processed(&f.db, 120);
+    let wallet = WalletRpc::default();
+    let (_dir, data) = provider(f, &wallet);
+    let balance = |height| {
+        get_subnet_balance_blocking(
+            &data,
+            GetSubnetBalanceParams {
+                subnet_id: id,
+                height,
+            },
+        )
+    };
+
+    let latest = balance(None).ok().unwrap();
+    assert_eq!(
+        (latest.height, latest.balance_sats, latest.utxo_count),
+        (120, 50_000, 1)
+    );
+    let before = balance(Some(109)).ok().unwrap();
+    assert_eq!((before.balance_sats, before.utxo_count), (0, 0));
+    assert_monitor_behind(balance(Some(121)));
 }

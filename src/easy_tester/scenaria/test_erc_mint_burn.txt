@@ -44,6 +44,9 @@ join subnet2 validator4 100_000_000
 # ──────────────────────────────────────────────────
 
 block 105
+# Funds for the checkpoints, deposited in a Bitcoin block after the joins
+deposit subnet1 validator1 100_000_000
+deposit subnet2 validator1 100_000_000
 register_token subnet1 TokenA TKA 1_000_000
 checkpoint subnet1
 

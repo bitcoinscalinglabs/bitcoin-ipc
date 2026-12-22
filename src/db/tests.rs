@@ -41,7 +41,8 @@ fn test_ue_collateral(subnet_id: SubnetId) -> UeCollateral {
         ip: "127.0.0.1:8080".parse().unwrap(),
         backup_address: Address::from_str("bcrt1q3fznspr3e02artm9df7tk827a2xhny2m4zzr6n").unwrap(),
         join_txid: create_rand_txid(),
-        spent: false,
+        accepted_height: 0,
+        spent: None,
     }
 }
 
@@ -59,7 +60,8 @@ fn test_subnet_by_current_or_previous_multisig() {
     subnet.committee_number = 2;
 
     let mut txn = db.write_txn().unwrap();
-    db.save_subnet_state(&mut txn, subnet.id, &subnet).unwrap();
+    db.save_subnet_state(&mut txn, subnet.id, &subnet, 0)
+        .unwrap();
     db.save_committee(&mut txn, subnet.id, 1, &previous)
         .unwrap();
     txn.commit().unwrap();
@@ -123,38 +125,36 @@ fn test_ue_collaterals_round_trip_and_spend() {
     let unknown = bitcoin::OutPoint::new(create_rand_txid(), 0);
     assert_eq!(db.get_ue_collateral_by_outpoint(&unknown).unwrap(), None);
 
-    // A spend is recorded by outpoint, in the record and the index; a deleted record
-    // leaves the index
+    // A spend is recorded by outpoint, in the record and the index
+    let spend = Spend {
+        height: 1,
+        txid: create_rand_txid(),
+    };
     let mut txn = db.write_txn().unwrap();
-    db.set_ue_collateral_spent(&mut txn, &a.outpoint).unwrap();
-    assert!(db.set_ue_collateral_spent(&mut txn, &unknown).is_err());
-    db.delete_ue_collateral(&mut txn, subnet_id, d.join_txid, &d.pubkey)
+    db.set_ue_collateral_spent(&mut txn, &a.outpoint, spend)
         .unwrap();
+    assert!(db
+        .set_ue_collateral_spent(&mut txn, &unknown, spend)
+        .is_err());
     txn.commit().unwrap();
-    assert!(
-        db.get_ue_collateral_by_outpoint(&a.outpoint)
-            .unwrap()
-            .unwrap()
-            .spent
-    );
-    assert_eq!(db.get_ue_collateral_by_outpoint(&d.outpoint).unwrap(), None);
-    assert_eq!(
-        db.get_ue_collateral(subnet_id, d.join_txid, &d.pubkey)
-            .unwrap(),
-        None
-    );
-    assert!(
-        db.get_ue_collateral(subnet_id, a.join_txid, &a.pubkey)
-            .unwrap()
-            .unwrap()
-            .spent
-    );
-    assert!(
-        !db.get_ue_collateral(subnet_id, b.join_txid, &b.pubkey)
-            .unwrap()
-            .unwrap()
-            .spent
-    );
+    assert!(db
+        .get_ue_collateral_by_outpoint(&a.outpoint)
+        .unwrap()
+        .unwrap()
+        .spent
+        .is_some());
+    assert!(db
+        .get_ue_collateral(subnet_id, a.join_txid, &a.pubkey)
+        .unwrap()
+        .unwrap()
+        .spent
+        .is_some());
+    assert!(db
+        .get_ue_collateral(subnet_id, b.join_txid, &b.pubkey)
+        .unwrap()
+        .unwrap()
+        .spent
+        .is_none());
 }
 
 #[test]
@@ -183,23 +183,28 @@ fn test_ue_collaterals_of_one_reveal_are_kept_apart_by_key() {
     );
     assert_eq!(db.get_ue_collaterals(subnet_id).unwrap().len(), 2);
 
-    // Spending one leaves the other unspent; deleting it leaves the other stored
+    // Spending one leaves the other unspent
     let mut txn = db.write_txn().unwrap();
-    db.set_ue_collateral_spent(&mut txn, &a.outpoint).unwrap();
+    db.set_ue_collateral_spent(
+        &mut txn,
+        &a.outpoint,
+        Spend {
+            height: 1,
+            txid: create_rand_txid(),
+        },
+    )
+    .unwrap();
     txn.commit().unwrap();
-    assert!(
-        !db.get_ue_collateral(subnet_id, b.join_txid, &b.pubkey)
-            .unwrap()
-            .unwrap()
-            .spent
-    );
-    let mut txn = db.write_txn().unwrap();
-    db.delete_ue_collateral(&mut txn, subnet_id, b.join_txid, &b.pubkey)
-        .unwrap();
-    txn.commit().unwrap();
+    assert!(db
+        .get_ue_collateral(subnet_id, b.join_txid, &b.pubkey)
+        .unwrap()
+        .unwrap()
+        .spent
+        .is_none());
     let stored = db.get_ue_collaterals(subnet_id).unwrap();
-    assert_eq!(stored.len(), 1);
-    assert!(stored[0].pubkey == a.pubkey && stored[0].spent);
+    assert!(stored
+        .iter()
+        .any(|r| r.pubkey == a.pubkey && r.spent.is_some()));
 }
 
 #[test]
@@ -1502,7 +1507,7 @@ fn active_configuration(db: &HeedDb, id: SubnetId) {
     let mut txn = db.write_txn().unwrap();
     db.save_subnet_genesis_info(&mut txn, id, &genesis).unwrap();
     db.save_committee(&mut txn, id, 1, &committee).unwrap();
-    db.save_subnet_state(&mut txn, id, &state).unwrap();
+    db.save_subnet_state(&mut txn, id, &state, 0).unwrap();
     txn.commit().unwrap();
 }
 
@@ -1719,4 +1724,27 @@ async fn monitor_genesis_retains_create_parameters_before_bootstrap() {
     assert_eq!(g.create_msg_block_height, 102);
     assert!(!g.bootstrapped);
     assert!(db.get_subnet_state(id).unwrap().is_none());
+}
+
+#[test]
+fn query_above_the_last_processed_height_is_refused() {
+    let db = create_test_db();
+    let txn = db.read_txn().unwrap();
+    assert!(matches!(
+        db.state_at(&txn, None),
+        Err(DbError::NotProcessed { .. })
+    ));
+    drop(txn);
+    set_last_processed(&db, 120);
+
+    let txn = db.read_txn().unwrap();
+    assert!(matches!(
+        db.state_at(&txn, Some(121)),
+        Err(DbError::NotProcessed {
+            requested: 121,
+            processed: 120
+        })
+    ));
+    assert_eq!(db.state_at(&txn, Some(120)).unwrap().height(), 120);
+    assert_eq!(db.state_at(&txn, None).unwrap().height(), 120);
 }

@@ -112,6 +112,8 @@ pub enum OutputDb {
     Validators,
     /// `read ue_collaterals <subnet>`: the unilateral-exit collateral records
     UeCollaterals,
+    /// `read fund_utxos <subnet>`: the fund UTXOs at the last processed Bitcoin height
+    FundUtxos,
     /// `read withdrawals <subnet>`: the Withdraw stake changes not yet in a checkpoint
     Withdrawals,
     /// `read subnet_state <subnet>`: activation, epoch and `H_0`

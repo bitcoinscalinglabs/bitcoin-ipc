@@ -38,6 +38,10 @@ join subnet2 validator2 100_000_000
 join subnet2 validator3 100_000_000
 join subnet2 validator4 100_000_000
 
+# Funds for the checkpoints of subnet1 and subnet2
+deposit subnet1 validator1 100_000_000
+deposit subnet2 validator1 100_000_000
+
 # The first checkpoint of subnet2 activates it: a subnet receives transfers from its activation on
 block 105
 checkpoint subnet2
@@ -53,8 +57,8 @@ checkpoint subnet1
 block 111
 
 read rootnet_msgs subnet2
-expect result.count = 1
-expect result.0.kind = erc_registration
+expect result.count = 2
+expect result.1.kind = erc_registration
 
 # ──────────────────────────────────────────────────
 # Test 2: One batch-transfer transaction with a valid ERC20 transfer, an ERC20 transfer to the
@@ -77,11 +81,11 @@ expect result.balance = 10
 
 # registration, fund message, ERC20 transfer
 read rootnet_msgs subnet2
-expect result.count = 3
-expect result.1.kind = fund
-expect result.1.amount = 100_000
-expect result.2.kind = erc_transfer
-expect result.2.amount = 10
+expect result.count = 4
+expect result.2.kind = fund
+expect result.2.amount = 100_000
+expect result.3.kind = erc_transfer
+expect result.3.amount = 10
 
 # ──────────────────────────────────────────────────
 # Test 3: ERC20 transfer to an unknown subnet changes nothing
@@ -111,9 +115,9 @@ expect result.balance = 1
 
 # registration, fund message, ERC20 transfer, registration, ERC20 transfer
 read rootnet_msgs subnet2
-expect result.count = 5
-expect result.4.kind = erc_transfer
-expect result.4.amount = 1
+expect result.count = 6
+expect result.5.kind = erc_transfer
+expect result.5.amount = 1
 
 erc_transfer subnet1 subnet2 TokenB 1
 erc_transfer subnet1 /b4/t410f77777777777777777777777777777777dligzoq TokenB 100
@@ -128,9 +132,9 @@ read token_balance subnet2 TokenB
 expect result.balance = 2
 
 read rootnet_msgs subnet2
-expect result.count = 6
-expect result.5.kind = erc_transfer
-expect result.5.amount = 1
+expect result.count = 7
+expect result.6.kind = erc_transfer
+expect result.6.amount = 1
 
 # ──────────────────────────────────────────────────
 # Test 4: Registration of a token whose supply has been transferred away
@@ -156,7 +160,7 @@ expect result.balance = 50
 
 # registration and ERC20 transfer of TokenC: 6 + 2
 read rootnet_msgs subnet2
-expect result.count = 8
+expect result.count = 9
 
 register_token subnet1 TokenC TKC 50
 checkpoint subnet1
@@ -167,7 +171,7 @@ read token_balance subnet1 TokenC
 expect result.balance = 0
 
 read rootnet_msgs subnet2
-expect result.count = 8
+expect result.count = 9
 
 # ──────────────────────────────────────────────────
 # Test 5: Registration above 2^255 - 1 and mint above the bound
@@ -191,9 +195,9 @@ expect result.balance = 0
 
 # only the registration of TokenD
 read rootnet_msgs subnet2
-expect result.count = 9
-expect result.8.kind = erc_registration
-expect result.8.tokenName = TokenD
+expect result.count = 10
+expect result.9.kind = erc_registration
+expect result.9.tokenName = TokenD
 
 register_token subnet1 TokenE TKE 1
 checkpoint subnet1
@@ -226,9 +230,9 @@ block 126
 
 # 9 messages up to TokenD, the registration of TokenE, then the fund message
 read rootnet_msgs subnet2
-expect result.count = 11
-expect result.10.kind = fund
-expect result.10.amount = 100_000
+expect result.count = 12
+expect result.11.kind = fund
+expect result.11.amount = 100_000
 
 # ──────────────────────────────────────────────────
 # Test 7: Supply adjustment of a token without a registration record
@@ -269,9 +273,9 @@ expect result.balance = 35
 
 # the fund message, then the two ERC20 transfers
 read rootnet_msgs subnet2
-expect result.count = 14
-expect result.11.kind = fund
-expect result.12.kind = erc_transfer
-expect result.12.amount = 20
+expect result.count = 15
+expect result.12.kind = fund
 expect result.13.kind = erc_transfer
-expect result.13.amount = 5
+expect result.13.amount = 20
+expect result.14.kind = erc_transfer
+expect result.14.amount = 5

@@ -167,7 +167,7 @@ pub fn compute_configuration<D: DatabaseCore>(
 
     let mut seated: BTreeMap<XOnlyPublicKey, SubnetValidator> = BTreeMap::new();
     for record in db.get_ue_collaterals_txn(txn, subnet_id)? {
-        if record.spent || u64::from(record.timeout) <= boundary {
+        if record.spent.is_some() || u64::from(record.timeout) <= boundary {
             continue;
         }
         if db
@@ -315,7 +315,7 @@ fn genesis_collaterals_slashable<D: DatabaseCore>(
     state: &SubnetState,
 ) -> Result<bool, IpcLibError> {
     for record in db.get_ue_collaterals_txn(txn, state.id)? {
-        if record.spent || !state.committee.is_validator(&record.pubkey) {
+        if record.spent.is_some() || !state.committee.is_validator(&record.pubkey) {
             continue;
         }
         if db
@@ -440,7 +440,7 @@ fn process_cutoff<D: DatabaseCore>(
         db.save_committee(txn, subnet_id, committee_number, &committee)?;
     }
     db.save_epoch_committee_number(txn, subnet_id, epoch, committee_number)?;
-    db.save_subnet_state(txn, subnet_id, &state)?;
+    db.save_subnet_state(txn, subnet_id, &state, block_height)?;
 
     if epoch == 1 {
         info!("Subnet {subnet_id} activated at block {block_height}: H_0 = {block_height}");

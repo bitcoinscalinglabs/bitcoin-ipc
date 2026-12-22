@@ -166,6 +166,7 @@ fn calc_checkpoint_size(
         slash_signatures: vec![],
         token_transfers: vec![],
         change_address: Some(subnet.committee.multisig_address.clone()),
+        change_output: None,
         // Static values below, not relevant for size testing
         checkpoint_hash: bitcoin::hashes::sha256::Hash::from_str(
             "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",

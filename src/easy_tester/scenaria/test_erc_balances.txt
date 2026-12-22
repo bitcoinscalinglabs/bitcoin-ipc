@@ -44,6 +44,9 @@ join subnet2 validator4 100_000_000
 # the first checkpoint of subnet2 activates it: a subnet receives transfers from its
 # activation on
 block 104
+# Funds for the checkpoints, deposited in a Bitcoin block after the joins
+deposit subnet1 validator1 100_000_000
+deposit subnet2 validator1 100_000_000
 checkpoint subnet2
 
 # ──────────────────────────────────────────────────
@@ -82,10 +85,10 @@ expect result.balance = 100000
 
 # Both the registration and the transfer should be visible across all blocks so far
 read rootnet_msgs subnet2
-expect result.count = 2
-expect result.0.kind = erc_registration
-expect result.1.kind = erc_transfer
-expect result.1.amount = 100_000
+expect result.count = 3
+expect result.1.kind = erc_registration
+expect result.2.kind = erc_transfer
+expect result.2.amount = 100_000
 
 # ──────────────────────────────────────────────────
 # Test 3: Mint increases S_home balance

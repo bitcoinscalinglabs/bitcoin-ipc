@@ -1089,6 +1089,7 @@ impl MonitorTester {
             slash_signatures,
             unstakes: vec![],
             change_address: None,
+            change_output: None,
             is_kill_checkpoint: false,
             is_rotation_checkpoint,
         };
@@ -2017,7 +2018,10 @@ impl Tester for MonitorTester {
         self.last_ue = None;
 
         match db {
-            OutputDb::Validators | OutputDb::UeCollaterals | OutputDb::Withdrawals => {
+            OutputDb::Validators
+            | OutputDb::UeCollaterals
+            | OutputDb::FundUtxos
+            | OutputDb::Withdrawals => {
                 let subnet_name = &args[0];
                 let subnet_id = self.resolve_subnet_id(subnet_name)?;
                 let names = self.validator_names();
@@ -2059,6 +2063,9 @@ impl Tester for MonitorTester {
                                 .insert(format!("{}.backup_utxos", v.name), count.to_string());
                         }
                         read
+                    }
+                    OutputDb::FundUtxos => {
+                        ue_reads::read_fund_utxos(&monitor_db, subnet_id, subnet_name)?
                     }
                     _ => ue_reads::read_pending_withdraw_changes(
                         &monitor_db,

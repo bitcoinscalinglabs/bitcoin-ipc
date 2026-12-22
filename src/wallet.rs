@@ -112,34 +112,6 @@ pub fn get_unspent_for_address(
     Ok(unspent)
 }
 
-/// Imports an address descriptor into the wallet
-pub fn import_address(
-    rpc: &Client,
-    addr: &bitcoin::Address,
-    label: String,
-) -> Result<(), bitcoincore_rpc::Error> {
-    debug!(
-        "Importing watch-only address {} to bitcoincore wallet with label {}",
-        addr, label
-    );
-
-    let raw_descriptor = format!("addr({})", addr);
-    let descriptor_info = rpc.get_descriptor_info(&raw_descriptor)?;
-    let descriptor = descriptor_info.descriptor;
-
-    let req = bitcoincore_rpc::json::ImportDescriptors {
-        descriptor,
-        label: Some(label),
-        timestamp: bitcoincore_rpc::json::Timestamp::Now,
-        active: None,
-        range: None,
-        next_index: None,
-        internal: None,
-    };
-    rpc.import_descriptors(req)?;
-    Ok(())
-}
-
 pub fn import_address_batch(
     rpc: &Client,
     addresses: &[(bitcoin::Address, String, u32)], // (address, label, unix_timestamp)

@@ -10,6 +10,7 @@ pub mod easy_tester;
 pub mod eots;
 pub mod epochs;
 pub mod eth_utils;
+pub mod fund_utxos;
 pub mod ipc_lib;
 pub mod multisig;
 pub mod provider;
@@ -32,12 +33,14 @@ struct Settings {
     network: Network,
     confirmations: u64,
     start_height: u64,
+    database_size_gib: usize,
 }
 
 static SETTINGS: LazyLock<Settings> = LazyLock::new(|| Settings {
     network: env_setting("NETWORK", Network::Regtest),
     confirmations: env_setting("CONFIRMATIONS", 0),
     start_height: env_setting("START_HEIGHT", 0),
+    database_size_gib: env_setting("DATABASE_SIZE_GIB", 10),
 });
 
 /// The value of environment variable `name`, `default` when unset or empty.
@@ -64,6 +67,11 @@ pub fn confirmations() -> u64 {
 /// Bitcoin height at which a monitor with no processed Bitcoin block starts.
 pub fn start_height() -> u64 {
     SETTINGS.start_height
+}
+
+/// Size limit of the monitor's database in GiB, the same for the monitor and the provider.
+pub fn database_size_gib() -> usize {
+    SETTINGS.database_size_gib
 }
 
 /// Subnet id prefix of the Bitcoin L1 network.

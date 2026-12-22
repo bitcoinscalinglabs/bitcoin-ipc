@@ -308,19 +308,6 @@ pub fn collateral_script_of<D: DatabaseCore>(
     ))
 }
 
-/// The Bitcoin block of a collateral's join: that of the EOTS nonce commitment the join carried.
-pub fn join_block_height<D: DatabaseCore>(
-    db: &D,
-    txn: &heed::RoTxn,
-    record: &UeCollateral,
-) -> Result<u64, db::DbError> {
-    Ok(db
-        .get_eots_commitments_txn(txn, record.subnet_id, &record.pk_eots)?
-        .iter()
-        .find(|c| c.txid == record.join_txid)
-        .map_or(0, |c| c.block_height))
-}
-
 /// A checked `join-ue` with `join.collateral` taken from the commit transaction.
 #[derive(Debug, Clone)]
 pub struct CheckedJoinUe {
@@ -596,7 +583,8 @@ pub fn process_join_ue<D: DatabaseCore>(
             ip: join.ip,
             backup_address: join.backup_address.clone(),
             join_txid,
-            spent: false,
+            accepted_height: block_height,
+            spent: None,
         };
         db.add_ue_collateral(&mut wtxn, &record)?;
         db.add_eots_commitment(
@@ -641,7 +629,7 @@ pub fn refuse_excess_power<D: DatabaseCore>(
 
     let mut values: BTreeMap<XOnlyPublicKey, Amount> = BTreeMap::new();
     for record in db.get_ue_collaterals_txn(txn, subnet_id)? {
-        if record.spent || u64::from(record.timeout) <= boundary {
+        if record.spent.is_some() || u64::from(record.timeout) <= boundary {
             continue;
         }
         let value = values.entry(record.pubkey).or_insert(Amount::ZERO);
@@ -682,23 +670,27 @@ pub fn refuse_excess_power<D: DatabaseCore>(
     Ok(())
 }
 
-/// Records the spend of every collateral that an input of `tx` spends and returns them.
+/// Records the spend of every collateral that an input of `tx`, in a Bitcoin block at `height`,
+/// spends and returns them.
 pub fn record_collateral_spends<D: DatabaseCore>(
     db: &D,
     txn: &mut RwTxn,
     tx: &Transaction,
+    height: u64,
 ) -> Result<Vec<UeCollateral>, db::DbError> {
     let mut spent = Vec::new();
+    let txid = tx.compute_txid();
     for input in &tx.input {
         let Some(record) = db.get_ue_collateral_by_outpoint_txn(txn, &input.previous_output)?
         else {
             continue;
         };
-        if record.spent {
+        if record.spent.is_some() {
             continue;
         }
         let mut wtxn = db.nested_write_txn(txn)?;
-        db.set_ue_collateral_spent(&mut wtxn, &input.previous_output)?;
+        let spend = db::Spend { height, txid };
+        db.set_ue_collateral_spent(&mut wtxn, &input.previous_output, spend)?;
         wtxn.commit()?;
         spent.push(record);
     }

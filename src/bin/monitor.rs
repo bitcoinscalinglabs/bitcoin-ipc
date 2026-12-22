@@ -16,6 +16,7 @@ use bitcoin::{script::Instruction, Block, BlockHash};
 use bitcoin_ipc::collateral;
 use bitcoin_ipc::db::{self, DatabaseCore, HeedDb};
 use bitcoin_ipc::epochs;
+use bitcoin_ipc::fund_utxos;
 use bitcoin_ipc::ipc_lib::{self, IpcLibError, IpcTag, IpcValidate};
 use bitcoin_ipc::{bitcoin_utils, confirmations, eth_utils, IpcMessage};
 use bitcoincore_rpc::RpcApi;
@@ -584,12 +585,13 @@ where
         let txid = tx.compute_txid();
         debug!("Processing transaction {}", txid);
 
-        for record in collateral::record_collateral_spends(&self.db, txn, tx)? {
+        for record in collateral::record_collateral_spends(&self.db, txn, tx, block_height)? {
             info!(
                 "Collateral {} of validator {} in subnet {} spent by {} at block {}",
                 record.outpoint, record.pubkey, record.subnet_id, txid, block_height
             );
         }
+        fund_utxos::record_spends(&self.db, txn, tx, block_height)?;
 
         for (_, ipc_message) in IpcMessage::from_reveal_inputs(tx) {
             match self.process_ipc_msg(txn, block_height, block_hash, block, tx, txid, ipc_message)
@@ -830,7 +832,7 @@ where
 
             IpcMessage::BatchTransfer(mut msg) => {
                 debug!("Found IPC message: {:#?}", msg);
-                msg.process(&self.db, txn, block_height, block_hash, txid)?;
+                msg.process(&self.db, txn, block_height, block_hash, tx)?;
                 info!(
                     "Processed BatchTransfer for Subnet ID: {} Checkpoint Txid: {}",
                     msg.subnet_id, msg.checkpoint_txid,
@@ -1719,6 +1721,7 @@ mod tests {
             }],
             unstakes: vec![],
             change_address: Some(committee.multisig_address.clone()),
+            change_output: None,
             is_kill_checkpoint: false,
             is_rotation_checkpoint: true,
             slash_signatures: vec![],
