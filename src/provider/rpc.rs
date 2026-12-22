@@ -1520,7 +1520,7 @@ fn gen_checkpoint_psbt_blocking(
     let checkpoint_txid = unsigned_psbt.unsigned_tx.compute_txid();
 
     let batch_transfer_tx = msg
-        .make_reveal_batch_transfer_tx(checkpoint_txid, fee_rate, &plan.signer.address)
+        .make_reveal_batch_transfer_tx(checkpoint_txid, fee_rate, &plan.change_address)
         .map_err(|e| {
             error!(
                 "Error generating batch transfer tx for subnet_id={}: {}",
@@ -1680,7 +1680,7 @@ fn dev_gen_checkpoint_psbt_blocking(
     let checkpoint_txid = unsigned_psbt.unsigned_tx.compute_txid();
 
     let batch_transfer_tx = msg
-        .make_reveal_batch_transfer_tx(checkpoint_txid, fee_rate, &plan.signer.address)
+        .make_reveal_batch_transfer_tx(checkpoint_txid, fee_rate, &plan.change_address)
         .map_err(|e| {
             error!(
                 "Error generating batch transfer tx for subnet_id={}: {}",

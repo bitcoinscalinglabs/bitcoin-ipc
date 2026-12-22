@@ -8,10 +8,10 @@
 #   script never is
 # - A checkpoint spends the deposit; its change is a fund UTXO of the source. The first checkpoint
 #   of a subnet is its rotation checkpoint: output 0 of its batch-transfer transaction pays the
-#   multisig that signed it, not the checkpoint's configuration, and is no fund UTXO
+#   multisig of the checkpoint's configuration, not the one that signed it, and is a fund UTXO
 # - A credited transfer is a fund UTXO of the destination; a transfer to subnet3 is not
-# - A second checkpoint, with a transfer, spends the change of the first; its change and output 0
-#   of its batch-transfer transaction are fund UTXOs
+# - A second checkpoint, with a transfer, spends the change and output 0 of the first; its change
+#   and output 0 of its batch-transfer transaction are fund UTXOs
 # - A third checkpoint spends both
 #
 # `read fund_utxos` lists the fund UTXOs at the current Bitcoin height, by accepting Bitcoin height,
@@ -80,8 +80,9 @@ expect result.count = 1
 expect result.0.accepted_height = 105
 
 # ──────────────────────────────────────────────────
-# Test 2: The rotation checkpoint of subnet1 spends the deposit. Its change is a fund UTXO. The
-# transfer to subnet2 is credited, the one to subnet3 is not.
+# Test 2: The rotation checkpoint of subnet1 spends the deposit. Its change and output 0 of its
+# batch-transfer transaction are fund UTXOs. The transfer to subnet2 is credited, the one to subnet3
+# is not.
 # ──────────────────────────────────────────────────
 
 transfer subnet1 subnet2 0x0000000000000000000000000000000000000001 100_000
@@ -90,9 +91,14 @@ checkpoint subnet1
 
 block 108
 
+# Output 0 of the batch-transfer transaction, then the change, both of C_1 (configuration 2)
 read fund_utxos subnet1
-expect result.count = 1
+expect result.count = 2
 expect result.0.accepted_height = 107
+expect result.0.value = 1100
+expect result.0.committee_number = 2
+expect result.1.accepted_height = 107
+expect result.1.committee_number = 2
 
 read fund_utxos subnet2
 expect result.count = 2
@@ -104,8 +110,8 @@ expect result.count = 0
 expect result.balance = 0
 
 # ──────────────────────────────────────────────────
-# Test 3: A second checkpoint, with a transfer, spends the change of the first. Its change and
-# output 0 of its batch-transfer transaction are fund UTXOs.
+# Test 3: A second checkpoint, with a transfer, spends the change and output 0 of the first. Its
+# change and output 0 of its batch-transfer transaction are fund UTXOs.
 # ──────────────────────────────────────────────────
 
 transfer subnet1 subnet2 0x0000000000000000000000000000000000000003 100_000
@@ -116,12 +122,12 @@ block 109
 # Output 0 of the batch-transfer transaction, then the change, both of C_1 (configuration 2)
 read fund_utxos subnet1
 expect result.count = 2
-expect result.balance = 99788688
+expect result.balance = 99788146
 expect result.0.accepted_height = 108
 expect result.0.value = 1100
 expect result.0.committee_number = 2
 expect result.1.accepted_height = 108
-expect result.1.value = 99787588
+expect result.1.value = 99787046
 expect result.1.committee_number = 2
 
 # ──────────────────────────────────────────────────
@@ -135,7 +141,7 @@ block 110
 # Only its change is left
 read fund_utxos subnet1
 expect result.count = 1
-expect result.balance = 99783968
+expect result.balance = 99783426
 expect result.0.accepted_height = 109
-expect result.0.value = 99783968
+expect result.0.value = 99783426
 expect result.0.committee_number = 2

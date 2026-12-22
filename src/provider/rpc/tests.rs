@@ -2005,6 +2005,36 @@ async fn providers_with_and_without_the_recorded_rotation_checkpoint_build_the_s
     }
 }
 
+/// Output 0 of the batch-transfer transaction pays `MS` of the checkpoint's configuration: `MS(C_2)`
+/// for the rotation checkpoint of epoch 2 (`P_h = 1090`), `MS(C_1)` for the checkpoint before it.
+#[tokio::test]
+async fn the_batch_transfer_transaction_pays_output_0_to_the_multisig_of_the_checkpoint_configuration(
+) {
+    use crate::db::SubnetKillState::NotKilled;
+    let f = EpochZeroFixture::new([9000, 9000, 9000, 1300]).await;
+    in_epoch_2(&f);
+    let (c_1, c_2) = (multisig_of_epoch(&f, 1), multisig_of_epoch(&f, 2));
+    assert_ne!(c_1, c_2);
+    let destination = save_destination(&f, 61, Some(50), NotKilled);
+    let mut request = request_of(&f);
+    request.transfers = vec![transfer(destination, 1_000)];
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().funds = fund_utxos(&c_1, 3);
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 1095);
+    for (previous, p_h, rotation, multisig) in [(1089, 1090, true, &c_2), (1088, 1089, false, &c_1)]
+    {
+        let (psbt, reveal) =
+            provider_checkpoint_and_reveal(&data, request.clone(), Some(previous), p_h).await;
+        assert_checkpoint(&psbt, rotation, &c_1, multisig);
+        assert_eq!(
+            reveal.unwrap().output[0].script_pubkey,
+            multisig.script_pubkey(),
+            "P_h = {p_h}"
+        );
+    }
+}
+
 /// The monitor at 1005 in epoch 1 has not recorded the rotation checkpoint of epoch 1. The first
 /// checkpoint (`P_h = 999`) is a regular checkpoint of `C_wlist`. The next (`P_h = 1000`) is the
 /// rotation checkpoint of epoch 1: it spends every fund UTXO of `C_wlist` and pays its change to

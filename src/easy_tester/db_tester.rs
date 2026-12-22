@@ -741,7 +741,7 @@ impl DbTester {
             subnet_name, height
         );
         let reveal = msg
-            .make_reveal_batch_transfer_tx(txid, fee_rate, &signer.address)
+            .make_reveal_batch_transfer_tx(txid, fee_rate, &change_address)
             .map_err(|e| EasyTesterError::runtime(format!("batch transfer reveal: {e}")))?;
         Ok((checkpoint, reveal))
     }
