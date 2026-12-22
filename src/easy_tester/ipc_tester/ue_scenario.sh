@@ -43,6 +43,7 @@ STOPPED_PROVIDER=""
 PAUSED_MONITOR_PID=""
 STOPPED_L2_NODE=""
 STOPPED_RELAYERS=""
+KEY_ASIDE=""
 OUTAGE_LOG_NODE=""
 OUTAGE_LOG_SINCE=""
 OUTAGE_LOG_LABEL=""
@@ -312,6 +313,10 @@ restore_outage_components() {
       if [ "$SECONDS" -ge "$until" ]; then restored=1; break; fi
       sleep 2
     done
+  fi
+  if [ -n "$KEY_ASIDE" ]; then
+    cli "$KEY_ASIDE" wallet import --wallet-type btc --subnet "$SUBNET" \
+      --path "/root/.ipc/validator$KEY_ASIDE/validator.sk" || restored=1
   fi
   if [ -n "$STOPPED_RELAYERS" ]; then restore_relayers || restored=1; fi
   if [ -n "$STOPPED_L2_NODE" ]; then
@@ -1035,44 +1040,40 @@ bitcoin_signature_held() {
   [ "$(( $(l2_rpc 8545 eth_call "[{\"to\":\"$GATEWAY\",\"data\":\"$data\"},\"latest\"]") ))" -eq 1 ]
 }
 
-step_re_signing() {
-  say "while no checkpoint is recorded, a validator whose node paused signs the checkpoint again, and each validator broadcasts its Bitcoin signature once"
-  local pid restarted cp_before since h target caught caught_at next sel n line hash tx hex rest height block ts when
-  local broadcasts="$LOGS/re-signing-broadcasts.txt"
-  require_check "validators 1-3 hold enough power without validator4" quorum_without 4
+stop_relayers() {
+  local n
   STOPPED_RELAYERS="1 2 3 4"
   for n in $STOPPED_RELAYERS; do
     pkill -f "validator$n/config\.toml checkpoint relayer --subnet $SUBNET( |$)" || true
   done
   wait_for "the relayers of validators 1-4 stopped" 0 relayers_stopped
-  cp_before=$(cp_number); since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+}
+stop_provider4() {
+  local pid
   pid=$(component_pid provider 4) || fail "cannot identify exactly one provider4 process"
   STOPPED_PROVIDER=4
   kill -TERM "$pid"
   wait_for "provider4 process has stopped" 0 provider_stopped 4
-  sleep "$OUTAGE_STABLE_SECONDS"  # validator4's node pauses without its provider
-  h=$(( ($(final_height) / CHECK_PERIOD + 1) * CHECK_PERIOD ))
-  wait_for "the checkpoint of subnet height $h is final with validators 1-3" 0 final_above "$h"
-  require_check "validator4 has not executed subnet height $h" [ "$(comet_height 4)" -lt "$h" ]
+}
+start_provider4() {
+  local restarted
   start_provider 4
   restarted=$!
   wait_for "provider4 restarted" 0 provider_restarted "$restarted" 4
   STOPPED_PROVIDER=""
-  target=$(comet_height 1)
-  wait_for "validator4 has caught up to subnet height $target" 0 node_at_height 4 "$target"
-  caught=$(comet_height 4); caught_at=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
-  next=$(( (caught / CHECK_PERIOD + 1) * CHECK_PERIOD ))
-  wait_for "validator4 has passed subnet height $next, a multiple of the checkpoint period" 0 node_at_height 4 $((next + 3))
-  check "the gateway holds validator4's Bitcoin signature for subnet height $h" bitcoin_signature_held "$h" 4
-  check "subnet height $h is still above the latest checkpointed height" [ "$(last_cp_height "$SUBNET")" -lt "$h" ]
-
-  # Each broadcast line carries only the CometBFT hash of its transaction; the checkpoint height is the
-  # first argument of the calldata inside the transaction.
+}
+# bitcoin_signature_broadcasts <since> <label>: writes $LOGS/<label>-broadcasts.txt, one line per
+# 'broadcasted bitcoin checkpoint signature' of validators 1-4 since then:
+# validator, time, CometBFT hash, checkpoint height, subnet block, result code.
+# Each broadcast line carries only the CometBFT hash of its transaction; the checkpoint height is the
+# first argument of the calldata inside the transaction.
+bitcoin_signature_broadcasts() {
+  local since="$1" label="$2" sel n line hash tx hex rest height block
   sel=$(cast sig 'addBitcoinCheckpointSignature(uint256,bytes,bytes,bytes)'); sel=${sel#0x}
-  : > "$broadcasts"
+  : > "$LOGS/$label-broadcasts.txt"
   for n in 1 2 3 4; do
     docker logs --timestamps --since "$since" "validator-$n-fendermint" 2>&1 \
-      | { grep 'broadcasted bitcoin checkpoint signature' || true; } > "$LOGS/re-signing-validator$n.log"
+      | { grep 'broadcasted bitcoin checkpoint signature' || true; } > "$LOGS/$label-validator$n.log"
     while read -r line; do
       hash=$(grep -oE '[0-9A-F]{64}' <<< "$line" | tail -n 1)
       height=none; block=none
@@ -1082,9 +1083,33 @@ step_re_signing() {
         rest=${hex#*"$sel"}
         [ "$rest" = "$hex" ] || height=$((16#${rest:48:16}))
       fi
-      echo "$n ${line%% *} $hash $height $block" >> "$broadcasts"
-    done < "$LOGS/re-signing-validator$n.log"
+      echo "$n ${line%% *} $hash $height $block" >> "$LOGS/$label-broadcasts.txt"
+    done < "$LOGS/$label-validator$n.log"
   done
+}
+
+step_re_signing() {
+  say "while no checkpoint is recorded, a validator whose node paused signs the checkpoint again, and each validator broadcasts its Bitcoin signature once"
+  local cp_before since h target caught caught_at next n hash height block ts when
+  local broadcasts="$LOGS/re-signing-broadcasts.txt"
+  require_check "validators 1-3 hold enough power without validator4" quorum_without 4
+  stop_relayers
+  cp_before=$(cp_number); since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  stop_provider4
+  sleep "$OUTAGE_STABLE_SECONDS"  # validator4's node pauses without its provider
+  h=$(( ($(final_height) / CHECK_PERIOD + 1) * CHECK_PERIOD ))
+  wait_for "the checkpoint of subnet height $h is final with validators 1-3" 0 final_above "$h"
+  require_check "validator4 has not executed subnet height $h" [ "$(comet_height 4)" -lt "$h" ]
+  start_provider4
+  target=$(comet_height 1)
+  wait_for "validator4 has caught up to subnet height $target" 0 node_at_height 4 "$target"
+  caught=$(comet_height 4); caught_at=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+  next=$(( (caught / CHECK_PERIOD + 1) * CHECK_PERIOD ))
+  wait_for "validator4 has passed subnet height $next, a multiple of the checkpoint period" 0 node_at_height 4 $((next + 3))
+  check "the gateway holds validator4's Bitcoin signature for subnet height $h" bitcoin_signature_held "$h" 4
+  check "subnet height $h is still above the latest checkpointed height" [ "$(last_cp_height "$SUBNET")" -lt "$h" ]
+
+  bitcoin_signature_broadcasts "$since" re-signing
   echo "   validator4 caught up at subnet height $caught ($caught_at)"
   while read -r n ts hash height block; do
     [ "$height" = "$h" ] || [ "$height" = none ] || continue
@@ -1094,6 +1119,54 @@ step_re_signing() {
     echo "   validator$n broadcast at $ts for subnet height $height, tx $hash, subnet block $block$when"
   done < "$broadcasts"
   for n in 1 2 3 4; do
+    check "validator$n broadcast its Bitcoin signature for subnet height $h exactly once" \
+      [ "$(awk -v n="$n" -v h="$h" '$1 == n && $4 == h' "$broadcasts" | wc -l)" -eq 1 ]
+  done
+
+  restore_relayers || fail "the relayers of validators 1-4 do not run again"
+  wait_for "a checkpoint at or above subnet height $h is recorded" 0 checkpoint_past "$cp_before" $((h - 1))
+}
+
+step_re_signing_without_key() {
+  say "a validator whose provider holds no validator key for the subnet when a checkpoint becomes final signs it again after the key import, and each validator broadcasts its Bitcoin signature once"
+  local keys=/root/.ipc/validator4/validator_keys.json cp_before since h held line next n ts hash height block
+  local broadcasts="$LOGS/re-signing-without-key-broadcasts.txt"
+  stop_relayers
+  cp_before=$(cp_number); since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  stop_provider4
+  KEY_ASIDE=4
+  mv "$keys" "$keys.aside"
+  start_provider4
+  wait_for "validator4's node runs again" 0 node_at_height 4 "$(comet_height 1)"
+  h=$(( ($(comet_height 4) / CHECK_PERIOD + 1) * CHECK_PERIOD ))
+  wait_for "the checkpoint of subnet height $h is final" 0 final_above "$h"
+  wait_for "validator4 has passed subnet height $((h + CHECK_PERIOD)), the next multiple of the checkpoint period" \
+    0 node_at_height 4 $((h + CHECK_PERIOD + 3))
+  held=no; bitcoin_signature_held "$h" 4 && held=yes
+  check "the gateway lacks validator4's Bitcoin signature for subnet height $h" [ "$held" = no ]
+  line=$(docker logs --timestamps --since "$since" validator-4-fendermint 2>&1 | sed 's/\x1b\[[0-9;]*m//g' \
+    | grep 'checkpoint not signed' | grep -E "height=$h([^0-9]|$)" | grep 'no validator key for subnet' | head -n 1) || true
+  echo "   ${line:-no such line}"
+  check "validator4's node logs 'checkpoint not signed' for subnet height $h, naming the missing validator key" [ -n "$line" ]
+
+  import_key 4
+  rm -f "$keys.aside"; KEY_ASIDE=""
+  next=$(( ($(comet_height 4) / CHECK_PERIOD + 1) * CHECK_PERIOD ))
+  wait_for "validator4 has passed subnet height $next, the first multiple of the checkpoint period after the import" \
+    0 node_at_height 4 $((next + 3))
+  check "the gateway holds validator4's Bitcoin signature for subnet height $h" bitcoin_signature_held "$h" 4
+  check "subnet height $h is still above the latest checkpointed height" [ "$(last_cp_height "$SUBNET")" -lt "$h" ]
+
+  bitcoin_signature_broadcasts "$since" re-signing-without-key
+  while read -r n ts hash height block; do
+    [ "$height" = "$h" ] || continue
+    echo "   validator$n broadcast at $ts for subnet height $h, tx $hash, subnet block $block"
+    if [ "$n" = 4 ]; then grep -F "$hash" "$LOGS/re-signing-without-key-validator4.log" | sed 's/^/   /' || true; fi
+  done < "$broadcasts"
+  echo "   first multiple of the checkpoint period after the import: $next"
+  check "validator4 broadcast its Bitcoin signature for subnet height $h exactly once, in a subnet block above $next" \
+    awk -v h="$h" -v m="$next" '$1 == 4 && $4 == h { c++; if ($5 > m) a++ } END { exit !(c == 1 && a == 1) }' "$broadcasts"
+  for n in 1 2 3; do
     check "validator$n broadcast its Bitcoin signature for subnet height $h exactly once" \
       [ "$(awk -v n="$n" -v h="$h" '$1 == n && $4 == h' "$broadcasts" | wc -l)" -eq 1 ]
   done
@@ -1867,7 +1940,7 @@ sys.exit(1 if totals["FAIL"] else 0)
 PY
 }
 
-ALL_STEPS="create bootstrap commitment_queries spin_up eots_finality eots_nonce_seeds epoch_checkpoint_timing deposits provider_outage monitor_outage join_v5 traffic removal exit spent_commitment_queries rejoin steady checkpoint_held_back re_signing l2_replay one_provider_two_subnets"
+ALL_STEPS="create bootstrap commitment_queries spin_up eots_finality eots_nonce_seeds epoch_checkpoint_timing deposits provider_outage monitor_outage join_v5 traffic removal exit spent_commitment_queries rejoin steady checkpoint_held_back re_signing re_signing_without_key l2_replay one_provider_two_subnets"
 FIXTURE_STEPS="checkpoint_fixture checkpoint_invariants"
 PAIR_STEPS="provider_key_isolation bootstrap_a bootstrap_b bootstrap_a_queries bootstrap_b_queries bootstrap_pair"
 
@@ -1900,7 +1973,7 @@ step_timeout() {
     removal) base=900 ;;
     epoch_checkpoint_timing|provider_outage|monitor_outage|l2_replay|one_provider_two_subnets) base=1440 ;;
     join_v5|exit) base=600 ;;
-    deposits|checkpoint_fixture|traffic|steady|checkpoint_held_back|re_signing) base=960 ;;
+    deposits|checkpoint_fixture|traffic|steady|checkpoint_held_back|re_signing|re_signing_without_key) base=960 ;;
     eots_finality) base=360 ;;
     bootstrap|bootstrap_a|bootstrap_b) base=180 ;;
     checkpoint_invariants) echo $((12 * EPOCH_LENGTH + 900)); return ;;
@@ -1917,7 +1990,7 @@ dependencies() {
     join_v5) echo 'deposits_sent epoch_checkpoint_timing' ;;
     provider_outage|monitor_outage|l2_replay) echo checkpoint_fixture ;;
     traffic) echo 'join_v5 deposits_sent' ;;
-    checkpoint_held_back|re_signing) echo deposits_sent ;;
+    checkpoint_held_back|re_signing|re_signing_without_key) echo deposits_sent ;;
     removal) echo join_v5 ;;
     exit|rejoin) echo v5_context ;;
     spent_commitment_queries) echo exit_spent ;;
