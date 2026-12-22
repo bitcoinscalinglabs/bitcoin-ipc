@@ -47,6 +47,10 @@ pub enum RpcError {
         "the monitor has not processed Bitcoin height {requested} yet: last processed {processed}"
     )]
     MonitorBehind { requested: u64, processed: u64 },
+
+    /// The signatures of an input have not reached the threshold of its configuration yet.
+    #[error("{0}")]
+    SignaturesMissing(String),
 }
 
 impl ErrorLike for RpcError {
@@ -56,6 +60,7 @@ impl ErrorLike for RpcError {
             RpcError::InvalidParams(_) => -32602,
             RpcError::InternalError(_) | RpcError::DbError(_) => -32603,
             RpcError::MonitorBehind { .. } => -32004,
+            RpcError::SignaturesMissing(_) => -32005,
         }
     }
 
@@ -1833,9 +1838,15 @@ fn finalize_checkpoint_psbt_blocking(
 
     // Nothing is posted while the valid signatures of an input stay below its threshold
     let finalized_tx = multisig::finalize_spend_psbt_from_sigs(&secp, &unsigned_psbt, &signers)
-        .map_err(|e| {
-            error!("Error finalizing PSBT: {}", e);
-            RpcError::InternalError(e.to_string())
+        .map_err(|e| match e {
+            multisig::MultisigError::SignaturesMissing(_) => {
+                info!("Waiting for signatures: {}", e);
+                RpcError::SignaturesMissing(e.to_string())
+            }
+            _ => {
+                error!("Error finalizing PSBT: {}", e);
+                RpcError::InternalError(e.to_string())
+            }
         })?;
 
     // Convert transaction to hex

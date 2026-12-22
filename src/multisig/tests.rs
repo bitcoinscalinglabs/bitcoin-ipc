@@ -2007,7 +2007,7 @@ fn signers_of_spend_psbt_takes_the_keys_from_the_leaf() {
 
 /// A transaction with one input per configuration (keys of power 1, threshold 3), each input with
 /// the leaf of its configuration, and the outputs that the inputs spend, in input order.
-fn spend_of_configurations(
+pub(crate) fn spend_of_configurations(
     secp: &Secp256k1<All>,
     configurations: &[&[WeightedKey]],
 ) -> (bitcoin::Psbt, Vec<TxOut>) {

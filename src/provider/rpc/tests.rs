@@ -835,6 +835,47 @@ fn checkpoint_of(params: &FinalizeCheckpointPsbtParams) -> bitcoin::Transaction 
     .unsigned_tx
 }
 
+/// Inputs of the configurations {1, 2, 3, 4} and {5, 6, 7, 8}, threshold 3, as after a rotation.
+/// While the signatures of input 1 stay below its threshold, the provider answers a wait for
+/// signatures and neither tests nor sends a transaction.
+#[tokio::test]
+async fn finalize_checkpoint_psbt_below_the_threshold_of_one_input_answers_a_wait_and_sends_nothing(
+) {
+    let (_dir, wallet, data, mut params, _) = checkpoint_to_finalize(&[]).await;
+    let secp = Secp256k1::new();
+    let keypairs: Vec<_> = (1..=8)
+        .map(|n| bitcoin::key::Keypair::from_secret_key(&secp, &secret(n)))
+        .collect();
+    let keys: Vec<multisig::WeightedKey> = keypairs
+        .iter()
+        .map(|kp| (kp.x_only_public_key().0, 1))
+        .collect();
+    let (psbt, _) = multisig::tests::spend_of_configurations(&secp, &[&keys[..4], &keys[4..]]);
+    params.unsigned_psbt_base64 =
+        base64::engine::general_purpose::STANDARD.encode(psbt.serialize());
+    params.signatures = [0, 1, 2, 4, 5]
+        .iter()
+        .map(|n| {
+            let (_, sigs) = multisig::sign_spend_psbt(&secp, psbt.clone(), keypairs[*n]).unwrap();
+            sigs.iter().map(|sig| sig.to_string()).collect()
+        })
+        .collect();
+
+    let error = finalize(&data, &params).await.unwrap_err();
+    assert!(error.contains("-32005"), "{error}");
+    assert!(error.contains("input 1 power 2 of 3"), "{error}");
+    let wallet_state = wallet.0.lock().unwrap();
+    assert!(
+        !wallet_state
+            .calls
+            .iter()
+            .any(|call| call == "testmempoolaccept" || call == "sendrawtransaction"),
+        "{:?}",
+        wallet_state.calls
+    );
+    assert!(wallet_state.submitted.is_empty());
+}
+
 /// The batch-transfer transaction of `params`.
 fn batch_transfer_of(params: &FinalizeCheckpointPsbtParams) -> bitcoin::Transaction {
     let raw = params.batch_transfer_tx_hex.as_ref().unwrap();
