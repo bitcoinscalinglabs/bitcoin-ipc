@@ -78,7 +78,8 @@ mod tests {
     use crate::db::HeedDb;
     use crate::ipc_lib::IpcCheckpointSubnetMsg;
     use crate::test_utils::{
-        create_rand_addr, deposit_tx, process_tx, set_last_processed, transaction, EpochZeroFixture,
+        create_rand_addr, create_rand_txid, create_test_db, deposit_tx, generate_subnet_id,
+        process_tx, set_last_processed, transaction, EpochZeroFixture,
     };
     use bitcoincore_rpc::json::ListUnspentResultEntry;
 
@@ -133,24 +134,107 @@ mod tests {
             .unsigned_tx
     }
 
-    #[tokio::test]
-    async fn fund_utxo_is_held_from_its_accepting_height_until_its_spending_height() {
-        let f = EpochZeroFixture::new([1000; 4]).await;
-        let deposit = deposit(&f, 50_000);
-        let held = OutPoint::new(deposit.compute_txid(), 1);
-        process_tx(&f.db, &deposit, 110);
-        process_tx(&f.db, &transaction(&[held], vec![]), 115);
-        set_last_processed(&f.db, 120);
+    /// Records output 1 of the transaction `txid` as a fund UTXO of `subnet_id` of `sats`,
+    /// accepted at Bitcoin height `height`
+    fn accept(db: &HeedDb, subnet_id: SubnetId, txid: Txid, sats: u64, height: u64) {
+        let mut txn = db.write_txn().unwrap();
+        record_accepted(
+            db,
+            &mut txn,
+            subnet_id,
+            OutPoint::new(txid, 1),
+            Amount::from_sat(sats),
+            0,
+            height,
+            txid,
+        )
+        .unwrap();
+        db.set_last_processed_block(&mut txn, height).unwrap();
+        txn.commit().unwrap();
+    }
 
-        assert!(fund_utxos_at(&f.db, f.id, 109).is_empty());
-        assert_eq!(fund_utxos_at(&f.db, f.id, 110), vec![held]);
-        assert_eq!(fund_utxos_at(&f.db, f.id, 114), vec![held]);
-        assert!(fund_utxos_at(&f.db, f.id, 115).is_empty());
-        assert!(fund_utxos_at(&f.db, f.id, 120).is_empty());
+    /// Records a transaction at Bitcoin height `height` that spends output 1 of `txid`
+    fn spend(db: &HeedDb, txid: Txid, height: u64) {
+        let mut txn = db.write_txn().unwrap();
+        let tx = transaction(&[OutPoint::new(txid, 1)], vec![]);
+        record_spends(db, &mut txn, &tx, height).unwrap();
+        db.set_last_processed_block(&mut txn, height).unwrap();
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn fund_utxo_is_held_from_its_accepting_height_until_its_spending_height() {
+        // (accepting height, spending height, heights at which the output is a fund UTXO,
+        // heights at which it is not)
+        for (accepted, spent, held, not_held) in [
+            (110, 115, vec![110, 114], vec![109, 115, 120]),
+            (110, 110, vec![], vec![109, 110, 120]),
+        ] {
+            let db = create_test_db();
+            let id = generate_subnet_id();
+            let txid = create_rand_txid();
+            accept(&db, id, txid, 50_000, accepted);
+            spend(&db, txid, spent);
+            set_last_processed(&db, 120);
+            let txn = db.read_txn().unwrap();
+            for height in held {
+                let records = at(&db.state_at(&txn, Some(height)).unwrap(), id).unwrap();
+                assert_eq!(records.len(), 1, "Bitcoin height {height}");
+                assert_eq!(records[0].subnet_id, id);
+                assert_eq!(records[0].outpoint, OutPoint::new(txid, 1));
+                assert_eq!(records[0].value, Amount::from_sat(50_000));
+                assert_eq!(records[0].committee_number, 0);
+                assert_eq!(records[0].accepted_height, accepted);
+                assert_eq!(records[0].accepted_txid, txid);
+                // A spend above the height is not part of the answer
+                assert!(records[0].spent.is_none(), "Bitcoin height {height}");
+            }
+            for height in not_held {
+                let records = at(&db.state_at(&txn, Some(height)).unwrap(), id).unwrap();
+                assert!(records.is_empty(), "Bitcoin height {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn answer_at_a_height_is_unchanged_by_later_bitcoin_blocks() {
+        let db = create_test_db();
+        let id = generate_subnet_id();
+        let (first, second) = (create_rand_txid(), create_rand_txid());
+        accept(&db, id, first, 500, 10);
+        let before = {
+            let txn = db.read_txn().unwrap();
+            serde_json::to_value(at(&db.state_at(&txn, Some(10)).unwrap(), id).unwrap()).unwrap()
+        };
+        accept(&db, id, second, 700, 11);
+        spend(&db, first, 20);
+        let txn = db.read_txn().unwrap();
+        let after = at(&db.state_at(&txn, Some(10)).unwrap(), id).unwrap();
+        assert_eq!(serde_json::to_value(after).unwrap(), before);
+    }
+
+    #[test]
+    fn balance_at_height_counts_only_the_subnets_unspent_fund_utxos() {
+        let db = create_test_db();
+        let (id, other) = (generate_subnet_id(), generate_subnet_id());
+        let (d1, d2) = (create_rand_txid(), create_rand_txid());
+        accept(&db, id, d1, 500, 10);
+        accept(&db, id, d2, 700, 11);
+        accept(&db, other, create_rand_txid(), 900, 12);
+        spend(&db, d1, 20);
+        let txn = db.read_txn().unwrap();
+        for (height, sats) in [(9, 0), (10, 500), (11, 1200), (12, 1200), (20, 700)] {
+            let state = db.state_at(&txn, Some(height)).unwrap();
+            assert_eq!(
+                balance_at(&state, id).unwrap(),
+                Amount::from_sat(sats),
+                "Bitcoin height {height}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn balance_at_height_is_the_sum_of_the_fund_utxos() {
+    async fn checkpoint_change_replaces_its_spent_input_in_the_balance() {
         let f = EpochZeroFixture::new([1000; 4]).await;
         let (d1, d2) = (deposit(&f, 50_000), deposit(&f, 70_000));
         process_tx(&f.db, &d1, 110);
@@ -178,7 +262,7 @@ mod tests {
             value: Amount::from_sat(50_000),
             script_pubkey: multisig,
         };
-        let random = OutPoint::new(crate::test_utils::create_rand_txid(), 0);
+        let random = OutPoint::new(create_rand_txid(), 0);
         process_tx(&f.db, &transaction(&[random], vec![payment]), 110);
         let other_script = deposit_tx(f.id, 50_000, &create_rand_addr().script_pubkey());
         process_tx(&f.db, &other_script, 110);

@@ -3,6 +3,7 @@ use crate::collateral::process_join_ue;
 use crate::ipc_lib::{IpcBatchTransferMsg, IpcValidate};
 use crate::slash::SlashSignatureEntry;
 use crate::test_utils::*;
+use alloy_primitives::U256;
 use bitcoin::{hashes::Hash, key::Parity, Amount, BlockHash, OutPoint, Txid, XOnlyPublicKey};
 use std::str::FromStr;
 
@@ -252,7 +253,12 @@ fn test_rootnet_message_nonce() {
         .unwrap();
     txn.commit().unwrap();
 
-    // Add a message with nonce 2 at block height 101
+    // A message at a later Bitcoin height leaves the messages at 100 unchanged
+    let at_100 = serde_json::to_value(
+        db.get_rootnet_msgs_by_height(subnet_id, block_height)
+            .unwrap(),
+    )
+    .unwrap();
     let mut txn = db.write_txn().unwrap();
     let msg2 = create_test_rootnet_message(subnet_id, 2, block_height + 1);
     db.add_rootnet_msg(&mut txn, subnet_id, msg2.clone())
@@ -300,6 +306,14 @@ fn test_rootnet_message_nonce() {
             .unwrap()
             .len(),
         1
+    );
+    assert_eq!(
+        serde_json::to_value(
+            db.get_rootnet_msgs_by_height(subnet_id, block_height)
+                .unwrap()
+        )
+        .unwrap(),
+        at_100
     );
 }
 
@@ -1745,6 +1759,219 @@ fn query_above_the_last_processed_height_is_refused() {
             processed: 120
         })
     ));
+    for requested in [1_000, u64::MAX] {
+        assert!(matches!(
+            db.state_at(&txn, Some(requested)),
+            Err(DbError::NotProcessed { requested: r, processed: 120 }) if r == requested
+        ));
+    }
     assert_eq!(db.state_at(&txn, Some(120)).unwrap().height(), 120);
     assert_eq!(db.state_at(&txn, None).unwrap().height(), 120);
+}
+
+/// A checkpoint record of number `number`, recorded at Bitcoin height `height`
+fn checkpoint_record(number: u64, height: u64) -> SubnetCheckpoint {
+    SubnetCheckpoint {
+        checkpoint_number: number,
+        checkpoint_hash: bitcoin::hashes::sha256::Hash::from_byte_array([2; 32]),
+        checkpoint_height: (number + 1) * 100,
+        block_height: height,
+        txid: create_rand_txid(),
+        batch_transfer_txid: None,
+        batch_transfer_block_height: None,
+        signed_committee_number: 0,
+        next_committee_number: 0,
+        next_configuration_number: 0,
+        is_kill_checkpoint: false,
+        epoch: 0,
+        is_rotation_checkpoint: false,
+    }
+}
+
+#[test]
+fn subnet_state_at_a_height_excludes_later_changes() {
+    let db = create_test_db();
+    let original = generate_subnet(1);
+    let id = original.id;
+    let mut later = original.clone();
+    later.epoch = 1;
+    later.h_0 = Some(20);
+    later.last_rotation_epoch = 1;
+    later.last_checkpoint_number = Some(0);
+    later.killed = SubnetKillState::ToBeKilled;
+    later.marked_for_kill_checkpoint_number = Some(0);
+    let mut txn = db.write_txn().unwrap();
+    db.save_subnet_state(&mut txn, id, &original, 10).unwrap();
+    db.save_subnet_state(&mut txn, id, &later, 20).unwrap();
+    db.set_last_processed_block(&mut txn, 30).unwrap();
+    txn.commit().unwrap();
+
+    let txn = db.read_txn().unwrap();
+    let state_at = |height| {
+        db.state_at(&txn, Some(height))
+            .unwrap()
+            .subnet_state(id)
+            .unwrap()
+    };
+    assert!(state_at(9).is_none());
+    for (height, expected) in [(10, &original), (19, &original), (20, &later), (30, &later)] {
+        assert_eq!(
+            serde_json::to_value(state_at(height).unwrap()).unwrap(),
+            serde_json::to_value(expected).unwrap(),
+            "Bitcoin height {height}"
+        );
+    }
+}
+
+#[test]
+fn checkpoint_at_a_height_excludes_later_checkpoints_and_batch_transfers() {
+    let db = create_test_db();
+    let id = generate_subnet_id();
+    let batch_txid = create_rand_txid();
+    let mut first = checkpoint_record(0, 10);
+    let mut txn = db.write_txn().unwrap();
+    db.save_checkpoint(&mut txn, id, &first, 0).unwrap();
+    db.save_checkpoint(&mut txn, id, &checkpoint_record(1, 20), 1)
+        .unwrap();
+    // The batch-transfer transaction of checkpoint 0 is in the Bitcoin block at 20
+    first.batch_transfer_txid = Some(batch_txid);
+    first.batch_transfer_block_height = Some(20);
+    db.save_checkpoint(&mut txn, id, &first, 0).unwrap();
+    db.set_last_processed_block(&mut txn, 30).unwrap();
+    txn.commit().unwrap();
+
+    let txn = db.read_txn().unwrap();
+    for (height, number, exists) in [(9, 0, false), (10, 0, true), (19, 1, false), (20, 1, true)] {
+        let state = db.state_at(&txn, Some(height)).unwrap();
+        assert_eq!(
+            state.checkpoint(id, number).unwrap().is_some(),
+            exists,
+            "checkpoint {number} at Bitcoin height {height}"
+        );
+    }
+    for (height, batch_height) in [(10, None), (19, None), (20, Some(20)), (30, Some(20))] {
+        let state = db.state_at(&txn, Some(height)).unwrap();
+        let checkpoint = state.checkpoint(id, 0).unwrap().unwrap();
+        assert_eq!(checkpoint.batch_transfer_block_height, batch_height);
+        assert_eq!(
+            checkpoint.batch_transfer_txid,
+            batch_height.map(|_| batch_txid)
+        );
+    }
+}
+
+#[test]
+fn configuration_update_is_unapplied_from_its_height_until_its_confirmation() {
+    let db = create_test_db();
+    let subnet = generate_subnet(1);
+    let request = StakeChangeRequest {
+        change: StakingChange::Deposit {
+            amount: Amount::from_sat(10_000),
+        },
+        validator_xpk: generate_xonly_pubkeys(1)[0],
+        validator_subnet_address: create_rand_eth_addr(),
+        configuration_number: 1,
+        committee_after_change: subnet.committee.clone(),
+        block_height: 10,
+        block_hash: BlockHash::all_zeros(),
+        checkpoint_block_height: None,
+        checkpoint_block_hash: None,
+        txid: create_rand_txid(),
+    };
+    let mut txn = db.write_txn().unwrap();
+    db.add_stake_change(&mut txn, subnet.id, request).unwrap();
+    db.confirm_stake_changes(&mut txn, subnet.id, 1, 20, create_rand_blockhash())
+        .unwrap();
+    db.set_last_processed_block(&mut txn, 30).unwrap();
+    txn.commit().unwrap();
+
+    let txn = db.read_txn().unwrap();
+    for (height, count) in [(9, 0), (10, 1), (19, 1), (20, 0), (30, 0)] {
+        let changes = db
+            .state_at(&txn, Some(height))
+            .unwrap()
+            .unapplied_stake_changes(subnet.id)
+            .unwrap();
+        assert_eq!(changes.len(), count, "Bitcoin height {height}");
+        if count == 1 {
+            assert_eq!(changes[0].configuration_number, 1);
+            assert!(changes[0].checkpoint_block_height.is_none());
+            assert!(changes[0].checkpoint_block_hash.is_none());
+        }
+    }
+}
+
+#[test]
+fn token_registration_and_balances_at_a_height_exclude_later_changes() {
+    let db = create_test_db();
+    let (id, destination) = (generate_subnet_id(), generate_subnet_id());
+    let token = create_rand_eth_addr();
+    let mut txn = db.write_txn().unwrap();
+    db.set_token_registered(&mut txn, id, token, 10).unwrap();
+    db.set_token_balance(&mut txn, id, token, id, U256::from(100), 10)
+        .unwrap();
+    // An ERC20 transfer at 20
+    db.set_token_balance(&mut txn, id, token, id, U256::from(60), 20)
+        .unwrap();
+    db.set_token_balance(&mut txn, id, token, destination, U256::from(40), 20)
+        .unwrap();
+    db.set_last_processed_block(&mut txn, 30).unwrap();
+    txn.commit().unwrap();
+
+    let txn = db.read_txn().unwrap();
+    for (height, registered, home, other) in [
+        (9, false, 0, 0),
+        (10, true, 100, 0),
+        (19, true, 100, 0),
+        (20, true, 60, 40),
+        (30, true, 60, 40),
+    ] {
+        let state = db.state_at(&txn, Some(height)).unwrap();
+        assert_eq!(state.token_registered(id, token).unwrap(), registered);
+        assert_eq!(
+            state.token_balance(id, token, id).unwrap(),
+            U256::from(home),
+            "Bitcoin height {height}"
+        );
+        assert_eq!(
+            state.token_balance(id, token, destination).unwrap(),
+            U256::from(other),
+            "Bitcoin height {height}"
+        );
+    }
+}
+
+#[test]
+fn collateral_utxo_at_a_height_excludes_later_acceptance_and_spends() {
+    let db = create_test_db();
+    let id = generate_subnet_id();
+    let mut collateral = test_ue_collateral(id);
+    collateral.accepted_height = 10;
+    let outpoint = collateral.outpoint;
+    let mut txn = db.write_txn().unwrap();
+    db.add_ue_collateral(&mut txn, &collateral).unwrap();
+    let spend = Spend {
+        height: 20,
+        txid: create_rand_txid(),
+    };
+    db.set_ue_collateral_spent(&mut txn, &outpoint, spend)
+        .unwrap();
+    db.set_last_processed_block(&mut txn, 30).unwrap();
+    txn.commit().unwrap();
+
+    let txn = db.read_txn().unwrap();
+    for (height, exists, spent) in [
+        (9, false, false),
+        (10, true, false),
+        (19, true, false),
+        (20, true, true),
+    ] {
+        let state = db.state_at(&txn, Some(height)).unwrap();
+        let record = state.ue_collateral_by_outpoint(&outpoint).unwrap();
+        assert_eq!(record.is_some(), exists, "Bitcoin height {height}");
+        assert_eq!(state.ue_collaterals(id).unwrap().len(), usize::from(exists));
+        if let Some(record) = record {
+            assert_eq!(record.spent.is_some(), spent, "Bitcoin height {height}");
+        }
+    }
 }

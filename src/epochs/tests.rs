@@ -6,8 +6,8 @@ use crate::db::{
 };
 use crate::ipc_lib::{IpcCheckpointSubnetMsg, IpcCreateSubnetMsg, IpcFundSubnetMsg};
 use crate::test_utils::{
-    checked, create, database, process, pubkey, rotation, secret, slash_entry, subnet,
-    EpochZeroFixture,
+    checked, create, database, deposit_tx, process, process_tx, pubkey, rotation, secret,
+    set_last_processed, slash_entry, subnet, EpochZeroFixture,
 };
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::OutPoint;
@@ -1005,7 +1005,99 @@ fn deposit_is_credited(f: &EpochZeroFixture, height: u64, script_pubkey: &bitcoi
     } else {
         assert_eq!(after, before);
     }
+    // Output 1 of a credited deposit is a fund UTXO from `height`
+    set_last_processed(&f.db, height);
+    let output_1 = OutPoint::new(Txid::from_byte_array([height as u8; 32]), 1);
+    let txn = f.db.read_txn().unwrap();
+    let state = f.db.state_at(&txn, Some(height)).unwrap();
+    let records = crate::fund_utxos::at(&state, f.id).unwrap();
+    let record = records.iter().find(|r| r.outpoint == output_1);
+    assert_eq!(record.is_some(), saved.is_ok(), "Bitcoin height {height}");
+    if let Some(record) = record {
+        assert_eq!(record.value, Amount::from_sat(1000));
+        assert_eq!(record.accepted_height, height);
+    }
     saved.is_ok()
+}
+
+#[tokio::test]
+async fn only_a_valid_deposit_makes_output_1_a_fund_utxo() {
+    // (case, credited)
+    for (case, credited) in [
+        ("the minimum deposit", true),
+        ("below the minimum deposit", false),
+        ("an unknown subnet", false),
+        ("a subnet to be killed", false),
+        ("a killed subnet", false),
+        ("another message tag", false),
+        ("metadata one byte short", false),
+        ("metadata one byte long", false),
+    ] {
+        let f = EpochZeroFixture::new([1000; 4]).await;
+        let c_wlist = f.signer().address.script_pubkey();
+        let destination = if case == "an unknown subnet" {
+            subnet(92)
+        } else {
+            f.id
+        };
+        let min_deposit =
+            f.db.get_subnet_genesis_info(f.id)
+                .unwrap()
+                .unwrap()
+                .create_subnet_msg
+                .min_deposit
+                .to_sat();
+        let sats = match case {
+            "below the minimum deposit" => min_deposit - 1,
+            _ => min_deposit,
+        };
+        let mut deposit = deposit_tx(destination, sats, &c_wlist);
+        let mut state = f.state();
+        match case {
+            "a subnet to be killed" => state.killed = SubnetKillState::ToBeKilled,
+            "a killed subnet" => state.killed = SubnetKillState::Killed { parent_height: 105 },
+            _ => {}
+        }
+        let mut txn = f.db.write_txn().unwrap();
+        f.db.save_subnet_state(&mut txn, f.id, &state, 105).unwrap();
+        txn.commit().unwrap();
+        let (tag, length) = match case {
+            "another message tag" => (b"IPCFNX".as_slice(), 46),
+            "metadata one byte short" => (b"IPCFND".as_slice(), 45),
+            "metadata one byte long" => (b"IPCFND".as_slice(), 47),
+            _ => (b"".as_slice(), 0),
+        };
+        if length > 0 {
+            let mut data = tag.to_vec();
+            data.extend_from_slice(&destination.txid20());
+            data.extend_from_slice(&[8; 20]);
+            data.resize(length, 0);
+            let data = bitcoin::script::PushBytesBuf::try_from(data).unwrap();
+            deposit.output[0].script_pubkey = bitcoin::ScriptBuf::new_op_return(data);
+        }
+
+        process_tx(&f.db, &deposit, 110);
+
+        let records = {
+            let txn = f.db.read_txn().unwrap();
+            let state = f.db.state_at(&txn, Some(110)).unwrap();
+            crate::fund_utxos::at(&state, destination).unwrap()
+        };
+        assert_eq!(records.len(), usize::from(credited), "{case}");
+        assert_eq!(
+            f.db.get_all_rootnet_msgs(destination).unwrap().len(),
+            usize::from(credited),
+            "{case}"
+        );
+        if credited {
+            assert_eq!(
+                records[0].outpoint,
+                OutPoint::new(deposit.compute_txid(), 1)
+            );
+            assert_eq!(records[0].value.to_sat(), sats);
+            assert_eq!(records[0].accepted_height, 110);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1583,7 +1675,7 @@ fn checkpoint_record(number: u64, block_height: u64) -> crate::db::SubnetCheckpo
 fn builder_reads(
     f: &Fixture,
     height: u64,
-    collateral: OutPoint,
+    collaterals: [OutPoint; 2],
     token: alloy_primitives::Address,
 ) -> Vec<String> {
     let txn = f.db.read_txn().unwrap();
@@ -1593,7 +1685,10 @@ fn builder_reads(
         format!("{:?}", state.unapplied_stake_changes(id()).unwrap()),
         format!("{:?}", state.ue_collaterals(id()).unwrap()),
         format!("{:?}", state.checkpoint(id(), 0).unwrap()),
-        format!("{:?}", state.slash_presigs(id(), &collateral).unwrap()),
+        format!(
+            "{:?}",
+            collaterals.map(|c| state.slash_presigs(id(), &c).unwrap())
+        ),
         format!("{:?}", state.token_balance(id(), token, id()).unwrap()),
         format!("{:?}", crate::fund_utxos::at(&state, id()).unwrap()),
     ]
@@ -1607,6 +1702,9 @@ async fn state_at_height_is_unchanged_by_later_bitcoin_blocks() {
     for n in [3, 4] {
         f.collateral(n, 2000, true, false);
     }
+    // Its slash pre-signatures come at 112
+    let later_presigned = f.collateral(5, 2000, false, false);
+    let collaterals = [collateral, later_presigned];
     let token = alloy_primitives::Address::from([0x77; 20]);
     let deposit = OutPoint::new(Txid::from_byte_array([0x78; 32]), 1);
     let mut txn = f.db.write_txn().unwrap();
@@ -1637,7 +1735,7 @@ async fn state_at_height_is_unchanged_by_later_bitcoin_blocks() {
     f.db.set_last_processed_block(&mut txn, 109).unwrap();
     txn.commit().unwrap();
     multisig_stake(&f, 10_000).unwrap();
-    let at_109 = builder_reads(&f, 109, collateral, token);
+    let at_109 = builder_reads(&f, 109, collaterals, token);
 
     // 110: the cutoff turns the multisig stake into a configuration update
     f.cutoff(110);
@@ -1675,6 +1773,22 @@ async fn state_at_height_is_unchanged_by_later_bitcoin_blocks() {
     let mut txn = f.db.write_txn().unwrap();
     crate::collateral::record_collateral_spends(&f.db, &mut txn, &spend, 112).unwrap();
     crate::fund_utxos::record_spends(&f.db, &mut txn, &spend, 112).unwrap();
+    let signatures =
+        f.db.get_slash_presigs(id(), &collateral)
+            .unwrap()
+            .unwrap()
+            .signatures;
+    f.db.add_slash_presigs(
+        &mut txn,
+        &SlashPresigRecord {
+            subnet_id: id(),
+            outpoint: later_presigned,
+            signatures,
+            block_height: 112,
+            batch_transfer_txid: Txid::from_byte_array([0x91; 32]),
+        },
+    )
+    .unwrap();
     f.db.set_last_processed_block(&mut txn, 112).unwrap();
     txn.commit().unwrap();
     // 113: an ERC20 transfer moves part of the balance
@@ -1702,9 +1816,20 @@ async fn state_at_height_is_unchanged_by_later_bitcoin_blocks() {
     ];
     for ((name, now), then) in names
         .iter()
-        .zip(builder_reads(&f, 109, collateral, token))
+        .zip(builder_reads(&f, 109, collaterals, token))
         .zip(at_109)
     {
         assert_eq!(now, then, "{name} at 109");
     }
+    let txn = f.db.read_txn().unwrap();
+    let presigs_at = |height| {
+        f.db.state_at(&txn, Some(height))
+            .unwrap()
+            .slash_presigs(id(), &later_presigned)
+            .unwrap()
+    };
+    assert!(presigs_at(109).is_none());
+    assert!(presigs_at(111).is_none());
+    assert_eq!(presigs_at(112).unwrap().block_height, 112);
+    assert_eq!(presigs_at(113).unwrap().block_height, 112);
 }

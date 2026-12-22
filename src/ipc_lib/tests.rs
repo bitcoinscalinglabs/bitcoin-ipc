@@ -316,6 +316,17 @@ fn process_batch(
     reveal: &Transaction,
     index: usize,
 ) -> Result<db::SubnetCheckpoint, IpcLibError> {
+    process_batch_at(db, reveal, index, REVEAL_BLOCK)
+}
+
+/// The processing of the batch transfer in input `index` of `reveal`, in the Bitcoin block at
+/// `height`
+fn process_batch_at(
+    db: &db::HeedDb,
+    reveal: &Transaction,
+    index: usize,
+    height: u64,
+) -> Result<db::SubnetCheckpoint, IpcLibError> {
     let mut found = IpcMessage::from_reveal_inputs(reveal);
     let position = found
         .iter()
@@ -325,7 +336,7 @@ fn process_batch(
         unreachable!()
     };
     let mut txn = db.write_txn().unwrap();
-    let checkpoint = batch.process(db, &mut txn, REVEAL_BLOCK, block_hash(), reveal);
+    let checkpoint = batch.process(db, &mut txn, height, block_hash(), reveal);
     txn.commit().unwrap();
     checkpoint
 }
@@ -349,6 +360,23 @@ fn credited(db: &db::HeedDb, subnet: &db::SubnetState) -> Vec<u64> {
             other => panic!("not a fund message: {other:?}"),
         })
         .collect()
+}
+
+/// The output of `tx` that pays the multisig of `committee`
+fn output_paying(tx: &Transaction, committee: &db::SubnetCommittee) -> bitcoin::OutPoint {
+    let script = committee.address_checked().script_pubkey();
+    let vout = tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == script)
+        .unwrap();
+    bitcoin::OutPoint::new(tx.compute_txid(), vout as u32)
+}
+
+/// The fund UTXOs of `subnet` at Bitcoin height `height`
+fn fund_utxos_at(db: &db::HeedDb, subnet: &db::SubnetState, height: u64) -> Vec<db::FundUtxo> {
+    let txn = db.read_txn().unwrap();
+    crate::fund_utxos::at(&db.state_at(&txn, Some(height)).unwrap(), subnet.id).unwrap()
 }
 
 /// A commitment output and reveal input for `data`, as anyone can build them
@@ -538,7 +566,7 @@ fn a_checkpoint_below_the_last_recorded_height_is_not_recorded() {
     let source = test_utils::generate_subnet(3);
     save_subnets(&db, &[&source]);
     let last = checkpoint_msg(&source, 5, vec![], vec![]);
-    record_checkpoint(&db, &last, &checkpoint_tx(&last, &source));
+    let recorded = record_checkpoint(&db, &last, &checkpoint_tx(&last, &source));
 
     // A configuration update that the lower checkpoint applies
     let secp = Secp256k1::new();
@@ -565,10 +593,19 @@ fn a_checkpoint_below_the_last_recorded_height_is_not_recorded() {
     .unwrap();
     wtxn.commit().unwrap();
 
+    let dest = test_utils::generate_subnet(2);
+    save_subnets(&db, &[&dest]);
+    let token = test_utils::create_rand_eth_addr();
+    seed_token(&db, &source, token, &[(&source, U256::from(100u64))]);
+    test_utils::set_last_processed(&db, CHECKPOINT_BLOCK);
+    let fund_utxos_before = fund_utxos_at(&db, &source, CHECKPOINT_BLOCK);
+
     let mut lower = checkpoint_msg(&source, 4, vec![], vec![]);
     lower.next_committee_configuration_number = 1;
+    lower.token_transfers = vec![etx(source.id, token, 40, dest.id)];
     let tx = checkpoint_tx(&lower, &source);
     let mut txn = db.write_txn().unwrap();
+    db.save_transaction(&mut txn, &tx).unwrap();
     rejected(
         lower.save_to_db(
             &db,
@@ -593,6 +630,57 @@ fn a_checkpoint_below_the_last_recorded_height_is_not_recorded() {
     assert!(db.get_checkpoint(source.id, 1).unwrap().is_none());
     let update = db.get_stake_change(source.id, 1).unwrap().unwrap();
     assert_eq!(update.checkpoint_block_height, None);
+    test_utils::set_last_processed(&db, CHECKPOINT_BLOCK + 1);
+    let latest = crate::provider::rpc::latest_checkpoint_at(
+        &db,
+        source.id,
+        None,
+        Some(CHECKPOINT_BLOCK + 1),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(latest.checkpoint_height, 5);
+    assert_eq!(latest.txid, recorded.txid);
+    assert_eq!(
+        serde_json::to_value(fund_utxos_at(&db, &source, CHECKPOINT_BLOCK + 1)).unwrap(),
+        serde_json::to_value(&fund_utxos_before).unwrap()
+    );
+
+    // The batch-transfer transaction of the lower checkpoint changes nothing
+    let reveal = reveal_of(&lower, &tx);
+    let _ = process_batch(&db, &reveal, 0);
+    test_utils::set_last_processed(&db, REVEAL_BLOCK);
+    assert_eq!(balance(&db, &source, token, &source), U256::from(100u64));
+    assert_eq!(balance(&db, &source, token, &dest), U256::ZERO);
+    assert!(db.get_all_rootnet_msgs(dest.id).unwrap().is_empty());
+    assert!(fund_utxos_at(&db, &source, REVEAL_BLOCK)
+        .iter()
+        .all(|r| r.outpoint.txid != reveal.compute_txid()));
+
+    // A higher checkpoint is recorded with the next number and applies the update
+    let mut higher = checkpoint_msg(&source, 6, vec![], vec![]);
+    higher.next_committee_configuration_number = 1;
+    let tx = checkpoint_tx(&higher, &source);
+    let mut txn = db.write_txn().unwrap();
+    db.save_transaction(&mut txn, &tx).unwrap();
+    let checkpoint = higher
+        .save_to_db(
+            &db,
+            &mut txn,
+            REVEAL_BLOCK + 1,
+            block_hash(),
+            tx.compute_txid(),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(checkpoint.checkpoint_number, 1);
+    let recorded_higher = db.get_checkpoint(source.id, 1).unwrap().unwrap();
+    assert_eq!(recorded_higher.checkpoint_height, 6);
+    assert_eq!(recorded_higher.txid, tx.compute_txid());
+    assert!(db
+        .get_unconfirmed_stake_changes(source.id)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -5576,78 +5664,192 @@ fn a_group_to_a_destination_not_yet_active_is_not_credited() {
     assert_eq!(credited(&db, &b), vec![2_000]);
 }
 
+/// `dest` with `status` from Bitcoin height `height`, or `None` for a subnet not created
+fn with_status(dest: &db::SubnetState, status: &str, height: u64) -> Option<db::SubnetState> {
+    let mut state = dest.clone();
+    match status {
+        "missing" => return None,
+        "not active" => {
+            state.epoch = 0;
+            state.h_0 = None;
+        }
+        "active" => {}
+        "to be killed" => state.killed = db::SubnetKillState::ToBeKilled,
+        "killed" => {
+            state.killed = db::SubnetKillState::Killed {
+                parent_height: height,
+            }
+        }
+        other => panic!("unknown status {other}"),
+    }
+    Some(state)
+}
+
+/// The native and the ERC20 transfer of a checkpoint reach the destination only if it is active
+/// or to be killed at the checkpoint's Bitcoin height, as reached in that Bitcoin block when the
+/// batch-transfer transaction is in the same one
 #[test]
-fn a_group_to_a_destination_killed_after_the_checkpoint_bitcoin_block_is_credited() {
+fn destination_status_is_read_at_the_checkpoint_bitcoin_height() {
     set_test_fvm_network();
-    for (case, killed, accepted) in [
-        ("active", db::SubnetKillState::NotKilled, true),
-        ("to_be_killed", db::SubnetKillState::ToBeKilled, true),
-        (
-            "killed_after_checkpoint",
-            db::SubnetKillState::Killed {
-                parent_height: CHECKPOINT_BLOCK + 1,
-            },
-            true,
-        ),
-        (
-            "killed_at_checkpoint",
-            db::SubnetKillState::Killed {
-                parent_height: CHECKPOINT_BLOCK,
-            },
-            false,
-        ),
+    // (status at the checkpoint, status when the batch-transfer transaction is processed,
+    // both in the same Bitcoin block, credited)
+    for (at_checkpoint, at_reveal, same_block, credited) in [
+        ("active", "active", false, true),
+        ("active", "killed", false, true),
+        ("to be killed", "to be killed", false, true),
+        ("to be killed", "killed", false, true),
+        ("killed", "killed", false, false),
+        ("not active", "active", false, false),
+        ("missing", "active", false, false),
+        ("active", "active", true, true),
+        ("to be killed", "to be killed", true, true),
+        ("active", "killed", true, false),
+        ("to be killed", "killed", true, false),
+        ("not active", "not active", true, false),
+        ("missing", "missing", true, false),
     ] {
+        let case = format!("{at_checkpoint} -> {at_reveal}, same Bitcoin block: {same_block}");
         let db = test_utils::create_test_db();
         let source = test_utils::generate_subnet(3);
-        let mut dest = test_utils::generate_subnet(2);
-        save_subnets(&db, &[&source, &dest]);
-        // The kill state as the Bitcoin block that changed it recorded it
-        let changed_at = match killed {
-            db::SubnetKillState::Killed { parent_height } => parent_height,
-            _ => 0,
+        let dest = test_utils::generate_subnet(2);
+        let token = test_utils::create_rand_eth_addr();
+        save_subnets(&db, &[&source]);
+        seed_token(&db, &source, token, &[(&source, U256::from(100u64))]);
+        if let Some(state) = with_status(&dest, at_checkpoint, CHECKPOINT_BLOCK) {
+            save_subnet_at(&db, &state, CHECKPOINT_BLOCK);
+        }
+
+        let mut msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
+        msg.token_transfers = vec![etx(source.id, token, 40, dest.id)];
+        let tx = checkpoint_tx(&msg, &source);
+        record_checkpoint(&db, &msg, &tx);
+        let (changed_at, reveal_block) = if same_block {
+            (CHECKPOINT_BLOCK, CHECKPOINT_BLOCK)
+        } else {
+            (CHECKPOINT_BLOCK + 1, REVEAL_BLOCK)
         };
-        dest.killed = killed;
-        save_subnet_at(&db, &dest, changed_at);
+        if let Some(state) = with_status(&dest, at_reveal, changed_at) {
+            save_subnet_at(&db, &state, changed_at);
+        }
+        process_batch_at(&db, &reveal_of(&msg, &tx), 0, reveal_block).unwrap();
+        if same_block && credited {
+            // A later transaction of the same Bitcoin block kills the destination
+            let killed = with_status(&dest, "killed", CHECKPOINT_BLOCK).unwrap();
+            save_subnet_at(&db, &killed, CHECKPOINT_BLOCK);
+        }
+        test_utils::set_last_processed(&db, reveal_block);
 
-        let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
-        process_checkpoint(&db, &source, &msg);
-
-        assert_eq!(credited(&db, &dest).len(), usize::from(accepted), "{case}");
+        let mut kinds = rootnet_kinds(&db, &dest);
+        kinds.sort();
+        let expected: &[&str] = if credited { &["fund", "transfer"] } else { &[] };
+        assert_eq!(kinds, expected, "{case}");
+        for message in db.get_all_rootnet_msgs(dest.id).unwrap() {
+            assert_eq!(message.block_height(), reveal_block, "{case}");
+            match message {
+                db::RootnetMessage::FundSubnet { msg, .. } => {
+                    assert_eq!(msg.amount, Amount::from_sat(1_000))
+                }
+                db::RootnetMessage::ErcTransfer { msg, .. } => {
+                    assert_eq!(msg.amount, U256::from(40u64))
+                }
+                other => panic!("{case}: {other:?}"),
+            }
+        }
+        let (home, moved) = if credited { (60u64, 40u64) } else { (100, 0) };
+        assert_eq!(
+            balance(&db, &source, token, &source),
+            U256::from(home),
+            "{case}"
+        );
+        assert_eq!(
+            balance(&db, &source, token, &dest),
+            U256::from(moved),
+            "{case}"
+        );
+        let records = fund_utxos_at(&db, &dest, reveal_block);
+        assert_eq!(records.len(), usize::from(credited), "{case}");
+        if credited {
+            assert_eq!(records[0].outpoint, output_paying(&tx, &dest.committee));
+            assert_eq!(records[0].value, Amount::from_sat(1_000));
+            assert_eq!(records[0].accepted_height, reveal_block);
+        }
+        if !same_block {
+            assert!(
+                fund_utxos_at(&db, &dest, CHECKPOINT_BLOCK).is_empty(),
+                "{case}"
+            );
+        }
     }
 }
 
-/// A destination activated after the checkpoint's Bitcoin block receives neither the native nor
-/// the ERC20 transfer, although it is active when the batch-transfer transaction is processed
 #[test]
-fn destination_is_checked_at_the_checkpoint_bitcoin_height() {
+fn a_group_output_spent_before_the_batch_transfer_is_not_a_fund_utxo() {
     set_test_fvm_network();
     let db = test_utils::create_test_db();
     let source = test_utils::generate_subnet(3);
-    let mut dest = test_utils::generate_subnet(2);
-    let token = test_utils::create_rand_eth_addr();
-    let mut active_dest = dest.clone();
-    active_dest.h_0 = Some(CHECKPOINT_BLOCK + 1);
-    dest.h_0 = None;
+    let dest = test_utils::generate_subnet(2);
     save_subnets(&db, &[&source, &dest]);
-    seed_token(&db, &source, token, &[(&source, U256::from(100u64))]);
-
-    let mut msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
-    msg.token_transfers = vec![etx(source.id, token, 40, dest.id)];
+    let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
     let tx = checkpoint_tx(&msg, &source);
     record_checkpoint(&db, &msg, &tx);
-    save_subnet_at(&db, &active_dest, CHECKPOINT_BLOCK + 1);
-    process_batch(&db, &reveal_of(&msg, &tx), 0).unwrap();
+    let spend = test_utils::transaction(&[output_paying(&tx, &dest.committee)], vec![]);
+    let mut txn = db.write_txn().unwrap();
+    db.save_transaction(&mut txn, &spend).unwrap();
+    crate::fund_utxos::record_spends(&db, &mut txn, &spend, CHECKPOINT_BLOCK + 1).unwrap();
+    txn.commit().unwrap();
 
-    assert_eq!(balance(&db, &source, token, &source), U256::from(100u64));
-    assert_eq!(balance(&db, &source, token, &dest), U256::ZERO);
-    assert!(credited(&db, &dest).is_empty());
-    let mut wtxn = db.write_txn().unwrap();
-    db.set_last_processed_block(&mut wtxn, REVEAL_BLOCK)
-        .unwrap();
-    wtxn.commit().unwrap();
-    let txn = db.read_txn().unwrap();
-    let state = db.state_at(&txn, None).unwrap();
-    assert!(crate::fund_utxos::at(&state, dest.id).unwrap().is_empty());
+    process_batch(&db, &reveal_of(&msg, &tx), 0).unwrap();
+    test_utils::set_last_processed(&db, REVEAL_BLOCK);
+
+    assert!(fund_utxos_at(&db, &dest, REVEAL_BLOCK).is_empty());
+}
+
+#[test]
+fn batch_transfer_output_0_is_a_fund_utxo_only_if_it_pays_the_checkpoint_configuration() {
+    set_test_fvm_network();
+    for pays_configuration in [true, false] {
+        let db = test_utils::create_test_db();
+        let source = test_utils::generate_subnet(3);
+        let dest = test_utils::generate_subnet(2);
+        save_subnets(&db, &[&source, &dest]);
+        let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
+        let tx = checkpoint_tx(&msg, &source);
+        let checkpoint = record_checkpoint(&db, &msg, &tx);
+        let mut wtxn = db.write_txn().unwrap();
+        let number = checkpoint.next_committee_number;
+        db.save_committee(&mut wtxn, source.id, number, &source.committee)
+            .unwrap();
+        wtxn.commit().unwrap();
+        let pays = if pays_configuration {
+            &source.committee
+        } else {
+            &dest.committee
+        };
+        let reveal = msg
+            .make_reveal_batch_transfer_tx(
+                tx.compute_txid(),
+                DEFAULT_BTC_FEE_RATE,
+                &pays.address_checked(),
+            )
+            .unwrap()
+            .unwrap();
+        process_batch(&db, &reveal, 0).unwrap();
+        test_utils::set_last_processed(&db, REVEAL_BLOCK);
+
+        let output_0 = bitcoin::OutPoint::new(reveal.compute_txid(), 0);
+        let records = fund_utxos_at(&db, &source, REVEAL_BLOCK);
+        let returned: Vec<_> = records.iter().filter(|r| r.outpoint == output_0).collect();
+        assert_eq!(returned.len(), usize::from(pays_configuration));
+        if pays_configuration {
+            assert_eq!(returned[0].accepted_height, REVEAL_BLOCK);
+            assert_eq!(returned[0].value, reveal.output[0].value);
+            assert_eq!(
+                returned[0].committee_number,
+                checkpoint.next_committee_number
+            );
+        }
+        assert_eq!(credited(&db, &dest), vec![1_000]);
+    }
 }
 
 #[test]

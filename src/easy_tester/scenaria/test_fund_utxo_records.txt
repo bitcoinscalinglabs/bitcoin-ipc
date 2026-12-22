@@ -12,6 +12,7 @@
 # - A credited transfer is a fund UTXO of the destination; a transfer to subnet3 is not
 # - A second checkpoint, with a transfer, spends the change of the first; its change and output 0
 #   of its batch-transfer transaction are fund UTXOs
+# - A third checkpoint spends both
 #
 # `read fund_utxos` lists the fund UTXOs at the current Bitcoin height, by accepting Bitcoin height,
 # then by value
@@ -112,7 +113,29 @@ checkpoint subnet1
 
 block 109
 
+# Output 0 of the batch-transfer transaction, then the change, both of C_1 (configuration 2)
 read fund_utxos subnet1
 expect result.count = 2
+expect result.balance = 99788688
 expect result.0.accepted_height = 108
+expect result.0.value = 1100
+expect result.0.committee_number = 2
 expect result.1.accepted_height = 108
+expect result.1.value = 99787588
+expect result.1.committee_number = 2
+
+# ──────────────────────────────────────────────────
+# Test 4: A third checkpoint spends both fund UTXOs accepted at 108
+# ──────────────────────────────────────────────────
+
+checkpoint subnet1
+
+block 110
+
+# Only its change is left
+read fund_utxos subnet1
+expect result.count = 1
+expect result.balance = 99783968
+expect result.0.accepted_height = 109
+expect result.0.value = 99783968
+expect result.0.committee_number = 2
