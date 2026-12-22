@@ -3218,8 +3218,6 @@ impl IpcBatchTransferMsg {
             &checkpoint,
             checkpoint.checkpoint_number,
         )?;
-        // The checkpoint transaction is kept only for its batch-transfer transaction.
-        db.delete_transaction(&mut wtxn, &self.checkpoint_txid)?;
 
         // Process each transfer and create rootnet messages for destination subnets
         for transfer in &self.transfers {
@@ -3266,6 +3264,8 @@ impl IpcBatchTransferMsg {
                 txid,
             )?;
         }
+        // The checkpoint transaction is kept only for its batch-transfer transaction.
+        db.delete_transaction(&mut wtxn, &self.checkpoint_txid)?;
         let next_multisig = configuration_multisig(
             db,
             &wtxn,

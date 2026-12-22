@@ -53,6 +53,8 @@ const TOKEN_REGISTRATION_KEY: &str = "token_registration:";
 const FUND_UTXO_KEY: &str = "fund_utxo:";
 // fund_outpoint:<txid>:<vout>, the same records by their outpoint
 const FUND_OUTPOINT_KEY: &str = "fund_outpoint:";
+// saved_output_spend:<txid>:<vout>, spends of the outputs of a saved transaction
+const SAVED_OUTPUT_SPEND_KEY: &str = "saved_output_spend:";
 
 // Number of LMDB databases (`heed::Database`) we open/create in this environment.
 const MAX_DBS: u32 = 32;
@@ -241,6 +243,10 @@ fn fund_utxo_key(subnet_id: SubnetId, outpoint: &bitcoin::OutPoint) -> String {
 
 fn fund_outpoint_key(outpoint: &bitcoin::OutPoint) -> String {
     format!("{FUND_OUTPOINT_KEY}{outpoint}")
+}
+
+fn saved_output_spend_key(outpoint: &bitcoin::OutPoint) -> String {
+    format!("{SAVED_OUTPUT_SPEND_KEY}{outpoint}")
 }
 
 /// The key of the copy of the value of `key` at Bitcoin height `height`.
@@ -1146,6 +1152,7 @@ pub struct HeedDb {
     slash_presigs_db: HeedDatabase<Str, SerdeBincode<SlashPresigRecord>>,
     epoch_committees_db: HeedDatabase<Str, SerdeBincode<u64>>,
     fund_utxos_db: HeedDatabase<Str, SerdeBincode<FundUtxo>>,
+    saved_output_spends_db: HeedDatabase<Str, SerdeBincode<Spend>>,
     /// Copies of overwritten values, per Bitcoin height that changed them (`put_at`, `get_at`).
     history_db: HeedDatabase<Str, Bytes>,
 }
@@ -1262,6 +1269,9 @@ impl HeedDb {
             let fund_utxos_db = env
                 .open_database(&rtxn, Some("fund_utxos_db"))?
                 .ok_or(DbError::DbNotFound("fund_utxos_db".to_string()))?;
+            let saved_output_spends_db = env
+                .open_database(&rtxn, Some("saved_output_spends_db"))?
+                .ok_or(DbError::DbNotFound("saved_output_spends_db".to_string()))?;
             let history_db = env
                 .open_database(&rtxn, Some("history_db"))?
                 .ok_or(DbError::DbNotFound("history_db".to_string()))?;
@@ -1287,6 +1297,7 @@ impl HeedDb {
                 slash_presigs_db,
                 epoch_committees_db,
                 fund_utxos_db,
+                saved_output_spends_db,
                 history_db,
             })
         } else {
@@ -1312,6 +1323,8 @@ impl HeedDb {
             let slash_presigs_db = env.create_database(&mut txn, Some("slash_presigs_db"))?;
             let epoch_committees_db = env.create_database(&mut txn, Some("epoch_committees_db"))?;
             let fund_utxos_db = env.create_database(&mut txn, Some("fund_utxos_db"))?;
+            let saved_output_spends_db =
+                env.create_database(&mut txn, Some("saved_output_spends_db"))?;
             let history_db = env.create_database(&mut txn, Some("history_db"))?;
             txn.commit()?;
 
@@ -1335,6 +1348,7 @@ impl HeedDb {
                 slash_presigs_db,
                 epoch_committees_db,
                 fund_utxos_db,
+                saved_output_spends_db,
                 history_db,
             })
         }
@@ -1642,7 +1656,20 @@ pub trait DatabaseCore {
     fn get_transactions_txn(&self, txn: &RoTxn) -> Result<Vec<bitcoin::Transaction>, DbError>;
     /// Saves `tx` without its witnesses, which leave its txid unchanged.
     fn save_transaction(&self, txn: &mut RwTxn, tx: &bitcoin::Transaction) -> Result<(), DbError>;
+    /// Deletes the saved transaction and the spends of its outputs.
     fn delete_transaction(&self, txn: &mut RwTxn, txid: &Txid) -> Result<(), DbError>;
+    /// The spend of an output of a saved transaction, if a Bitcoin block spent it.
+    fn get_saved_output_spend_txn(
+        &self,
+        txn: &RoTxn,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<Spend>, DbError>;
+    fn put_saved_output_spend(
+        &self,
+        txn: &mut RwTxn,
+        outpoint: &bitcoin::OutPoint,
+        spend: &Spend,
+    ) -> Result<(), DbError>;
 
     // Committees
     fn get_committee(
@@ -2315,6 +2342,36 @@ impl DatabaseCore for HeedDb {
 
     fn delete_transaction(&self, txn: &mut RwTxn, txid: &Txid) -> Result<(), DbError> {
         self.transactions_db.delete(txn, &transaction_key(txid))?;
+        let (first, end) = (
+            format!("{SAVED_OUTPUT_SPEND_KEY}{txid}:"),
+            format!("{SAVED_OUTPUT_SPEND_KEY}{txid};"),
+        );
+        let range = (
+            Bound::Included(first.as_str()),
+            Bound::Excluded(end.as_str()),
+        );
+        self.saved_output_spends_db.delete_range(txn, &range)?;
+        Ok(())
+    }
+
+    fn get_saved_output_spend_txn(
+        &self,
+        txn: &RoTxn,
+        outpoint: &bitcoin::OutPoint,
+    ) -> Result<Option<Spend>, DbError> {
+        Ok(self
+            .saved_output_spends_db
+            .get(txn, &saved_output_spend_key(outpoint))?)
+    }
+
+    fn put_saved_output_spend(
+        &self,
+        txn: &mut RwTxn,
+        outpoint: &bitcoin::OutPoint,
+        spend: &Spend,
+    ) -> Result<(), DbError> {
+        self.saved_output_spends_db
+            .put(txn, &saved_output_spend_key(outpoint), spend)?;
         Ok(())
     }
 

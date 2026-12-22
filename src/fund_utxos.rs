@@ -7,8 +7,8 @@ use heed::RwTxn;
 use crate::db::{DatabaseCore, DbError, FundUtxo, Spend, StateAt};
 use crate::SubnetId;
 
-/// Records the output `outpoint`, accepted at Bitcoin height `height` by the transaction `txid`.
-/// An outpoint that has a record keeps it.
+/// Records the output `outpoint`, accepted at Bitcoin height `height` by the transaction `txid`,
+/// with its spend if a Bitcoin block spent it before. An outpoint that has a record keeps it.
 #[allow(clippy::too_many_arguments)]
 pub fn record_accepted<D: DatabaseCore>(
     db: &D,
@@ -30,26 +30,32 @@ pub fn record_accepted<D: DatabaseCore>(
         committee_number,
         accepted_height: height,
         accepted_txid: txid,
-        spent: None,
+        spent: db.get_saved_output_spend_txn(txn, &outpoint)?,
     };
     db.put_fund_utxo(txn, &record)
 }
 
-/// Records every fund UTXO that `tx`, in a Bitcoin block at `height`, spends.
+/// Records every fund UTXO that `tx`, in a Bitcoin block at `height`, spends, and every output
+/// of a saved transaction that it spends: a transfer output can be credited after its spend.
 pub fn record_spends<D: DatabaseCore>(
     db: &D,
     txn: &mut RwTxn,
     tx: &Transaction,
     height: u64,
 ) -> Result<(), DbError> {
-    let txid = tx.compute_txid();
+    let spend = Spend {
+        height,
+        txid: tx.compute_txid(),
+    };
     for input in &tx.input {
-        let Some(mut record) = db.get_fund_utxo_txn(txn, &input.previous_output)? else {
-            continue;
-        };
-        if record.spent.is_none() {
-            record.spent = Some(Spend { height, txid });
-            db.put_fund_utxo(txn, &record)?;
+        let outpoint = &input.previous_output;
+        if let Some(mut record) = db.get_fund_utxo_txn(txn, outpoint)? {
+            if record.spent.is_none() {
+                record.spent = Some(spend);
+                db.put_fund_utxo(txn, &record)?;
+            }
+        } else if db.get_transaction_txn(txn, &outpoint.txid)?.is_some() {
+            db.put_saved_output_spend(txn, outpoint, &spend)?;
         }
     }
     Ok(())
