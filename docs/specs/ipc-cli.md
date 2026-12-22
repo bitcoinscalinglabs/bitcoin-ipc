@@ -213,7 +213,7 @@ ipc-cli cross-msg transfer [--source-gateway-address <address>] --source-subnet 
 ```
 
 - Parameters: `--source-gateway-address` defaults to the gateway of the configuration file, `--source-address` to the default key.
-- Action: a cross-subnet transfer on the source subnet, which a [batch-transfer transaction](transactions/batch-transfer.md) carries.
+- Action: a cross-subnet transfer on the source subnet, which a [batch-transfer transaction](transactions/batch-transfer.md) carries. The gateway refuses a transfer below 330 sat or that is not a whole number of satoshis (**unimplemented**).
 - Returns: `transfer performed in epoch: <subnet height>`.
 
 ### Transfer an ERC20 token to another subnet
