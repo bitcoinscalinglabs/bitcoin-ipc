@@ -84,8 +84,10 @@ expect result.2.amount = 10
 
 # ──────────────────────────────────────────────────
 # Test 3: ERC20 transfer to an unknown subnet changes nothing
-# subnet1 holds 100 of TokenB. A transfer of 100 to an unknown subnet, then a transfer of 1
-# to subnet2: the transfer to subnet2 applies. Then the order is reversed.
+# subnet1 holds 100 of TokenB. A transfer of 100 to an unknown subnet and a transfer of 1 to
+# subnet2: the transfer to subnet2 applies. The batch-transfer data orders ERC20 transfers by
+# destination id: the unknown id of 20 zero bytes comes before subnet2, the one of 20 0xff
+# bytes after it.
 # ──────────────────────────────────────────────────
 
 block 113
@@ -94,7 +96,7 @@ checkpoint subnet1
 
 block 114
 
-erc_transfer subnet1 /b4/t410fqx7fln6liqpu64kn4p6wbrtybm4tjf2olpabzna TokenB 100
+erc_transfer subnet1 /b4/t410faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaonc6iji TokenB 100
 erc_transfer subnet1 subnet2 TokenB 1
 checkpoint subnet1
 
@@ -113,7 +115,7 @@ expect result.4.kind = erc_transfer
 expect result.4.amount = 1
 
 erc_transfer subnet1 subnet2 TokenB 1
-erc_transfer subnet1 /b4/t410fqx7fln6liqpu64kn4p6wbrtybm4tjf2olpabzna TokenB 100
+erc_transfer subnet1 /b4/t410f77777777777777777777777777777777dligzoq TokenB 100
 checkpoint subnet1
 
 block 116

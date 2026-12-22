@@ -589,6 +589,39 @@ fn a_group_whose_output_pays_another_multisig_is_not_credited() {
 }
 
 #[test]
+fn a_group_whose_output_is_not_an_address_is_not_credited() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let a = test_utils::generate_subnet(2);
+    let b = test_utils::generate_subnet(2);
+    save_subnets(&db, &[&source, &a, &b]);
+
+    // The transfer output of a pays a P2PK script, which has no address
+    let msg = checkpoint_msg(
+        &source,
+        1,
+        vec![],
+        vec![transfer(&a, 1_000), transfer(&b, 2_000)],
+    );
+    let mut tx = checkpoint_tx(&msg, &source);
+    let a_script = a.committee.address_checked().script_pubkey();
+    let output = tx
+        .output
+        .iter_mut()
+        .find(|o| o.script_pubkey == a_script)
+        .unwrap();
+    let key = test_utils::generate_keypairs(1)[0].public_key();
+    output.script_pubkey = bitcoin::ScriptBuf::new_p2pk(&bitcoin::PublicKey::new(key));
+
+    IpcCheckpointSubnetMsg::from_checkpoint_tx(&db, &db.read_txn().unwrap(), &tx).unwrap();
+    record_checkpoint(&db, &msg, &tx);
+    process_batch(&db, &reveal_of(&msg, &tx), 0).unwrap();
+    assert!(credited(&db, &a).is_empty());
+    assert_eq!(credited(&db, &b), vec![2_000]);
+}
+
+#[test]
 fn a_group_to_an_unknown_destination_is_not_credited() {
     set_test_fvm_network();
     let db = test_utils::create_test_db();

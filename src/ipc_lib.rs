@@ -2581,45 +2581,6 @@ impl IpcCheckpointSubnetMsg {
             });
         }
 
-        if batch_transfers_count > 0 {
-            for i in 0..batch_transfers_count {
-                let transfer_output_index = outputs.transfer(i);
-                let txout = &tx.output[transfer_output_index];
-
-                // For transfers, we can only extract the multisig address from the output
-                // The subnet_id and user_address would need to be provided by the batch reveal transaction
-                let subnet_multisig_address =
-                    bitcoin::Address::from_script(&txout.script_pubkey, network()).map_err(
-                        |_| {
-                            err(format!(
-                                "Could not parse address from transfer output {}",
-                                transfer_output_index
-                            ))
-                        },
-                    )?;
-                let subnet_multisig_address = subnet_multisig_address.into_unchecked();
-
-                match db.get_subnet_by_multisig_address_txn(txn, &subnet_multisig_address) {
-                    Ok(Some(subnet)) => {
-                        trace!(
-                            "Found subnet {} for multisig address {:?}",
-                            subnet.id,
-                            subnet_multisig_address
-                        );
-                    }
-                    Ok(None) => {
-                        error!("CheckpointSubnetMsg: Could not find subnet with multisig address {:?} for transfer.", subnet_multisig_address);
-                    }
-                    Err(e) => {
-                        return Err(err(format!(
-                            "CheckpointSubnetMsg: Error while looking up subnet with multisig address {:?}: {}",
-                            subnet_multisig_address, e
-                        )));
-                    }
-                };
-            }
-        }
-
         // Extract the change address if present (should be the last output)
         let change_address = if tx.output.len() > expected_outputs {
             let change_output = &tx.output[outputs.change()];
