@@ -862,7 +862,11 @@ impl MonitorTester {
             })
     }
 
+    /// A subnet name, or a literal subnet id (which may name a subnet that does not exist)
     fn resolve_subnet_id(&self, subnet_name: &str) -> Result<SubnetId, EasyTesterError> {
+        if let Ok(subnet_id) = subnet_name.parse() {
+            return Ok(subnet_id);
+        }
         self.created_subnets
             .get(subnet_name)
             .copied()
@@ -1963,6 +1967,7 @@ impl Tester for MonitorTester {
         dst_subnet: &str,
         token_name: &str,
         amount: alloy_primitives::U256,
+        recipient: Option<alloy_primitives::Address>,
     ) -> Result<(), EasyTesterError> {
         let dst_subnet_id = self.resolve_subnet_id(dst_subnet)?;
         let (home_subnet_name, home_token_address) =
@@ -1982,7 +1987,9 @@ impl Tester for MonitorTester {
                 home_token_address,
                 amount,
                 destination_subnet_id: dst_subnet_id,
-                recipient: alloy_primitives::Address::from_slice(&rand::random::<[u8; 20]>()),
+                recipient: recipient.unwrap_or_else(|| {
+                    alloy_primitives::Address::from_slice(&rand::random::<[u8; 20]>())
+                }),
             });
         Ok(())
     }

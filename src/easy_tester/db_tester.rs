@@ -23,8 +23,8 @@ use crate::{
     eth_utils,
     ipc_lib::{
         CheckpointSigner, IpcCheckpointSubnetMsg, IpcCreateSubnetMsg, IpcCrossSubnetErcTransfer,
-        IpcErcSupplyAdjustment, IpcErcTokenRegistration, IpcJoinSubnetMsg, IpcLibError, IpcMessage,
-        IpcStakeCollateralMsg, IpcUnstakeCollateralMsg, IpcValidate,
+        IpcCrossSubnetTransfer, IpcErcSupplyAdjustment, IpcErcTokenRegistration, IpcJoinSubnetMsg,
+        IpcLibError, IpcMessage, IpcStakeCollateralMsg, IpcUnstakeCollateralMsg, IpcValidate,
     },
     rewards::{RewardConfig, RewardTracker},
     SubnetId,
@@ -105,6 +105,7 @@ pub struct DbTester {
     pending_registrations: HashMap<String, Vec<IpcErcTokenRegistration>>,
     pending_supply_adjustments: HashMap<String, Vec<IpcErcSupplyAdjustment>>,
     pending_erc_transfers: HashMap<String, Vec<IpcCrossSubnetErcTransfer>>,
+    pending_transfers: HashMap<String, Vec<IpcCrossSubnetTransfer>>,
     pending_presigns: HashMap<String, Vec<super::model::PresignSpec>>,
     last_rootnet_msgs: Option<LastRootnetMsgs>,
     last_token_balance: Option<alloy_primitives::U256>,
@@ -164,6 +165,7 @@ impl DbTester {
             pending_registrations: HashMap::new(),
             pending_supply_adjustments: HashMap::new(),
             pending_erc_transfers: HashMap::new(),
+            pending_transfers: HashMap::new(),
             pending_presigns: HashMap::new(),
             last_rootnet_msgs: None,
             last_token_balance: None,
@@ -312,7 +314,11 @@ impl DbTester {
             .or_insert_with(create_rand_blockhash)
     }
 
+    /// A subnet name, or a literal subnet id (which may name a subnet that does not exist)
     fn resolve_subnet_id(&self, subnet_name: &str) -> Result<SubnetId, EasyTesterError> {
+        if let Ok(subnet_id) = subnet_name.parse() {
+            return Ok(subnet_id);
+        }
         self.created_subnets
             .get(subnet_name)
             .copied()
@@ -603,6 +609,7 @@ impl DbTester {
     /// The checkpoint of `subnet_name` at `height`: the checkpoint transaction is built as
     /// a validator builds it, and recorded; its batch transfer reveal is returned, to be
     /// processed with the other reveals of the line.
+    #[allow(clippy::too_many_arguments)]
     fn checkpoint_subnet(
         &mut self,
         height: u64,
@@ -610,6 +617,7 @@ impl DbTester {
         token_registrations: Vec<IpcErcTokenRegistration>,
         supply_adjustments: Vec<IpcErcSupplyAdjustment>,
         erc_transfers: Vec<IpcCrossSubnetErcTransfer>,
+        transfers: Vec<IpcCrossSubnetTransfer>,
         slash_signatures: Vec<crate::slash::SlashSignatureEntry>,
     ) -> Result<(SubnetCheckpoint, Option<Transaction>), EasyTesterError> {
         let subnet_id = self.resolve_subnet_id(subnet_name)?;
@@ -651,13 +659,13 @@ impl DbTester {
         } else {
             signer.address.clone()
         };
-        let msg = IpcCheckpointSubnetMsg {
+        let mut msg = IpcCheckpointSubnetMsg {
             subnet_id,
             checkpoint_hash: create_rand_checkpoint_hash(),
             checkpoint_height: *checkpoint_height,
             next_committee_configuration_number: next_cfg,
             withdrawals: vec![],
-            transfers: vec![],
+            transfers,
             token_registrations,
             token_supply_adjustments: supply_adjustments,
             token_transfers: erc_transfers,
@@ -667,6 +675,8 @@ impl DbTester {
             is_kill_checkpoint: false,
             is_rotation_checkpoint,
         };
+        msg.update_subnets_for_transfer(&self.db, height)
+            .map_err(|e| EasyTesterError::runtime(format!("native transfers: {e}")))?;
         msg.validate()
             .map_err(|e| EasyTesterError::runtime(format!("checkpoint msg invalid: {e}")))?;
 
@@ -816,6 +826,7 @@ impl DbTester {
         dst_subnet: &str,
         token_name: &str,
         amount: alloy_primitives::U256,
+        recipient: Option<alloy_primitives::Address>,
     ) -> Result<(), EasyTesterError> {
         self.resolve_subnet_id(src_subnet)?;
         let destination_subnet_id = self.resolve_subnet_id(dst_subnet)?;
@@ -834,7 +845,9 @@ impl DbTester {
             home_token_address: reg.home_token_address,
             amount,
             destination_subnet_id,
-            recipient: alloy_primitives::Address::from_slice(&rand::random::<[u8; 20]>()),
+            recipient: recipient.unwrap_or_else(|| {
+                alloy_primitives::Address::from_slice(&rand::random::<[u8; 20]>())
+            }),
         };
 
         self.pending_erc_transfers
@@ -1122,6 +1135,10 @@ impl Tester for DbTester {
                 .pending_erc_transfers
                 .remove(subnet_name)
                 .unwrap_or_default();
+            let transfers = self
+                .pending_transfers
+                .remove(subnet_name)
+                .unwrap_or_default();
             let presigns = self
                 .pending_presigns
                 .remove(subnet_name)
@@ -1140,6 +1157,7 @@ impl Tester for DbTester {
                 token_registrations,
                 supply_adjustments,
                 erc_transfers,
+                transfers,
                 slash_signatures,
             )?;
             reveals.extend(reveal);
@@ -1223,8 +1241,37 @@ impl Tester for DbTester {
         dst_subnet: &str,
         token_name: &str,
         amount: alloy_primitives::U256,
+        recipient: Option<alloy_primitives::Address>,
     ) -> Result<(), EasyTesterError> {
-        self.queue_erc_transfer(height, src_subnet, dst_subnet, token_name, amount)
+        self.queue_erc_transfer(
+            height, src_subnet, dst_subnet, token_name, amount, recipient,
+        )
+    }
+
+    fn exec_transfer(
+        &mut self,
+        _height: u64,
+        src_subnet: &str,
+        dst_subnet: &str,
+        recipient: alloy_primitives::Address,
+        amount_sats: u64,
+    ) -> Result<(), EasyTesterError> {
+        self.resolve_subnet_id(src_subnet)?;
+        let destination_subnet_id = self.resolve_subnet_id(dst_subnet)?;
+        self.pending_transfers
+            .entry(src_subnet.to_string())
+            .or_default()
+            .push(IpcCrossSubnetTransfer {
+                amount: Amount::from_sat(amount_sats),
+                destination_subnet_id,
+                subnet_multisig_address: None,
+                subnet_user_address: recipient,
+            });
+        info!(
+            "Queued transfer from subnet '{}' to subnet '{}', recipient={}, amount={} sats",
+            src_subnet, dst_subnet, recipient, amount_sats
+        );
+        Ok(())
     }
 
     fn exec_output_read(

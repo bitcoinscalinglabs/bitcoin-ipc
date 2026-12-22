@@ -142,23 +142,30 @@ block 114
 read token_balance subnet2 TokenB
 expect result.balance = 600_000
 
-# Mint I256::MAX (2^255 - 1) to push TokenA to a 256-bit balance
-# I256::MAX = 57896044618658097711785492504343953926634992332820282019728792003956564819967
-# I256::MAX fits within U256, so the monitor handles it without overflowing
-mint_token subnet1 TokenA 57896044618658097711785492504343953926634992332820282019728792003956564819967
+# Mint 2^255 - 1 - 1_100_000: the token's balances sum to 2^255 - 1, the largest accepted sum
+# 2^255 - 1 = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+mint_token subnet1 TokenA 57896044618658097711785492504343953926634992332820282019728792003956563719967
 checkpoint subnet1
 
 block 115
 
-# 1_100_000 + I256::MAX
 read token_balance subnet1 TokenA
-expect result.balance = 57896044618658097711785492504343953926634992332820282019728792003956565919967
+expect result.balance = 57896044618658097711785492504343953926634992332820282019728792003956564819967
 
-# Burn back I256::MAX to restore
-burn_token subnet1 TokenA 57896044618658097711785492504343953926634992332820282019728792003956564819967
+# A mint of 1 would push the sum above 2^255 - 1: rejected, the balance stays
+mint_token subnet1 TokenA 1
 checkpoint subnet1
 
 block 116
+
+read token_balance subnet1 TokenA
+expect result.balance = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+
+# Burn the minted amount to restore
+burn_token subnet1 TokenA 57896044618658097711785492504343953926634992332820282019728792003956563719967
+checkpoint subnet1
+
+block 117
 
 read token_balance subnet1 TokenA
 expect result.balance = 1_100_000
@@ -171,7 +178,7 @@ expect result.balance = 1_100_000
 mint_token subnet1 TokenA 0
 checkpoint subnet1
 
-block 117
+block 118
 
 read token_balance subnet1 TokenA
 expect result.balance = 1_100_000
@@ -179,7 +186,7 @@ expect result.balance = 1_100_000
 burn_token subnet1 TokenA 0
 checkpoint subnet1
 
-block 118
+block 119
 
 read token_balance subnet1 TokenA
 expect result.balance = 1_100_000

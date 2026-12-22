@@ -47,6 +47,8 @@ const SLASH_PRESIGS_KEY: &str = "slash_presigs:";
 const EPOCH_COMMITTEES_KEY: &str = "epoch_committee:";
 // token_balance:<home_subnet_id>:<home_token_address>:<holder_subnet_id>
 const TOKEN_BALANCE_KEY: &str = "token_balance:";
+// token_registration:<home_subnet_id>:<home_token_address>
+const TOKEN_REGISTRATION_KEY: &str = "token_registration:";
 
 // Number of LMDB databases (`heed::Database`) we open/create in this environment.
 const MAX_DBS: u32 = 32;
@@ -683,6 +685,18 @@ impl SubnetState {
         self.h_0.is_some()
     }
 
+    /// Active or to be killed
+    pub fn receives_transfers(&self) -> bool {
+        self.is_activated() && !self.is_killed()
+    }
+
+    /// Active or to be killed at Bitcoin height `height`: activated at or below `height` and not
+    /// killed at or below it. Neither height changes once set.
+    pub fn receives_transfers_at(&self, height: u64) -> bool {
+        self.h_0.is_some_and(|h_0| h_0 <= height)
+            && !matches!(self.killed, SubnetKillState::Killed { parent_height } if parent_height <= height)
+    }
+
     pub fn should_kill(&self) -> bool {
         self.killed == SubnetKillState::ToBeKilled
             && self
@@ -1050,6 +1064,8 @@ pub struct HeedDb {
     pub(crate) reward_results_db: HeedDatabase<Str, SerdeBincode<SnapshotResult>>,
     /// Per-token per-subnet balance ledger.
     token_balances_db: HeedDatabase<Str, SerdeBincode<alloy_primitives::U256>>,
+    /// Registration records of ERC20 tokens, by home subnet and token.
+    token_registrations_db: HeedDatabase<Str, Unit>,
     ue_collaterals_db: HeedDatabase<Str, SerdeBincode<UeCollateral>>,
     eots_commitments_db: HeedDatabase<Str, SerdeBincode<EotsCommitmentRecord>>,
     slash_presigs_db: HeedDatabase<Str, SerdeBincode<SlashPresigRecord>>,
@@ -1150,6 +1166,9 @@ impl HeedDb {
             let token_balances_db = env
                 .open_database(&rtxn, Some("token_balances_db"))?
                 .ok_or(DbError::DbNotFound("token_balances_db".to_string()))?;
+            let token_registrations_db = env
+                .open_database(&rtxn, Some("token_registrations_db"))?
+                .ok_or(DbError::DbNotFound("token_registrations_db".to_string()))?;
             let ue_collaterals_db = env
                 .open_database(&rtxn, Some("ue_collaterals_db"))?
                 .ok_or(DbError::DbNotFound("ue_collaterals_db".to_string()))?;
@@ -1178,6 +1197,7 @@ impl HeedDb {
                 reward_candidates_db,
                 reward_results_db,
                 token_balances_db,
+                token_registrations_db,
                 ue_collaterals_db,
                 eots_commitments_db,
                 slash_presigs_db,
@@ -1199,6 +1219,8 @@ impl HeedDb {
                 env.create_database(&mut txn, Some("reward_candidates_db"))?;
             let reward_results_db = env.create_database(&mut txn, Some("reward_results_db"))?;
             let token_balances_db = env.create_database(&mut txn, Some("token_balances_db"))?;
+            let token_registrations_db =
+                env.create_database(&mut txn, Some("token_registrations_db"))?;
             let ue_collaterals_db = env.create_database(&mut txn, Some("ue_collaterals_db"))?;
             let eots_commitments_db = env.create_database(&mut txn, Some("eots_commitments_db"))?;
             let slash_presigs_db = env.create_database(&mut txn, Some("slash_presigs_db"))?;
@@ -1219,6 +1241,7 @@ impl HeedDb {
                 reward_candidates_db,
                 reward_results_db,
                 token_balances_db,
+                token_registrations_db,
                 ue_collaterals_db,
                 eots_commitments_db,
                 slash_presigs_db,
@@ -1647,6 +1670,40 @@ pub trait DatabaseCore {
         holder_subnet_id: SubnetId,
         balance: alloy_primitives::U256,
     ) -> Result<(), DbError>;
+
+    /// The sum of the balances of the token `(homeSubnet, homeToken)` over all subnets.
+    fn get_token_supply_txn(
+        &self,
+        txn: &RoTxn,
+        home_subnet_id: SubnetId,
+        home_token_address: alloy_primitives::Address,
+    ) -> Result<alloy_primitives::U256, DbError>;
+
+    /// Whether the token `(homeSubnet, homeToken)` has a registration record.
+    fn is_token_registered_txn(
+        &self,
+        txn: &RoTxn,
+        home_subnet_id: SubnetId,
+        home_token_address: alloy_primitives::Address,
+    ) -> Result<bool, DbError>;
+
+    /// Records the registration of the token `(homeSubnet, homeToken)`.
+    fn set_token_registered(
+        &self,
+        txn: &mut RwTxn,
+        home_subnet_id: SubnetId,
+        home_token_address: alloy_primitives::Address,
+    ) -> Result<(), DbError>;
+}
+
+fn token_registration_key(
+    home_subnet_id: SubnetId,
+    home_token_address: alloy_primitives::Address,
+) -> String {
+    format!(
+        "{}{}:{}",
+        TOKEN_REGISTRATION_KEY, home_subnet_id, home_token_address
+    )
 }
 
 fn token_balance_key(
@@ -2620,6 +2677,45 @@ impl DatabaseCore for HeedDb {
     ) -> Result<(), DbError> {
         let key = token_balance_key(home_subnet_id, home_token_address, holder_subnet_id);
         self.token_balances_db.put(txn, &key, &balance)?;
+        Ok(())
+    }
+
+    fn get_token_supply_txn(
+        &self,
+        txn: &RoTxn,
+        home_subnet_id: SubnetId,
+        home_token_address: alloy_primitives::Address,
+    ) -> Result<alloy_primitives::U256, DbError> {
+        let prefix = format!(
+            "{}{}:{}:",
+            TOKEN_BALANCE_KEY, home_subnet_id, home_token_address
+        );
+        let mut supply = alloy_primitives::U256::ZERO;
+        for item in self.token_balances_db.prefix_iter(txn, &prefix)? {
+            let (_key, balance) = item?;
+            supply += balance;
+        }
+        Ok(supply)
+    }
+
+    fn is_token_registered_txn(
+        &self,
+        txn: &RoTxn,
+        home_subnet_id: SubnetId,
+        home_token_address: alloy_primitives::Address,
+    ) -> Result<bool, DbError> {
+        let key = token_registration_key(home_subnet_id, home_token_address);
+        Ok(self.token_registrations_db.get(txn, &key)?.is_some())
+    }
+
+    fn set_token_registered(
+        &self,
+        txn: &mut RwTxn,
+        home_subnet_id: SubnetId,
+        home_token_address: alloy_primitives::Address,
+    ) -> Result<(), DbError> {
+        let key = token_registration_key(home_subnet_id, home_token_address);
+        self.token_registrations_db.put(txn, &key, &())?;
         Ok(())
     }
 }

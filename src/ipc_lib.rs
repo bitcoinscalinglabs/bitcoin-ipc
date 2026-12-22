@@ -13,7 +13,7 @@ use log::warn;
 use log::{debug, info};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use thiserror::Error;
 
@@ -1694,16 +1694,6 @@ impl IpcValidate for IpcCheckpointSubnetMsg {
             }
         }
 
-        // Check if the transfers are valid
-        for transfer in &self.transfers {
-            if transfer.amount == Amount::ZERO {
-                return Err(IpcValidateError::InvalidField(
-                    "transfer.amount",
-                    "Transfer amount must be greater than zero".to_string(),
-                ));
-            }
-        }
-
         let batches = transfer_batches(&self.transfers).len();
         if batches > u8::MAX as usize {
             return Err(IpcValidateError::InvalidMsg(format!(
@@ -2118,27 +2108,49 @@ impl IpcCheckpointSubnetMsg {
         Ok((commit_tx_out, reveal_witness, reveal_tx_out))
     }
 
-    /// For each transfer, given the subnet id, set the subnet
-    /// multisig address.
+    /// Leaves out the transfers of 0 sat, to a destination that is not active or to be killed at
+    /// Bitcoin height `parent_finality_height`, or to a destination whose transfer output would be
+    /// below the dust limit. Sets the multisig address of the remaining destinations.
     pub fn update_subnets_for_transfer<D: db::DatabaseCore>(
         &mut self,
         db: &D,
+        parent_finality_height: u64,
     ) -> Result<(), IpcLibError> {
-        // For each transfer, look up the target subnet and get its multisig address
-        for transfer in &mut self.transfers {
-            if let Some(subnet_state) = db.get_subnet_state(transfer.destination_subnet_id)? {
-                // Set the multisig address from the subnet state
-                transfer.subnet_multisig_address =
-                    Some(subnet_state.committee.multisig_address.clone());
-            } else {
-                return Err(IpcValidateError::InvalidField(
-                    "destination_subnet_id",
-                    format!("Subnet {} does not exist", transfer.destination_subnet_id),
-                )
-                .into());
+        let mut kept = Vec::new();
+        let mut dust_limits = BTreeMap::new();
+        for mut transfer in std::mem::take(&mut self.transfers) {
+            let destination = db
+                .get_subnet_state(transfer.destination_subnet_id)?
+                .filter(|subnet| subnet.receives_transfers_at(parent_finality_height));
+            match destination {
+                Some(subnet) if transfer.amount > Amount::ZERO => {
+                    dust_limits.insert(
+                        transfer.destination_subnet_id.txid20(),
+                        subnet
+                            .committee
+                            .address_checked()
+                            .script_pubkey()
+                            .minimal_non_dust(),
+                    );
+                    transfer.subnet_multisig_address = Some(subnet.committee.multisig_address);
+                    kept.push(transfer);
+                }
+                _ => warn!(
+                    "Transfer {transfer:?} left out: 0 sat, or its destination is not active at \
+                     Bitcoin height {parent_finality_height}"
+                ),
             }
         }
-
+        let totals = transfer_batches(&kept);
+        kept.retain(|transfer| {
+            let txid20 = transfer.destination_subnet_id.txid20();
+            let above_dust = totals[&txid20] >= dust_limits[&txid20];
+            if !above_dust {
+                warn!("Transfer {transfer:?} left out: its destination output is below the dust limit");
+            }
+            above_dust
+        });
+        self.transfers = kept;
         Ok(())
     }
 
@@ -2827,159 +2839,6 @@ fn checkpoint_record<D: db::DatabaseCore>(
     Ok(None)
 }
 
-/// Validate ERC batch data (registrations, supply adjustments, transfers) against the
-/// current DB state.  Called by both the provider (before generating the PSBT) and the
-/// monitor (before writing state).  Returns `Err` on the first violation; the caller
-/// must treat any error as a fully invalid batch and take no action.
-///
-/// Validation order: registrations -> mints -> burns -> transfers. A shared
-/// `final_balances` map is updated in-memory as each operation is applied, so a
-/// token that is registered, minted, burned, and transferred all in one checkpoint
-/// is accounted for correctly.
-pub fn validate_erc_batch_data<D: db::DatabaseCore>(
-    source_subnet_id: SubnetId,
-    token_registrations: &[IpcErcTokenRegistration],
-    token_supply_adjustments: &[IpcErcSupplyAdjustment],
-    token_transfers: &[IpcCrossSubnetErcTransfer],
-    db: &D,
-    txn: &RoTxn,
-) -> Result<(), IpcValidateError> {
-    // key: "{home_subnet_id}:{home_token_address}"
-    let mut final_balances: std::collections::HashMap<String, U256> =
-        std::collections::HashMap::new();
-
-    // 1. Registrations — must be new tokens, no duplicates within the batch.
-    for etr in token_registrations {
-        let key = format!("{}:{}", source_subnet_id, etr.home_token_address);
-        if final_balances.contains_key(&key) {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Token ({},{}) registered more than once in the same checkpoint",
-                source_subnet_id, etr.home_token_address
-            )));
-        }
-        let existing = db
-            .get_token_balance_txn(
-                txn,
-                source_subnet_id,
-                etr.home_token_address,
-                source_subnet_id,
-            )
-            .map_err(|e| IpcValidateError::InvalidMsg(e.to_string()))?;
-        if existing > U256::ZERO {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Token ({},{}) is already registered (existing balance: {})",
-                source_subnet_id, etr.home_token_address, existing
-            )));
-        }
-        if etr.initial_supply == U256::ZERO {
-            trace!(
-                "Zero initial_supply for token ({},{}) on subnet {}",
-                source_subnet_id,
-                etr.home_token_address,
-                source_subnet_id
-            );
-        }
-        final_balances.insert(key, etr.initial_supply);
-    }
-
-    // 2. Mints (positive ETS delta) — increase the running balance.
-    for ets in token_supply_adjustments {
-        if ets.delta.is_negative() {
-            continue;
-        }
-        let (_, mint_amount) = ets.delta.into_sign_and_abs();
-        if mint_amount == U256::ZERO {
-            trace!(
-                "Zero-delta mint for token ({},{}) on subnet {} — no-op",
-                source_subnet_id,
-                ets.home_token_address,
-                source_subnet_id
-            );
-            continue;
-        }
-        let key = format!("{}:{}", source_subnet_id, ets.home_token_address);
-        let bal = match final_balances.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let fetched = db
-                    .get_token_balance_txn(
-                        txn,
-                        source_subnet_id,
-                        ets.home_token_address,
-                        source_subnet_id,
-                    )
-                    .map_err(|e| IpcValidateError::InvalidMsg(e.to_string()))?;
-                e.insert(fetched)
-            }
-        };
-        *bal = bal.saturating_add(mint_amount);
-    }
-
-    // 3. Burns (negative ETS delta) — must not exceed running balance.
-    for ets in token_supply_adjustments {
-        if !ets.delta.is_negative() {
-            continue;
-        }
-        let (_, burn_amount) = ets.delta.into_sign_and_abs();
-        let key = format!("{}:{}", source_subnet_id, ets.home_token_address);
-        let bal = match final_balances.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let fetched = db
-                    .get_token_balance_txn(
-                        txn,
-                        source_subnet_id,
-                        ets.home_token_address,
-                        source_subnet_id,
-                    )
-                    .map_err(|e| IpcValidateError::InvalidMsg(e.to_string()))?;
-                e.insert(fetched)
-            }
-        };
-        if *bal < burn_amount {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Burn exceeds balance for token ({},{}): has {}, burn {}",
-                source_subnet_id, ets.home_token_address, bal, burn_amount
-            )));
-        }
-        *bal -= burn_amount;
-    }
-
-    // 4. Transfers (ETX) — must not exceed running balance on the source subnet.
-    for etx in token_transfers {
-        if etx.amount == U256::ZERO {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Zero-amount ETX for token ({},{}) on subnet {}",
-                etx.home_subnet_id, etx.home_token_address, source_subnet_id
-            )));
-        }
-        let key = format!("{}:{}", etx.home_subnet_id, etx.home_token_address);
-        let bal = match final_balances.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let fetched = db
-                    .get_token_balance_txn(
-                        txn,
-                        etx.home_subnet_id,
-                        etx.home_token_address,
-                        source_subnet_id,
-                    )
-                    .map_err(|e| IpcValidateError::InvalidMsg(e.to_string()))?;
-                e.insert(fetched)
-            }
-        };
-        if *bal < etx.amount {
-            return Err(IpcValidateError::InvalidMsg(format!(
-                "Insufficient balance for token ({},{}): has {}, needs {}",
-                etx.home_subnet_id, etx.home_token_address, bal, etx.amount
-            )));
-        }
-        *bal -= etx.amount;
-    }
-
-    Ok(())
-}
-
 /// Batch transfer message
 /// It lacks important information so it must be
 /// fetch from the checkpoint transaction and validated
@@ -3025,63 +2884,11 @@ impl IpcValidate for IpcBatchTransferMsg {
         SlashSignatureEntry::check_order(&self.slash_signatures)
             .map_err(|e| IpcValidateError::InvalidField("slash_signatures", e))?;
 
-        // Check if the transfers are valid
         for transfer in &self.transfers {
             if transfer.amount == Amount::ZERO {
                 return Err(IpcValidateError::InvalidField(
                     "transfer.amount",
                     "Transfer amount must be greater than zero".to_string(),
-                ));
-            }
-
-            if transfer.subnet_user_address == alloy_primitives::Address::ZERO {
-                return Err(IpcValidateError::InvalidField(
-                    "transfer.subnet_user_address",
-                    "Transfer address must not be zero".to_string(),
-                ));
-            }
-        }
-
-        // Check if the token registrations are valid
-        for etr in &self.token_registrations {
-            if etr.home_token_address == alloy_primitives::Address::ZERO {
-                return Err(IpcValidateError::InvalidField(
-                    "token_registration.home_token_address",
-                    "Token address must not be zero".to_string(),
-                ));
-            }
-            if etr.name.is_empty() {
-                return Err(IpcValidateError::InvalidField(
-                    "token_registration.name",
-                    "Token name must not be empty".to_string(),
-                ));
-            }
-            if etr.symbol.is_empty() {
-                return Err(IpcValidateError::InvalidField(
-                    "token_registration.symbol",
-                    "Token symbol must not be empty".to_string(),
-                ));
-            }
-        }
-
-        // Check if the ERC transfers are valid
-        for etx in &self.token_transfers {
-            if etx.home_token_address == alloy_primitives::Address::ZERO {
-                return Err(IpcValidateError::InvalidField(
-                    "erc_transfer.home_token_address",
-                    "ERC transfer token address must not be zero".to_string(),
-                ));
-            }
-            if etx.recipient == alloy_primitives::Address::ZERO {
-                return Err(IpcValidateError::InvalidField(
-                    "erc_transfer.recipient",
-                    "ERC transfer recipient must not be zero".to_string(),
-                ));
-            }
-            if etx.amount == U256::ZERO {
-                return Err(IpcValidateError::InvalidField(
-                    "erc_transfer.amount",
-                    "ERC transfer amount must be greater than zero".to_string(),
                 ));
             }
         }
@@ -3232,8 +3039,16 @@ impl IpcBatchTransferMsg {
             None => {}
         }
 
-        self.validate_for_checkpoint(db, txn, &checkpoint_tx)?;
-        self.save_to_db(db, txn, checkpoint, block_height, block_hash, txid)
+        let credited = self.validate_for_checkpoint(db, txn, &checkpoint_tx)?;
+        self.save_to_db(
+            db,
+            txn,
+            &credited,
+            checkpoint,
+            block_height,
+            block_hash,
+            txid,
+        )
     }
 
     /// The collateral outputs the entries make slashable now, with their valid signatures.
@@ -3269,12 +3084,14 @@ impl IpcBatchTransferMsg {
         Ok(newly)
     }
 
+    /// Checks the format of the batch against its checkpoint and returns the destinations whose
+    /// transfers are credited.
     pub fn validate_for_checkpoint<D: db::DatabaseCore>(
         &self,
         db: &D,
         txn: &RoTxn,
         checkpoint_tx: &Transaction,
-    ) -> Result<(), IpcLibError> {
+    ) -> Result<BTreeSet<Txid20>, IpcLibError> {
         let invalid = |msg: String| IpcLibError::from(IpcValidateError::InvalidMsg(msg));
 
         if checkpoint_tx.compute_txid() != self.checkpoint_txid {
@@ -3316,6 +3133,7 @@ impl IpcBatchTransferMsg {
             )));
         }
 
+        let mut credited = BTreeSet::new();
         for (i, (txid20, total)) in batches.iter().enumerate() {
             let destination_subnet_id = SubnetId::from_txid20(txid20);
             let output = checkpoint_tx
@@ -3332,52 +3150,32 @@ impl IpcBatchTransferMsg {
                     output.value
                 )));
             }
-            let destination = db
-                .get_subnet_state_txn(txn, destination_subnet_id)?
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "Destination subnet {destination_subnet_id} not found"
-                    ))
-                })?;
-            // Accept the previous configuration without enforcing the delayed-arrival window.
-            let previous = match destination.committee_number.checked_sub(1) {
-                Some(number) => db.get_committee_txn(txn, destination_subnet_id, number)?,
-                None => None,
-            };
-            let pays = |committee: &db::SubnetCommittee| {
-                committee.address_checked().script_pubkey() == output.script_pubkey
-            };
-            if !pays(&destination.committee) && !previous.as_ref().is_some_and(pays) {
-                return Err(invalid(format!(
-                    "Destination {destination_subnet_id} output does not pay its multisig"
-                )));
+            if credits_output(db, txn, destination_subnet_id, output)? {
+                credited.insert(*txid20);
+            } else {
+                warn!(
+                    "Transfers of {total} to destination {destination_subnet_id} not credited: \
+                     the destination is not active or to be killed, or its output is below the \
+                     dust limit or does not pay its multisig"
+                );
             }
         }
 
-        Ok(())
+        Ok(credited)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn save_to_db<D: db::DatabaseCore>(
         &self,
         db: &D,
         txn: &mut RwTxn,
+        credited: &BTreeSet<Txid20>,
         mut checkpoint: db::SubnetCheckpoint,
         block_height: u64,
         block_hash: bitcoin::BlockHash,
         txid: Txid,
     ) -> Result<db::SubnetCheckpoint, IpcLibError> {
         let source_subnet_id = self.subnet_id;
-
-        // Validate ERC batch data before touching the DB.
-        // Any violation means the entire BatchTransferMsg is malformed — ignore it.
-        validate_erc_batch_data(
-            source_subnet_id,
-            &self.token_registrations,
-            &self.token_supply_adjustments,
-            &self.token_transfers,
-            db,
-            txn,
-        )?;
         let newly_slashable = self.newly_slashable(db, txn)?;
 
         checkpoint.batch_transfer_txid = Some(txid);
@@ -3396,11 +3194,7 @@ impl IpcBatchTransferMsg {
 
         // Process each transfer and create rootnet messages for destination subnets
         for transfer in &self.transfers {
-            if !receives_transfers(db, &wtxn, transfer.destination_subnet_id)? {
-                debug!(
-                    "Destination subnet {} is not active: fund of {} skipped",
-                    transfer.destination_subnet_id, transfer.amount
-                );
+            if !credited.contains(&transfer.destination_subnet_id.txid20()) {
                 continue;
             }
             // Create a fund message for the transfer
@@ -3431,204 +3225,7 @@ impl IpcBatchTransferMsg {
             );
         }
 
-        // Save ERC token registrations (IPC:ETR) — fan out to all known subnets
-        // except the source (home) subnet itself.
-        // Also seed the balance ledger: balance(homeSubnet, token, S_home) = initialSupply.
-        if !self.token_registrations.is_empty() {
-            let all_subnets = db.get_all_subnets_txn(&wtxn)?;
-            for etr in &self.token_registrations {
-                // Seed balance for S_home with initial_supply (validation already
-                // confirmed this is a new token).
-                db.set_token_balance(
-                    &mut wtxn,
-                    source_subnet_id,
-                    etr.home_token_address,
-                    source_subnet_id,
-                    etr.initial_supply,
-                )?;
-                debug!(
-                    "Stored balance for token {} on home subnet {}",
-                    etr.home_token_address, source_subnet_id
-                );
-
-                for subnet in &all_subnets {
-                    if subnet.id == source_subnet_id {
-                        continue;
-                    }
-                    let nonce = db.get_next_rootnet_msg_nonce_txn(&wtxn, subnet.id)?;
-                    let rootnet_msg = db::RootnetMessage::ErcRegistration {
-                        home_subnet_id: source_subnet_id,
-                        registration: etr.clone(),
-                        block_height,
-                        block_hash,
-                        nonce,
-                        txid,
-                    };
-                    db.add_rootnet_msg(&mut wtxn, subnet.id, rootnet_msg)?;
-                    debug!(
-                        "Added ERC token registration for subnet {}, token: {}",
-                        subnet.id, etr.home_token_address
-                    );
-                }
-                debug!(
-                    "Stored ERC token registration to the DB, token: {}",
-                    etr.home_token_address
-                );
-            }
-        }
-
-        // Process ERC supply adjustments (IPC:ETS) — mints first, then burns.
-        // Order must match validate_erc_batch_data() so that a batch containing
-        // both a burn and a mint for the same token is applied consistently.
-        for ems in self
-            .token_supply_adjustments
-            .iter()
-            .filter(|e| !e.delta.is_negative())
-        {
-            let current_balance = db.get_token_balance_txn(
-                &wtxn,
-                source_subnet_id,
-                ems.home_token_address,
-                source_subnet_id,
-            )?;
-            let (_, mint_amount) = ems.delta.into_sign_and_abs();
-            let new_balance = current_balance.saturating_add(mint_amount);
-            db.set_token_balance(
-                &mut wtxn,
-                source_subnet_id,
-                ems.home_token_address,
-                source_subnet_id,
-                new_balance,
-            )?;
-            debug!(
-                "Applied mint of amount {} for token {} on subnet {}",
-                mint_amount, ems.home_token_address, source_subnet_id
-            );
-        }
-
-        for ems in self
-            .token_supply_adjustments
-            .iter()
-            .filter(|e| e.delta.is_negative())
-        {
-            let current_balance = db.get_token_balance_txn(
-                &wtxn,
-                source_subnet_id,
-                ems.home_token_address,
-                source_subnet_id,
-            )?;
-            let (_, burn_amount) = ems.delta.into_sign_and_abs();
-            let Some(new_balance) = current_balance.checked_sub(burn_amount) else {
-                error!(
-                    "ETS burn underflow for token {} on subnet {}: balance {}, burn {} \
-                     — should have been caught by validate_erc_batch_data()",
-                    ems.home_token_address, source_subnet_id, current_balance, burn_amount,
-                );
-                return Err(IpcValidateError::InvalidMsg(format!(
-                    "ETS burn underflow for token {}: balance {}, burn {}",
-                    ems.home_token_address, current_balance, burn_amount
-                ))
-                .into());
-            };
-            db.set_token_balance(
-                &mut wtxn,
-                source_subnet_id,
-                ems.home_token_address,
-                source_subnet_id,
-                new_balance,
-            )?;
-            debug!(
-                "Applied burn of amount {} for token {} on subnet {}",
-                burn_amount, ems.home_token_address, source_subnet_id
-            );
-        }
-
-        // Save ERC transfers (IPC:ETX) — firewall: check source has sufficient balance
-        for etx in &self.token_transfers {
-            if etx.amount == U256::ZERO {
-                debug!(
-                    "Skipping zero-amount ETX for token ({},{}) on subnet {}",
-                    etx.home_subnet_id, etx.home_token_address, source_subnet_id
-                );
-                continue;
-            }
-            if !receives_transfers(db, &wtxn, etx.destination_subnet_id)? {
-                debug!(
-                    "Destination subnet {} is not active: ERC transfer of {} skipped, the \
-                     amount stays with subnet {}",
-                    etx.destination_subnet_id, etx.amount, source_subnet_id
-                );
-                continue;
-            }
-            let src_balance = db.get_token_balance_txn(
-                &wtxn,
-                etx.home_subnet_id,
-                etx.home_token_address,
-                source_subnet_id,
-            )?;
-
-            // Debit source
-            let Some(new_src) = src_balance.checked_sub(etx.amount) else {
-                error!(
-                    "ETX underflow for token {} from subnet {} to {}: balance {}, amount {} \
-                     — should have been caught by validate_erc_batch_data()",
-                    etx.home_token_address,
-                    source_subnet_id,
-                    etx.destination_subnet_id,
-                    src_balance,
-                    etx.amount,
-                );
-                return Err(IpcValidateError::InvalidMsg(format!(
-                    "ETX underflow for token {}: balance {}, amount {}",
-                    etx.home_token_address, src_balance, etx.amount
-                ))
-                .into());
-            };
-            db.set_token_balance(
-                &mut wtxn,
-                etx.home_subnet_id,
-                etx.home_token_address,
-                source_subnet_id,
-                new_src,
-            )?;
-
-            // Credit destination
-            let dst_balance = db.get_token_balance_txn(
-                &wtxn,
-                etx.home_subnet_id,
-                etx.home_token_address,
-                etx.destination_subnet_id,
-            )?;
-            let new_dst = dst_balance.checked_add(etx.amount).unwrap_or_else(|| {
-                error!(
-                    "Balance overflow crediting subnet {} for token {} — clamping to MAX",
-                    etx.destination_subnet_id, etx.home_token_address
-                );
-                U256::MAX
-            });
-            db.set_token_balance(
-                &mut wtxn,
-                etx.home_subnet_id,
-                etx.home_token_address,
-                etx.destination_subnet_id,
-                new_dst,
-            )?;
-
-            // Store rootnet message for destination subnet
-            let nonce = db.get_next_rootnet_msg_nonce_txn(&wtxn, etx.destination_subnet_id)?;
-            let rootnet_msg = db::RootnetMessage::ErcTransfer {
-                msg: etx.clone(),
-                block_height,
-                block_hash,
-                nonce,
-                txid,
-            };
-            db.add_rootnet_msg(&mut wtxn, etx.destination_subnet_id, rootnet_msg)?;
-            debug!(
-                "Stored ERC transfer for subnet {}, token: {}, recipient: {}",
-                etx.destination_subnet_id, etx.home_token_address, etx.recipient
-            );
-        }
+        self.apply_erc_records(db, &mut wtxn, block_height, block_hash, txid)?;
 
         for (record, signatures) in &newly_slashable {
             db.add_slash_presigs(
@@ -3657,7 +3254,163 @@ impl IpcBatchTransferMsg {
 
         Ok(checkpoint)
     }
+
+    /// Applies the ERC20 records one by one, in the order registrations, supply adjustments,
+    /// ERC20 transfers, each against the balances that the records before it wrote. A rejected
+    /// record changes no balance and records no rootnet message.
+    fn apply_erc_records<D: db::DatabaseCore>(
+        &self,
+        db: &D,
+        wtxn: &mut RwTxn,
+        block_height: u64,
+        block_hash: bitcoin::BlockHash,
+        txid: Txid,
+    ) -> Result<(), IpcLibError> {
+        let source_subnet_id = self.subnet_id;
+        let zero = alloy_primitives::Address::ZERO;
+
+        let all_subnets = if self.token_registrations.is_empty() {
+            vec![]
+        } else {
+            db.get_all_subnets_txn(wtxn)?
+        };
+        for etr in &self.token_registrations {
+            let token = etr.home_token_address;
+            if token == zero
+                || etr.name.is_empty()
+                || etr.symbol.is_empty()
+                || etr.initial_supply > MAX_TOKEN_SUPPLY
+                || db.is_token_registered_txn(wtxn, source_subnet_id, token)?
+            {
+                warn!(
+                    "Registration of token ({source_subnet_id},{token}) rejected: zero address, \
+                     empty name or symbol, initial supply above 2^255 - 1, or already registered"
+                );
+                continue;
+            }
+            db.set_token_registered(wtxn, source_subnet_id, token)?;
+            db.set_token_balance(
+                wtxn,
+                source_subnet_id,
+                token,
+                source_subnet_id,
+                etr.initial_supply,
+            )?;
+            // Fan out to every subnet except the home subnet
+            for subnet in all_subnets.iter().filter(|s| s.id != source_subnet_id) {
+                let nonce = db.get_next_rootnet_msg_nonce_txn(wtxn, subnet.id)?;
+                let rootnet_msg = db::RootnetMessage::ErcRegistration {
+                    home_subnet_id: source_subnet_id,
+                    registration: etr.clone(),
+                    block_height,
+                    block_hash,
+                    nonce,
+                    txid,
+                };
+                db.add_rootnet_msg(wtxn, subnet.id, rootnet_msg)?;
+            }
+            debug!("Registered token ({source_subnet_id},{token})");
+        }
+
+        for ets in &self.token_supply_adjustments {
+            let token = ets.home_token_address;
+            let balance =
+                db.get_token_balance_txn(wtxn, source_subnet_id, token, source_subnet_id)?;
+            let (_, amount) = ets.delta.into_sign_and_abs();
+            let new_balance = if !db.is_token_registered_txn(wtxn, source_subnet_id, token)? {
+                None
+            } else if ets.delta.is_negative() {
+                balance.checked_sub(amount)
+            } else {
+                db.get_token_supply_txn(wtxn, source_subnet_id, token)?
+                    .checked_add(amount)
+                    .filter(|supply| *supply <= MAX_TOKEN_SUPPLY)
+                    .map(|_| balance + amount)
+            };
+            let Some(new_balance) = new_balance else {
+                warn!(
+                    "Supply adjustment {} of token ({source_subnet_id},{token}) rejected: no \
+                     registration record, a burn above the home balance {balance} or a mint above \
+                     a supply of 2^255 - 1",
+                    ets.delta
+                );
+                continue;
+            };
+            db.set_token_balance(wtxn, source_subnet_id, token, source_subnet_id, new_balance)?;
+        }
+
+        for etx in &self.token_transfers {
+            if etx.home_token_address == zero || etx.recipient == zero || etx.amount.is_zero() {
+                warn!("ERC transfer {etx:?} rejected: zero token address, recipient or amount");
+                continue;
+            }
+            if !receives_transfers(db, wtxn, etx.destination_subnet_id)? {
+                debug!(
+                    "Destination subnet {} is not active: ERC transfer of {} skipped, the \
+                     amount stays with subnet {}",
+                    etx.destination_subnet_id, etx.amount, source_subnet_id
+                );
+                continue;
+            }
+            let src_balance = db.get_token_balance_txn(
+                wtxn,
+                etx.home_subnet_id,
+                etx.home_token_address,
+                source_subnet_id,
+            )?;
+            let Some(new_src) = src_balance.checked_sub(etx.amount) else {
+                warn!(
+                    "ERC transfer {etx:?} rejected: subnet {source_subnet_id} holds {src_balance}"
+                );
+                continue;
+            };
+            db.set_token_balance(
+                wtxn,
+                etx.home_subnet_id,
+                etx.home_token_address,
+                source_subnet_id,
+                new_src,
+            )?;
+            let dst_balance = db.get_token_balance_txn(
+                wtxn,
+                etx.home_subnet_id,
+                etx.home_token_address,
+                etx.destination_subnet_id,
+            )?;
+            let new_dst = dst_balance.checked_add(etx.amount).ok_or_else(|| {
+                IpcValidateError::InvalidMsg(format!(
+                    "Balance overflow crediting subnet {} with {etx:?}",
+                    etx.destination_subnet_id
+                ))
+            })?;
+            db.set_token_balance(
+                wtxn,
+                etx.home_subnet_id,
+                etx.home_token_address,
+                etx.destination_subnet_id,
+                new_dst,
+            )?;
+
+            let nonce = db.get_next_rootnet_msg_nonce_txn(wtxn, etx.destination_subnet_id)?;
+            let rootnet_msg = db::RootnetMessage::ErcTransfer {
+                msg: etx.clone(),
+                block_height,
+                block_hash,
+                nonce,
+                txid,
+            };
+            db.add_rootnet_msg(wtxn, etx.destination_subnet_id, rootnet_msg)?;
+            debug!(
+                "Stored ERC transfer for subnet {}, token: {}, recipient: {}",
+                etx.destination_subnet_id, etx.home_token_address, etx.recipient
+            );
+        }
+        Ok(())
+    }
 }
+
+/// 2^255 − 1, the largest total supply of an ERC20 token.
+const MAX_TOKEN_SUPPLY: U256 = U256::from_limbs([u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 1]);
 
 pub struct CheckedSlashEntry {
     pub record: db::UeCollateral,
@@ -3784,7 +3537,33 @@ fn receives_transfers<D: db::DatabaseCore>(
 ) -> Result<bool, IpcLibError> {
     Ok(db
         .get_subnet_state_txn(txn, subnet_id)?
-        .is_some_and(|subnet| subnet.is_activated()))
+        .is_some_and(|subnet| subnet.receives_transfers()))
+}
+
+/// Whether the transfers of a destination are credited: the destination is active or to be
+/// killed, and its transfer output, of at least the dust limit, pays the multisig of its current
+/// configuration or of the previous one.
+fn credits_output<D: db::DatabaseCore>(
+    db: &D,
+    txn: &RoTxn,
+    subnet_id: SubnetId,
+    output: &bitcoin::TxOut,
+) -> Result<bool, IpcLibError> {
+    let Some(destination) = db.get_subnet_state_txn(txn, subnet_id)? else {
+        return Ok(false);
+    };
+    if !destination.receives_transfers() || output.value < output.script_pubkey.minimal_non_dust() {
+        return Ok(false);
+    }
+    // Accept the previous configuration without enforcing the delayed-arrival window.
+    let previous = match destination.committee_number.checked_sub(1) {
+        Some(number) => db.get_committee_txn(txn, subnet_id, number)?,
+        None => None,
+    };
+    let pays = |committee: &db::SubnetCommittee| {
+        committee.address_checked().script_pubkey() == output.script_pubkey
+    };
+    Ok(pays(&destination.committee) || previous.as_ref().is_some_and(pays))
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

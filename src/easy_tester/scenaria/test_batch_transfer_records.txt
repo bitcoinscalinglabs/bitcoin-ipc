@@ -1,0 +1,246 @@
+# Test the records of a batch-transfer transaction: a rejected record changes nothing, the rest applies
+#
+# Scenario:
+# - Two subnets (subnet1, subnet2) with 4 validators each
+# - ERC20 transfer to the zero recipient is rejected, a valid one in the same transaction applies
+# - ERC20 transfer to an unknown subnet changes nothing, whatever its position among the records
+# - Registration of a token with a registration record is rejected
+# - Registration above 2^255 - 1 is rejected, mint above the bound is rejected
+# - Native transfer to the zero address is credited
+
+setup
+validator1
+validator2
+validator3
+validator4
+subnet1
+whitelist validator1 validator2 validator3 validator4
+min 4
+subnet2
+whitelist validator1 validator2 validator3 validator4
+min 4
+
+scenario
+
+block 102
+create subnet1
+create subnet2
+
+block 103
+join subnet1 validator1 100_000_000
+join subnet1 validator2 100_000_000
+join subnet1 validator3 100_000_000
+join subnet1 validator4 100_000_000
+
+join subnet2 validator1 100_000_000
+join subnet2 validator2 100_000_000
+join subnet2 validator3 100_000_000
+join subnet2 validator4 100_000_000
+
+# The first checkpoint of subnet2 activates it: a subnet receives transfers from its activation on
+block 105
+checkpoint subnet2
+
+# ──────────────────────────────────────────────────
+# Test 1: Registrations
+# ──────────────────────────────────────────────────
+
+block 110
+register_token subnet1 TokenA TKA 1_000
+checkpoint subnet1
+
+block 111
+
+read rootnet_msgs subnet2
+expect result.count = 1
+expect result.0.kind = erc_registration
+
+# ──────────────────────────────────────────────────
+# Test 2: One batch-transfer transaction with a valid ERC20 transfer, an ERC20 transfer to the
+# zero recipient and a native transfer. The valid ERC20 transfer moves, the one to the zero
+# recipient changes nothing, the native transfer gives a fund message.
+# ──────────────────────────────────────────────────
+
+erc_transfer subnet1 subnet2 TokenA 10
+erc_transfer subnet1 subnet2 TokenA 20 0x0000000000000000000000000000000000000000
+transfer subnet1 subnet2 0x0000000000000000000000000000000000000001 100_000
+checkpoint subnet1
+
+block 112
+
+read token_balance subnet1 TokenA
+expect result.balance = 990
+
+read token_balance subnet2 TokenA
+expect result.balance = 10
+
+# registration, fund message, ERC20 transfer
+read rootnet_msgs subnet2
+expect result.count = 3
+expect result.1.kind = fund
+expect result.1.amount = 100_000
+expect result.2.kind = erc_transfer
+expect result.2.amount = 10
+
+# ──────────────────────────────────────────────────
+# Test 3: ERC20 transfer to an unknown subnet changes nothing
+# subnet1 holds 100 of TokenB. A transfer of 100 to an unknown subnet, then a transfer of 1
+# to subnet2: the transfer to subnet2 applies. Then the order is reversed.
+# ──────────────────────────────────────────────────
+
+block 113
+register_token subnet1 TokenB TKB 100
+checkpoint subnet1
+
+block 114
+
+erc_transfer subnet1 /b4/t410fqx7fln6liqpu64kn4p6wbrtybm4tjf2olpabzna TokenB 100
+erc_transfer subnet1 subnet2 TokenB 1
+checkpoint subnet1
+
+block 115
+
+read token_balance subnet1 TokenB
+expect result.balance = 99
+
+read token_balance subnet2 TokenB
+expect result.balance = 1
+
+# registration, fund message, ERC20 transfer, registration, ERC20 transfer
+read rootnet_msgs subnet2
+expect result.count = 5
+expect result.4.kind = erc_transfer
+expect result.4.amount = 1
+
+erc_transfer subnet1 subnet2 TokenB 1
+erc_transfer subnet1 /b4/t410fqx7fln6liqpu64kn4p6wbrtybm4tjf2olpabzna TokenB 100
+checkpoint subnet1
+
+block 116
+
+read token_balance subnet1 TokenB
+expect result.balance = 98
+
+read token_balance subnet2 TokenB
+expect result.balance = 2
+
+read rootnet_msgs subnet2
+expect result.count = 6
+expect result.5.kind = erc_transfer
+expect result.5.amount = 1
+
+# ──────────────────────────────────────────────────
+# Test 4: Registration of a token whose supply has been transferred away
+# The token has a registration record, so the second registration is rejected: the balance on
+# the home subnet stays 0 and no second registration message is recorded.
+# ──────────────────────────────────────────────────
+
+block 117
+register_token subnet1 TokenC TKC 50
+checkpoint subnet1
+
+block 118
+erc_transfer subnet1 subnet2 TokenC 50
+checkpoint subnet1
+
+block 119
+
+read token_balance subnet1 TokenC
+expect result.balance = 0
+
+read token_balance subnet2 TokenC
+expect result.balance = 50
+
+# registration and ERC20 transfer of TokenC: 6 + 2
+read rootnet_msgs subnet2
+expect result.count = 8
+
+register_token subnet1 TokenC TKC 50
+checkpoint subnet1
+
+block 120
+
+read token_balance subnet1 TokenC
+expect result.balance = 0
+
+read rootnet_msgs subnet2
+expect result.count = 8
+
+# ──────────────────────────────────────────────────
+# Test 5: Registration above 2^255 - 1 and mint above the bound
+# A registration of 2^255 is rejected, the valid registration in the same checkpoint applies.
+# A mint that brings the sum of the balances to 2^255 - 1 is accepted, a further mint of 1 is
+# rejected.
+# ──────────────────────────────────────────────────
+
+block 121
+register_token subnet1 HugeToken HGT 57896044618658097711785492504343953926634992332820282019728792003956564819968
+register_token subnet1 TokenD TKD 7
+checkpoint subnet1
+
+block 122
+
+read token_balance subnet1 TokenD
+expect result.balance = 7
+
+read token_balance subnet1 HugeToken
+expect result.balance = 0
+
+# only the registration of TokenD
+read rootnet_msgs subnet2
+expect result.count = 9
+expect result.8.kind = erc_registration
+expect result.8.tokenName = TokenD
+
+register_token subnet1 TokenE TKE 1
+checkpoint subnet1
+
+block 123
+mint_token subnet1 TokenE 57896044618658097711785492504343953926634992332820282019728792003956564819966
+checkpoint subnet1
+
+block 124
+
+read token_balance subnet1 TokenE
+expect result.balance = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+
+mint_token subnet1 TokenE 1
+checkpoint subnet1
+
+block 125
+
+read token_balance subnet1 TokenE
+expect result.balance = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+
+# ──────────────────────────────────────────────────
+# Test 6: Native transfer to the zero address is credited
+# ──────────────────────────────────────────────────
+
+transfer subnet1 subnet2 0x0000000000000000000000000000000000000000 100_000
+checkpoint subnet1
+
+block 126
+
+# 9 messages up to TokenD, the registration of TokenE, then the fund message
+read rootnet_msgs subnet2
+expect result.count = 11
+expect result.10.kind = fund
+expect result.10.amount = 100_000
+
+# ──────────────────────────────────────────────────
+# Test 7: Supply adjustment of a token without a registration record
+# HugeToken has no registration record (Test 5): its mint is rejected, the mint of TokenD in the
+# same checkpoint applies.
+# ──────────────────────────────────────────────────
+
+mint_token subnet1 HugeToken 10
+mint_token subnet1 TokenD 3
+checkpoint subnet1
+
+block 127
+
+read token_balance subnet1 HugeToken
+expect result.balance = 0
+
+read token_balance subnet1 TokenD
+expect result.balance = 10

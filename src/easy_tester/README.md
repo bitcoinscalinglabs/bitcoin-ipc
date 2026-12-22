@@ -88,7 +88,8 @@ minimum deposit 330 sat).
 | `register_token <subnet> <name> <symbol> <initial_supply>` | Queue an ERC20 token registration (ETR). Decimals are fixed at 18. |
 | `mint_token <subnet> <token> <amount>` | Queue a supply increase (ETS). |
 | `burn_token <subnet> <token> <amount>` | Queue a supply decrease (ETS). |
-| `erc_transfer <src_subnet> <dst_subnet> <token> <amount>` | Queue a cross-subnet ERC20 transfer (ETX). |
+| `erc_transfer <src_subnet> <dst_subnet> <token> <amount> [<recipient>]` | Queue a cross-subnet ERC20 transfer (ETX). `<dst_subnet>` is a subnet name or a literal subnet id (a subnet that does not exist). `<recipient>` is an address, e.g. the zero address; by default a random one. |
+| `transfer <src_subnet> <dst_subnet> <recipient> <amount_sats>` | Queue a native transfer for the next `checkpoint` of `<src_subnet>`; the destination is credited with a fund rootnet message (`kind = fund`). Db tester only. |
 | `wait <seconds>` | Pause execution for a fixed duration. |
 | `deposit <subnet> <validator> <amount_sats> [@other-output]` | Deposit BTC into the subnet for the validator's subnet address (`fundsubnet`). `@other-output` (monitor tester): the deposit transaction is built with the library and the tester's wallet, output 1 paying the wallet's own address. The db tester ignores deposits. |
 | `read rootnet_msgs <subnet>` | Read rootnet messages for the subnet (from all Bitcoin blocks). |
@@ -114,6 +115,7 @@ The monitor tester reads `validators`, `ue_collaterals`, `withdrawals` and `subn
 |-----------|----------------|
 | `test_erc_*.txt`, `test_reveal_shapes_batch.txt`, `test_reveal_shapes_create.txt`, `test_rewards.txt` | `testers/db.txt` or `testers/monitor.txt` |
 | `test_ue_exit.txt`, `test_epoch_zero_deposit_release.txt`, `test_deposit_output_1.txt`, `test_ue_collateral_spent_before_reveal.txt`, `test_validator_key_per_subnet.txt` | `testers/monitor-ue.txt` only (the db tester's `deposit` does nothing, `unstake-ue` and `@collateral-spent` spend real outputs, and the provider commands need providers) |
+| `test_batch_transfer_records.txt` | `testers/db.txt` only (uses `transfer`) |
 | `test_multisig_join_stake_unstake.txt` | `testers/db-ue.txt` only (collaterals above the regtest supply) |
 | every other `test_*.txt` except `test_fendermint_transfers.txt` | `testers/db-ue.txt` or `testers/monitor-ue.txt` |
 

@@ -177,6 +177,7 @@ impl FendermintTester {
                 | ScenarioCommand::UnstakeUe { .. }
                 | ScenarioCommand::ImportKey { .. }
                 | ScenarioCommand::Restart { .. }
+                | ScenarioCommand::Transfer { .. }
                 | ScenarioCommand::Presign { .. } => {
                     return Err(annotate(EasyTesterError::runtime(
                         "create/join/stake/unstake not supported by FendermintTester",
@@ -236,6 +237,7 @@ impl FendermintTester {
                     dst_actor,
                     token_name,
                     amount,
+                    ..
                 } => {
                     let src_a = src_actor.ok_or_else(|| {
                         annotate(EasyTesterError::runtime(

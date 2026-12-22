@@ -153,8 +153,8 @@ expect result.count = 4
 
 # ──────────────────────────────────────────────────
 # Test 5: Duplicate token registration (same homeSubnet + homeToken)
-# validate_erc_batch_data rejects re-registration (existing balance > 0).
-# The entire batch is dropped — no new rootnet messages delivered.
+# The monitor rejects the registration record of a token that already has one:
+# no new rootnet message.
 # ──────────────────────────────────────────────────
 
 block 120
@@ -164,7 +164,7 @@ checkpoint subnet1
 
 block 123
 
-# Batch rejected — counts unchanged
+# Registration rejected — counts unchanged
 read rootnet_msgs subnet2
 expect result.count = 4
 
@@ -173,15 +173,15 @@ expect result.count = 3
 
 # ──────────────────────────────────────────────────
 # Test 6 (edge): Full 256-bit arithmetic
-# Register BigToken with U256::MAX initial supply on subnet1.
-# Transfer U256::MAX to subnet2, then subnet2 forwards U256::MAX/2 to subnet3.
-# U256::MAX   = 115792089237316195423570985008687907853269984665640564039457584007913129639935
-# U256::MAX/2 = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+# Register BigToken with the largest initial supply, 2^255 - 1, on subnet1.
+# Transfer all of it to subnet2, then subnet2 forwards 2^254 - 1 to subnet3.
+# 2^255 - 1 = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+# 2^254 - 1 = 28948022309329048855892746252171976963317496166410141009864396001978282409983
 # ──────────────────────────────────────────────────
 
 block 130
 
-register_token subnet1 BigToken BTK 115792089237316195423570985008687907853269984665640564039457584007913129639935
+register_token subnet1 BigToken BTK 57896044618658097711785492504343953926634992332820282019728792003956564819967
 checkpoint subnet1
 
 block 131
@@ -198,7 +198,7 @@ expect result.3.kind = erc_registration
 expect result.3.tokenName = BigToken
 
 # Transfer U256::MAX — subnet1 sends its entire BigToken balance to subnet2
-erc_transfer subnet1 subnet2 BigToken 115792089237316195423570985008687907853269984665640564039457584007913129639935
+erc_transfer subnet1 subnet2 BigToken 57896044618658097711785492504343953926634992332820282019728792003956564819967
 checkpoint subnet1
 
 block 132
@@ -206,10 +206,10 @@ block 132
 read rootnet_msgs subnet2
 expect result.count = 6
 expect result.5.kind = erc_transfer
-expect result.5.amount = 115792089237316195423570985008687907853269984665640564039457584007913129639935
+expect result.5.amount = 57896044618658097711785492504343953926634992332820282019728792003956564819967
 
 # subnet2 forwards half (U256::MAX/2) to subnet3
-erc_transfer subnet2 subnet3 BigToken 57896044618658097711785492504343953926634992332820282019728792003956564819967
+erc_transfer subnet2 subnet3 BigToken 28948022309329048855892746252171976963317496166410141009864396001978282409983
 checkpoint subnet2
 
 block 133
@@ -217,11 +217,11 @@ block 133
 read rootnet_msgs subnet3
 expect result.count = 5
 expect result.4.kind = erc_transfer
-expect result.4.amount = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+expect result.4.amount = 28948022309329048855892746252171976963317496166410141009864396001978282409983
 
 # ──────────────────────────────────────────────────
 # Test 7: Zero-amount transfer is rejected
-# The entire batch is invalid — no balance change, no rootnet message.
+# The monitor rejects the record: no balance change, no rootnet message.
 # ──────────────────────────────────────────────────
 
 block 140
@@ -231,6 +231,6 @@ checkpoint subnet1
 
 block 141
 
-# Batch rejected — count unchanged
+# Transfer rejected — count unchanged
 read rootnet_msgs subnet2
 expect result.count = 6

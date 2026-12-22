@@ -563,36 +563,132 @@ fn a_batch_whose_sums_exceed_the_checkpoint_outputs_is_rejected() {
 }
 
 #[test]
-fn a_batch_whose_output_pays_another_multisig_is_rejected() {
+fn a_group_whose_output_pays_another_multisig_is_not_credited() {
     set_test_fvm_network();
     let db = test_utils::create_test_db();
     let source = test_utils::generate_subnet(3);
     let a = test_utils::generate_subnet(2);
+    let b = test_utils::generate_subnet(2);
     let other = test_utils::generate_subnet(2);
-    save_subnets(&db, &[&source, &a, &other]);
+    save_subnets(&db, &[&source, &a, &b, &other]);
 
     // The data names a, the output pays the multisig of another subnet
     let msg = checkpoint_msg(
         &source,
         1,
         vec![],
-        vec![transfer_paying(&a, 1_000, &other.committee)],
+        vec![
+            transfer_paying(&a, 1_000, &other.committee),
+            transfer(&b, 2_000),
+        ],
     );
-    let tx = checkpoint_tx(&msg, &source);
-    record_checkpoint(&db, &msg, &tx);
-    rejected(
-        process_batch(&db, &reveal_of(&msg, &tx), 0),
-        "does not pay its multisig",
-    );
+    process_checkpoint(&db, &source, &msg);
     assert!(credited(&db, &a).is_empty());
     assert!(credited(&db, &other).is_empty());
+    assert_eq!(credited(&db, &b), vec![2_000]);
+}
 
-    // An unknown destination has no multisig to pay
+#[test]
+fn a_group_to_an_unknown_destination_is_not_credited() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let b = test_utils::generate_subnet(2);
     let unknown = test_utils::generate_subnet(2);
-    let msg = checkpoint_msg(&source, 2, vec![], vec![transfer(&unknown, 1_000)]);
-    let tx = checkpoint_tx(&msg, &source);
-    record_checkpoint(&db, &msg, &tx);
-    rejected(process_batch(&db, &reveal_of(&msg, &tx), 0), "not found");
+    save_subnets(&db, &[&source, &b]);
+
+    let msg = checkpoint_msg(
+        &source,
+        1,
+        vec![],
+        vec![transfer(&unknown, 1_000), transfer(&b, 2_000)],
+    );
+    process_checkpoint(&db, &source, &msg);
+    assert!(credited(&db, &unknown).is_empty());
+    assert_eq!(credited(&db, &b), vec![2_000]);
+}
+
+#[test]
+fn a_group_to_a_killed_destination_is_not_credited() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let b = test_utils::generate_subnet(2);
+    let mut killed = test_utils::generate_subnet(2);
+    killed.killed = db::SubnetKillState::Killed { parent_height: 100 };
+    save_subnets(&db, &[&source, &b, &killed]);
+
+    let msg = checkpoint_msg(
+        &source,
+        1,
+        vec![],
+        vec![transfer(&killed, 1_000), transfer(&b, 2_000)],
+    );
+    process_checkpoint(&db, &source, &msg);
+    assert!(credited(&db, &killed).is_empty());
+    assert_eq!(credited(&db, &b), vec![2_000]);
+}
+
+#[test]
+fn a_group_to_a_destination_to_be_killed_is_credited() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let mut dying = test_utils::generate_subnet(2);
+    dying.killed = db::SubnetKillState::ToBeKilled;
+    save_subnets(&db, &[&source, &dying]);
+
+    let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dying, 1_000)]);
+    process_checkpoint(&db, &source, &msg);
+    assert_eq!(credited(&db, &dying), vec![1_000]);
+}
+
+#[test]
+fn a_group_below_the_dust_limit_is_not_credited() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let a = test_utils::generate_subnet(2);
+    let b = test_utils::generate_subnet(2);
+    save_subnets(&db, &[&source, &a, &b]);
+
+    let msg = checkpoint_msg(
+        &source,
+        1,
+        vec![],
+        vec![transfer(&a, 300), transfer(&b, 2_000)],
+    );
+    process_checkpoint(&db, &source, &msg);
+    assert!(credited(&db, &a).is_empty());
+    assert_eq!(credited(&db, &b), vec![2_000]);
+}
+
+#[test]
+fn a_group_of_exactly_the_dust_limit_is_credited() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let a = test_utils::generate_subnet(2);
+    save_subnets(&db, &[&source, &a]);
+
+    let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&a, 330)]);
+    process_checkpoint(&db, &source, &msg);
+    assert_eq!(credited(&db, &a), vec![330]);
+}
+
+#[test]
+fn a_transfer_to_the_zero_recipient_is_credited() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let a = test_utils::generate_subnet(2);
+    save_subnets(&db, &[&source, &a]);
+
+    let mut to_zero = transfer(&a, 1_000);
+    to_zero.subnet_user_address = alloy_primitives::Address::ZERO;
+    let msg = checkpoint_msg(&source, 1, vec![], vec![to_zero]);
+    process_checkpoint(&db, &source, &msg);
+    assert_eq!(credited(&db, &a), vec![1_000]);
 }
 
 #[test]
@@ -3990,138 +4086,6 @@ fn test_mixed_checkpoint_markers() {
 }
 
 #[test]
-fn test_batch_transfer_validate_rejects_empty_token_name() {
-    let mut etr = test_utils::create_rand_erc_token_registration();
-    etr.name = "".to_string();
-
-    let batch_msg = IpcBatchTransferMsg {
-        subnet_id: SubnetId::default(),
-        checkpoint_txid: test_utils::create_rand_txid(),
-        checkpoint_vout: 0,
-        transfers: vec![],
-        token_registrations: vec![etr],
-        token_supply_adjustments: vec![],
-        token_transfers: vec![],
-        slash_signatures: vec![],
-    };
-
-    let result = batch_msg.validate();
-    assert!(result.is_err());
-    assert!(format!("{:?}", result.unwrap_err()).contains("name must not be empty"));
-}
-
-#[test]
-fn test_batch_transfer_validate_rejects_empty_token_symbol() {
-    let mut etr = test_utils::create_rand_erc_token_registration();
-    etr.symbol = "".to_string();
-
-    let batch_msg = IpcBatchTransferMsg {
-        subnet_id: SubnetId::default(),
-        checkpoint_txid: test_utils::create_rand_txid(),
-        checkpoint_vout: 0,
-        transfers: vec![],
-        token_registrations: vec![etr],
-        token_supply_adjustments: vec![],
-        token_transfers: vec![],
-        slash_signatures: vec![],
-    };
-
-    let result = batch_msg.validate();
-    assert!(result.is_err());
-    assert!(format!("{:?}", result.unwrap_err()).contains("symbol must not be empty"));
-}
-
-#[test]
-fn test_batch_transfer_validate_rejects_zero_token_address_etr() {
-    let mut etr = test_utils::create_rand_erc_token_registration();
-    etr.home_token_address = alloy_primitives::Address::ZERO;
-
-    let batch_msg = IpcBatchTransferMsg {
-        subnet_id: SubnetId::default(),
-        checkpoint_txid: test_utils::create_rand_txid(),
-        checkpoint_vout: 0,
-        transfers: vec![],
-        token_registrations: vec![etr],
-        token_supply_adjustments: vec![],
-        token_transfers: vec![],
-        slash_signatures: vec![],
-    };
-
-    let result = batch_msg.validate();
-    assert!(result.is_err());
-    assert!(format!("{:?}", result.unwrap_err()).contains("Token address must not be zero"));
-}
-
-#[test]
-fn test_batch_transfer_validate_rejects_zero_token_address_etx() {
-    let subnet_state = test_utils::generate_subnet(4);
-    let destination_subnet = test_utils::generate_subnet(4);
-    let mut etx = test_utils::create_rand_erc_transfer(subnet_state.id, destination_subnet.id);
-    etx.home_token_address = alloy_primitives::Address::ZERO;
-
-    let batch_msg = IpcBatchTransferMsg {
-        subnet_id: SubnetId::default(),
-        checkpoint_txid: test_utils::create_rand_txid(),
-        checkpoint_vout: 0,
-        transfers: vec![],
-        token_registrations: vec![],
-        token_supply_adjustments: vec![],
-        token_transfers: vec![etx],
-        slash_signatures: vec![],
-    };
-
-    let result = batch_msg.validate();
-    assert!(result.is_err());
-    assert!(format!("{:?}", result.unwrap_err()).contains("token address must not be zero"));
-}
-
-#[test]
-fn test_batch_transfer_validate_rejects_zero_recipient_etx() {
-    let subnet_state = test_utils::generate_subnet(4);
-    let destination_subnet = test_utils::generate_subnet(4);
-    let mut etx = test_utils::create_rand_erc_transfer(subnet_state.id, destination_subnet.id);
-    etx.recipient = alloy_primitives::Address::ZERO;
-
-    let batch_msg = IpcBatchTransferMsg {
-        subnet_id: SubnetId::default(),
-        checkpoint_txid: test_utils::create_rand_txid(),
-        checkpoint_vout: 0,
-        transfers: vec![],
-        token_registrations: vec![],
-        token_supply_adjustments: vec![],
-        token_transfers: vec![etx],
-        slash_signatures: vec![],
-    };
-
-    let result = batch_msg.validate();
-    assert!(result.is_err());
-    assert!(format!("{:?}", result.unwrap_err()).contains("recipient must not be zero"));
-}
-
-#[test]
-fn test_batch_transfer_validate_rejects_zero_amount_etx() {
-    let subnet_state = test_utils::generate_subnet(4);
-    let destination_subnet = test_utils::generate_subnet(4);
-    let mut etx = test_utils::create_rand_erc_transfer(subnet_state.id, destination_subnet.id);
-    etx.amount = U256::ZERO;
-
-    let batch_msg = IpcBatchTransferMsg {
-        subnet_id: SubnetId::default(),
-        checkpoint_txid: test_utils::create_rand_txid(),
-        checkpoint_vout: 0,
-        transfers: vec![],
-        token_registrations: vec![],
-        token_supply_adjustments: vec![],
-        token_transfers: vec![etx],
-        slash_signatures: vec![],
-    };
-
-    let result = batch_msg.validate();
-    assert!(result.is_err());
-    assert!(format!("{:?}", result.unwrap_err()).contains("amount must be greater than zero"));
-}
-
-#[test]
 fn test_multiple_erc_transfers_to_different_subnets_roundtrip() {
     let subnet_state = test_utils::generate_subnet(4);
     let dest1 = test_utils::generate_subnet(4);
@@ -4396,21 +4360,6 @@ fn test_mixed_native_and_erc_checkpoint_output_structure() {
     );
 }
 
-/// Seed a fresh DB with a single token balance entry.
-fn db_with_balance(
-    home_subnet: SubnetId,
-    token: alloy_primitives::Address,
-    holder: SubnetId,
-    balance: U256,
-) -> crate::db::HeedDb {
-    let db = test_utils::create_test_db();
-    let mut wtxn = db.write_txn().unwrap();
-    db.set_token_balance(&mut wtxn, home_subnet, token, holder, balance)
-        .unwrap();
-    wtxn.commit().unwrap();
-    db
-}
-
 fn etr(token: alloy_primitives::Address, initial_supply: u64) -> IpcErcTokenRegistration {
     IpcErcTokenRegistration {
         home_token_address: token,
@@ -4450,300 +4399,717 @@ fn etx(
     }
 }
 
-// ── happy paths ─────────────────────────────────────────────────────────
+/// 2^255 - 1, the largest total supply of a token
+fn max_supply() -> U256 {
+    (U256::from(1u64) << 255) - U256::from(1u64)
+}
+
+/// Records the checkpoint `msg` of `source` and processes its batch transfer
+fn process_checkpoint(db: &db::HeedDb, source: &db::SubnetState, msg: &IpcCheckpointSubnetMsg) {
+    let tx = checkpoint_tx(msg, source);
+    record_checkpoint(db, msg, &tx);
+    process_batch(db, &reveal_of(msg, &tx), 0).unwrap();
+}
+
+/// Records a checkpoint of `source` at subnet height `height` that carries the ERC20 records,
+/// and processes its batch transfer
+fn process_erc_records(
+    db: &db::HeedDb,
+    source: &db::SubnetState,
+    height: u64,
+    registrations: Vec<IpcErcTokenRegistration>,
+    adjustments: Vec<IpcErcSupplyAdjustment>,
+    transfers: Vec<IpcCrossSubnetErcTransfer>,
+) {
+    let mut msg = checkpoint_msg(source, height, vec![], vec![]);
+    msg.token_registrations = registrations;
+    msg.token_supply_adjustments = adjustments;
+    msg.token_transfers = transfers;
+    process_checkpoint(db, source, &msg);
+}
+
+fn set_balance(
+    db: &db::HeedDb,
+    home: &db::SubnetState,
+    token: alloy_primitives::Address,
+    holder: &db::SubnetState,
+    balance: u64,
+) {
+    let mut wtxn = db.write_txn().unwrap();
+    db.set_token_balance(&mut wtxn, home.id, token, holder.id, U256::from(balance))
+        .unwrap();
+    wtxn.commit().unwrap();
+}
+
+fn balance(
+    db: &db::HeedDb,
+    home: &db::SubnetState,
+    token: alloy_primitives::Address,
+    holder: &db::SubnetState,
+) -> U256 {
+    db.get_token_balance(home.id, token, holder.id).unwrap()
+}
+
+/// The kinds of the rootnet messages of `subnet`, in order
+fn rootnet_kinds(db: &db::HeedDb, subnet: &db::SubnetState) -> Vec<&'static str> {
+    db.get_all_rootnet_msgs(subnet.id)
+        .unwrap()
+        .iter()
+        .map(|m| match m {
+            db::RootnetMessage::FundSubnet { .. } => "fund",
+            db::RootnetMessage::ErcRegistration { .. } => "registration",
+            db::RootnetMessage::ErcTransfer { .. } => "transfer",
+        })
+        .collect()
+}
 
 #[test]
-fn test_empty_batch_ok() {
+fn a_new_registration_sets_the_home_balance_and_reaches_the_other_subnets() {
+    set_test_fvm_network();
     let db = test_utils::create_test_db();
-    let source = test_utils::generate_subnet_id();
-    assert!(validate_erc_batch_data(source, &[], &[], &[], &db, &db.read_txn().unwrap()).is_ok());
+    let source = test_utils::generate_subnet(3);
+    let other = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &other]);
+    let token = test_utils::create_rand_eth_addr();
+
+    process_erc_records(&db, &source, 1, vec![etr(token, 1_000_000)], vec![], vec![]);
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(1_000_000));
+    assert_eq!(rootnet_kinds(&db, &other), vec!["registration"]);
+    assert!(rootnet_kinds(&db, &source).is_empty());
 }
 
 #[test]
-fn test_new_registration_ok() {
+fn a_mint_adds_to_the_home_balance() {
+    set_test_fvm_network();
     let db = test_utils::create_test_db();
-    let source = test_utils::generate_subnet_id();
+    let source = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source]);
     let token = test_utils::create_rand_eth_addr();
-    assert!(validate_erc_batch_data(
-        source,
-        &[etr(token, 1_000_000)],
-        &[],
-        &[],
+
+    process_erc_records(
         &db,
-        &db.read_txn().unwrap()
-    )
-    .is_ok());
+        &source,
+        1,
+        vec![etr(token, 1_000)],
+        vec![ets_mint(token, 500)],
+        vec![],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(1_500));
 }
 
 #[test]
-fn test_mint_ok() {
-    // Minting always succeeds (increases balance); DB balance starts at 0.
+fn a_burn_within_the_home_balance_is_applied() {
+    set_test_fvm_network();
     let db = test_utils::create_test_db();
-    let source = test_utils::generate_subnet_id();
+    let source = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source]);
     let token = test_utils::create_rand_eth_addr();
-    assert!(validate_erc_batch_data(
-        source,
-        &[],
-        &[ets_mint(token, 500)],
-        &[],
+
+    process_erc_records(
         &db,
-        &db.read_txn().unwrap()
-    )
-    .is_ok());
+        &source,
+        1,
+        vec![etr(token, 1_000)],
+        vec![ets_burn(token, 500)],
+        vec![],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(500));
 }
 
 #[test]
-fn test_burn_within_balance_ok() {
-    let source = test_utils::generate_subnet_id();
-    let token = test_utils::create_rand_eth_addr();
-    let db = db_with_balance(source, token, source, U256::from(1000u64));
-    assert!(validate_erc_batch_data(
-        source,
-        &[],
-        &[ets_burn(token, 500)],
-        &[],
-        &db,
-        &db.read_txn().unwrap()
-    )
-    .is_ok());
-}
-
-#[test]
-fn test_transfer_within_balance_ok() {
-    let source = test_utils::generate_subnet_id();
-    let dest = test_utils::generate_subnet_id();
-    let token = test_utils::create_rand_eth_addr();
-    let db = db_with_balance(source, token, source, U256::from(1000u64));
-    assert!(validate_erc_batch_data(
-        source,
-        &[],
-        &[],
-        &[etx(source, token, 500, dest)],
-        &db,
-        &db.read_txn().unwrap()
-    )
-    .is_ok());
-}
-
-#[test]
-fn test_register_then_transfer_in_same_batch_ok() {
-    // Token registered with initial_supply=1000 and transferred 500 in the same checkpoint.
+fn an_erc_transfer_within_the_balance_is_applied() {
+    set_test_fvm_network();
     let db = test_utils::create_test_db();
-    let source = test_utils::generate_subnet_id();
-    let dest = test_utils::generate_subnet_id();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
     let token = test_utils::create_rand_eth_addr();
-    assert!(validate_erc_batch_data(
-        source,
-        &[etr(token, 1000)],
-        &[],
-        &[etx(source, token, 500, dest)],
+    set_balance(&db, &source, token, &source, 1_000);
+
+    process_erc_records(
         &db,
-        &db.read_txn().unwrap(),
-    )
-    .is_ok());
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![etx(source.id, token, 500, dest.id)],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(500));
+    assert_eq!(balance(&db, &source, token, &dest), U256::from(500));
+    assert_eq!(rootnet_kinds(&db, &dest), vec!["transfer"]);
 }
 
 #[test]
-fn test_mint_before_burn_order_in_batch_ok() {
-    // Even when the burn appears before the mint in the slice, mints are processed first.
-    // DB balance = 100, batch has burn 250 then mint 300.
-    // Expected: mint first → 400, then burn → 150. Should pass.
-    let source = test_utils::generate_subnet_id();
-    let token = test_utils::create_rand_eth_addr();
-    let db = db_with_balance(source, token, source, U256::from(100u64));
-    assert!(validate_erc_batch_data(
-        source,
-        &[],
-        &[ets_burn(token, 250), ets_mint(token, 300)],
-        &[],
-        &db,
-        &db.read_txn().unwrap(),
-    )
-    .is_ok());
-}
-
-#[test]
-fn test_foreign_token_transfer_ok() {
-    // Token's home subnet differs from the checkpoint submitter.
-    let home = test_utils::generate_subnet_id();
-    let source = test_utils::generate_subnet_id();
-    let dest = test_utils::generate_subnet_id();
-    let token = test_utils::create_rand_eth_addr();
-    // source_subnet holds 1000 of the foreign token
-    let db = db_with_balance(home, token, source, U256::from(1000u64));
-    assert!(validate_erc_batch_data(
-        source,
-        &[],
-        &[],
-        &[etx(home, token, 500, dest)],
-        &db,
-        &db.read_txn().unwrap()
-    )
-    .is_ok());
-}
-
-// ── error paths ─────────────────────────────────────────────────────────
-
-#[test]
-fn test_duplicate_registration_in_batch_err() {
+fn a_registration_and_an_erc_transfer_of_it_in_one_batch_are_applied() {
+    set_test_fvm_network();
     let db = test_utils::create_test_db();
-    let source = test_utils::generate_subnet_id();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
     let token = test_utils::create_rand_eth_addr();
-    let result = validate_erc_batch_data(
-        source,
-        &[etr(token, 1000), etr(token, 2000)],
-        &[],
-        &[],
+
+    process_erc_records(
         &db,
-        &db.read_txn().unwrap(),
+        &source,
+        1,
+        vec![etr(token, 1_000)],
+        vec![],
+        vec![etx(source.id, token, 500, dest.id)],
     );
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("registered more than once"),
-        "wrong error message"
-    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(500));
+    assert_eq!(balance(&db, &source, token, &dest), U256::from(500));
+    assert_eq!(rootnet_kinds(&db, &dest), vec!["registration", "transfer"]);
 }
 
 #[test]
-fn test_re_registration_of_existing_token_err() {
-    let source = test_utils::generate_subnet_id();
-    let token = test_utils::create_rand_eth_addr();
-    let db = db_with_balance(source, token, source, U256::from(500u64));
-    let result = validate_erc_batch_data(
-        source,
-        &[etr(token, 1_000_000)],
-        &[],
-        &[],
-        &db,
-        &db.read_txn().unwrap(),
-    );
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("already registered"),
-        "wrong error message"
-    );
-}
-
-#[test]
-fn test_burn_exceeds_balance_err() {
-    let source = test_utils::generate_subnet_id();
-    let token = test_utils::create_rand_eth_addr();
-    let db = db_with_balance(source, token, source, U256::from(100u64));
-    let result = validate_erc_batch_data(
-        source,
-        &[],
-        &[ets_burn(token, 200)],
-        &[],
-        &db,
-        &db.read_txn().unwrap(),
-    );
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Burn exceeds balance"),
-        "wrong error message"
-    );
-}
-
-#[test]
-fn test_transfer_exceeds_balance_err() {
-    let source = test_utils::generate_subnet_id();
-    let dest = test_utils::generate_subnet_id();
-    let token = test_utils::create_rand_eth_addr();
-    let db = db_with_balance(source, token, source, U256::from(100u64));
-    let result = validate_erc_batch_data(
-        source,
-        &[],
-        &[],
-        &[etx(source, token, 200, dest)],
-        &db,
-        &db.read_txn().unwrap(),
-    );
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Insufficient balance"),
-        "wrong error message"
-    );
-}
-
-#[test]
-fn test_register_then_over_transfer_err() {
-    // Register with initial_supply=100, transfer 200 — should fail.
+fn an_erc_transfer_of_a_foreign_token_moves_the_source_balance() {
+    set_test_fvm_network();
     let db = test_utils::create_test_db();
-    let source = test_utils::generate_subnet_id();
-    let dest = test_utils::generate_subnet_id();
+    let home = test_utils::generate_subnet(3);
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&home, &source, &dest]);
     let token = test_utils::create_rand_eth_addr();
-    let result = validate_erc_batch_data(
-        source,
-        &[etr(token, 100)],
-        &[],
-        &[etx(source, token, 200, dest)],
+    set_balance(&db, &home, token, &source, 1_000);
+
+    process_erc_records(
         &db,
-        &db.read_txn().unwrap(),
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![etx(home.id, token, 500, dest.id)],
     );
-    assert!(result.is_err());
+
+    assert_eq!(balance(&db, &home, token, &source), U256::from(500));
+    assert_eq!(balance(&db, &home, token, &dest), U256::from(500));
 }
 
 #[test]
-fn test_two_transfers_same_token_cumulative_check_err() {
-    // Balance = 300; two transfers of 200 each — second exceeds remaining balance.
-    let source = test_utils::generate_subnet_id();
-    let dest1 = test_utils::generate_subnet_id();
-    let dest2 = test_utils::generate_subnet_id();
+fn a_burn_before_a_mint_is_rejected_and_the_mint_applies() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source]);
     let token = test_utils::create_rand_eth_addr();
-    let db = db_with_balance(source, token, source, U256::from(300u64));
-    let result = validate_erc_batch_data(
-        source,
-        &[],
-        &[],
-        &[
-            etx(source, token, 200, dest1),
-            etx(source, token, 200, dest2),
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![etr(token, 100)],
+        vec![ets_burn(token, 250), ets_mint(token, 300)],
+        vec![],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(400));
+}
+
+#[test]
+fn a_registration_with_a_zero_token_address_is_rejected_and_the_others_apply() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let other = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &other]);
+    let token = test_utils::create_rand_eth_addr();
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![etr(alloy_primitives::Address::ZERO, 100), etr(token, 200)],
+        vec![],
+        vec![],
+    );
+
+    let zero = alloy_primitives::Address::ZERO;
+    assert_eq!(balance(&db, &source, zero, &source), U256::ZERO);
+    assert_eq!(balance(&db, &source, token, &source), U256::from(200));
+    assert_eq!(rootnet_kinds(&db, &other), vec!["registration"]);
+}
+
+#[test]
+fn a_registration_with_an_empty_name_is_rejected_and_the_others_apply() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let other = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &other]);
+    let (empty, token) = (
+        test_utils::create_rand_eth_addr(),
+        test_utils::create_rand_eth_addr(),
+    );
+    let mut nameless = etr(empty, 100);
+    nameless.name = String::new();
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![nameless, etr(token, 200)],
+        vec![],
+        vec![],
+    );
+
+    assert_eq!(balance(&db, &source, empty, &source), U256::ZERO);
+    assert_eq!(balance(&db, &source, token, &source), U256::from(200));
+    assert_eq!(rootnet_kinds(&db, &other), vec!["registration"]);
+}
+
+#[test]
+fn a_registration_with_an_empty_symbol_is_rejected_and_the_others_apply() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let other = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &other]);
+    let (empty, token) = (
+        test_utils::create_rand_eth_addr(),
+        test_utils::create_rand_eth_addr(),
+    );
+    let mut symbolless = etr(empty, 100);
+    symbolless.symbol = String::new();
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![symbolless, etr(token, 200)],
+        vec![],
+        vec![],
+    );
+
+    assert_eq!(balance(&db, &source, empty, &source), U256::ZERO);
+    assert_eq!(balance(&db, &source, token, &source), U256::from(200));
+    assert_eq!(rootnet_kinds(&db, &other), vec!["registration"]);
+}
+
+#[test]
+fn an_erc_transfer_with_a_zero_token_address_is_rejected_and_the_others_apply() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
+    let token = test_utils::create_rand_eth_addr();
+    let zero = alloy_primitives::Address::ZERO;
+    set_balance(&db, &source, zero, &source, 100);
+    set_balance(&db, &source, token, &source, 100);
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![
+            etx(source.id, zero, 10, dest.id),
+            etx(source.id, token, 10, dest.id),
         ],
-        &db,
-        &db.read_txn().unwrap(),
     );
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Insufficient balance"),
-        "wrong error message"
+
+    assert_eq!(balance(&db, &source, zero, &source), U256::from(100));
+    assert_eq!(balance(&db, &source, zero, &dest), U256::ZERO);
+    assert_eq!(balance(&db, &source, token, &dest), U256::from(10));
+    assert_eq!(rootnet_kinds(&db, &dest), vec!["transfer"]);
+}
+
+#[test]
+fn an_erc_transfer_to_the_zero_recipient_is_rejected_and_the_others_apply() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
+    let token = test_utils::create_rand_eth_addr();
+    set_balance(&db, &source, token, &source, 100);
+    let mut to_zero = etx(source.id, token, 40, dest.id);
+    to_zero.recipient = alloy_primitives::Address::ZERO;
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![to_zero, etx(source.id, token, 10, dest.id)],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(90));
+    assert_eq!(balance(&db, &source, token, &dest), U256::from(10));
+    assert_eq!(rootnet_kinds(&db, &dest), vec!["transfer"]);
+}
+
+#[test]
+fn an_erc_transfer_of_amount_zero_is_rejected_and_the_others_apply() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
+    let token = test_utils::create_rand_eth_addr();
+    set_balance(&db, &source, token, &source, 100);
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![
+            etx(source.id, token, 0, dest.id),
+            etx(source.id, token, 10, dest.id),
+        ],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(90));
+    assert_eq!(balance(&db, &source, token, &dest), U256::from(10));
+    assert_eq!(rootnet_kinds(&db, &dest), vec!["transfer"]);
+}
+
+#[test]
+fn a_second_registration_of_a_token_in_one_batch_is_rejected() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let other = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &other]);
+    let token = test_utils::create_rand_eth_addr();
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![etr(token, 1_000), etr(token, 2_000)],
+        vec![],
+        vec![],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(1_000));
+    assert_eq!(rootnet_kinds(&db, &other), vec!["registration"]);
+}
+
+#[test]
+fn a_registration_of_a_registered_token_in_a_later_checkpoint_is_rejected() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let other = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &other]);
+    let token = test_utils::create_rand_eth_addr();
+
+    process_erc_records(&db, &source, 1, vec![etr(token, 500)], vec![], vec![]);
+    process_erc_records(&db, &source, 2, vec![etr(token, 1_000_000)], vec![], vec![]);
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(500));
+    assert_eq!(rootnet_kinds(&db, &other), vec!["registration"]);
+}
+
+#[test]
+fn a_burn_above_the_home_balance_is_rejected() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source]);
+    let token = test_utils::create_rand_eth_addr();
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![etr(token, 100)],
+        vec![ets_burn(token, 200)],
+        vec![],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(100));
+}
+
+#[test]
+fn a_supply_adjustment_of_an_unregistered_token_is_rejected_and_the_others_apply() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
+    let unregistered = test_utils::create_rand_eth_addr();
+    let registered = test_utils::create_rand_eth_addr();
+    set_balance(&db, &source, unregistered, &source, 100);
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![etr(registered, 1_000)],
+        vec![
+            ets_mint(unregistered, 50),
+            ets_burn(unregistered, 30),
+            ets_mint(registered, 10),
+        ],
+        vec![etx(source.id, registered, 5, dest.id)],
+    );
+
+    assert_eq!(
+        balance(&db, &source, unregistered, &source),
+        U256::from(100)
+    );
+    assert_eq!(
+        balance(&db, &source, registered, &source),
+        U256::from(1_005)
+    );
+    assert_eq!(balance(&db, &source, registered, &dest), U256::from(5));
+}
+
+#[test]
+fn an_erc_transfer_above_the_source_balance_is_rejected() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
+    let token = test_utils::create_rand_eth_addr();
+    set_balance(&db, &source, token, &source, 100);
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![etx(source.id, token, 200, dest.id)],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(100));
+    assert_eq!(balance(&db, &source, token, &dest), U256::ZERO);
+    assert!(rootnet_kinds(&db, &dest).is_empty());
+}
+
+#[test]
+fn an_erc_transfer_above_the_registered_supply_in_the_same_batch_is_rejected() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
+    let token = test_utils::create_rand_eth_addr();
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![etr(token, 100)],
+        vec![],
+        vec![etx(source.id, token, 200, dest.id)],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(100));
+    assert_eq!(balance(&db, &source, token, &dest), U256::ZERO);
+    assert_eq!(rootnet_kinds(&db, &dest), vec!["registration"]);
+}
+
+#[test]
+fn of_two_erc_transfers_that_exceed_the_balance_together_only_the_second_is_rejected() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
+    let token = test_utils::create_rand_eth_addr();
+    set_balance(&db, &source, token, &source, 100);
+
+    // One destination: the batch-transfer data keeps the order of its ERC20 transfers
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![
+            etx(source.id, token, 60, dest.id),
+            etx(source.id, token, 60, dest.id),
+        ],
+    );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(40));
+    assert_eq!(balance(&db, &source, token, &dest), U256::from(60));
+    assert_eq!(rootnet_kinds(&db, &dest), vec!["transfer"]);
+}
+
+#[test]
+fn a_registration_above_the_largest_supply_is_rejected_and_the_others_apply() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let other = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &other]);
+    let (too_large, token) = (
+        test_utils::create_rand_eth_addr(),
+        test_utils::create_rand_eth_addr(),
+    );
+    let mut above = etr(too_large, 0);
+    above.initial_supply = max_supply() + U256::from(1u64);
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![above, etr(token, 200)],
+        vec![],
+        vec![],
+    );
+
+    assert_eq!(balance(&db, &source, too_large, &source), U256::ZERO);
+    assert_eq!(balance(&db, &source, token, &source), U256::from(200));
+    assert_eq!(rootnet_kinds(&db, &other), vec!["registration"]);
+}
+
+#[test]
+fn a_registration_of_the_largest_supply_is_applied() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source]);
+    let token = test_utils::create_rand_eth_addr();
+    let mut largest = etr(token, 0);
+    largest.initial_supply = max_supply();
+
+    process_erc_records(&db, &source, 1, vec![largest], vec![], vec![]);
+
+    assert_eq!(balance(&db, &source, token, &source), max_supply());
+}
+
+#[test]
+fn a_mint_is_bounded_by_the_balances_of_all_subnets() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &dest]);
+    let token = test_utils::create_rand_eth_addr();
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![etr(token, 1_000)],
+        vec![],
+        vec![etx(source.id, token, 400, dest.id)],
+    );
+    let mint = |delta: U256| IpcErcSupplyAdjustment {
+        home_token_address: token,
+        delta: I256::try_from(delta).unwrap(),
+    };
+
+    // 1_000 exist, so a mint of max - 1_000 reaches the bound exactly
+    let to_bound = max_supply() - U256::from(1_000u64);
+    process_erc_records(&db, &source, 2, vec![], vec![mint(to_bound)], vec![]);
+    assert_eq!(
+        balance(&db, &source, token, &source),
+        to_bound + U256::from(600u64)
+    );
+    assert_eq!(balance(&db, &source, token, &dest), U256::from(400));
+
+    process_erc_records(
+        &db,
+        &source,
+        3,
+        vec![],
+        vec![mint(U256::from(1u64))],
+        vec![],
+    );
+    assert_eq!(
+        balance(&db, &source, token, &source),
+        to_bound + U256::from(600u64)
     );
 }
 
 #[test]
-fn test_etx_zero_amount_rejected() {
-    let source = test_utils::generate_subnet(4).id;
-    let dest = test_utils::generate_subnet(4).id;
+fn an_erc_transfer_to_an_unknown_destination_leaves_the_amount_with_the_source() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let known = test_utils::generate_subnet(3);
+    let unknown = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source, &known]);
     let token = test_utils::create_rand_eth_addr();
-    let db = db_with_balance(source, token, source, U256::from(1000));
+    set_balance(&db, &source, token, &source, 100);
 
-    let result = validate_erc_batch_data(
-        source,
-        &[],
-        &[],
-        &[etx(source, token, 0, dest)],
+    process_erc_records(
         &db,
-        &db.read_txn().unwrap(),
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![
+            etx(source.id, token, 100, unknown.id),
+            etx(source.id, token, 1, known.id),
+        ],
     );
-    assert!(result.is_err());
-    assert!(
-        result.unwrap_err().to_string().contains("Zero-amount ETX"),
-        "wrong error message"
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(99));
+    assert_eq!(balance(&db, &source, token, &known), U256::from(1));
+    assert_eq!(balance(&db, &source, token, &unknown), U256::ZERO);
+    assert_eq!(rootnet_kinds(&db, &known), vec!["transfer"]);
+}
+
+#[test]
+fn an_erc_transfer_to_a_killed_destination_leaves_the_amount_with_the_source() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let known = test_utils::generate_subnet(3);
+    let mut killed = test_utils::generate_subnet(3);
+    killed.killed = db::SubnetKillState::Killed { parent_height: 100 };
+    save_subnets(&db, &[&source, &known, &killed]);
+    let token = test_utils::create_rand_eth_addr();
+    set_balance(&db, &source, token, &source, 100);
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![
+            etx(source.id, token, 100, killed.id),
+            etx(source.id, token, 1, known.id),
+        ],
     );
+
+    assert_eq!(balance(&db, &source, token, &source), U256::from(99));
+    assert_eq!(balance(&db, &source, token, &known), U256::from(1));
+    assert_eq!(balance(&db, &source, token, &killed), U256::ZERO);
+    assert!(rootnet_kinds(&db, &killed).is_empty());
+}
+
+#[test]
+fn an_erc_transfer_to_a_destination_to_be_killed_is_applied() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let mut dying = test_utils::generate_subnet(3);
+    dying.killed = db::SubnetKillState::ToBeKilled;
+    save_subnets(&db, &[&source, &dying]);
+    let token = test_utils::create_rand_eth_addr();
+    set_balance(&db, &source, token, &source, 100);
+
+    process_erc_records(
+        &db,
+        &source,
+        1,
+        vec![],
+        vec![],
+        vec![etx(source.id, token, 30, dying.id)],
+    );
+
+    assert_eq!(balance(&db, &source, token, &dying), U256::from(30));
+    assert_eq!(rootnet_kinds(&db, &dying), vec!["transfer"]);
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]

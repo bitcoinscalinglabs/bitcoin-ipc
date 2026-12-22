@@ -771,12 +771,12 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                     });
                 }
                 "erc_transfer" => {
-                    // erc_transfer <src_subnet> <dst_subnet> <token_name> <amount>
-                    if tokens.len() != 5 {
+                    // erc_transfer <src_subnet> <dst_subnet> <token_name> <amount> [<recipient>]
+                    if tokens.len() != 5 && tokens.len() != 6 {
                         return Err(EasyTesterError::parse(
                             path.clone(),
                             line_no,
-                            "erc_transfer syntax: erc_transfer <src_subnet> <dst_subnet> <token_name> <amount>",
+                            "erc_transfer syntax: erc_transfer <src_subnet> <dst_subnet> <token_name> <amount> [<recipient>]",
                             original_line,
                         ));
                     }
@@ -788,6 +788,19 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                             original_line,
                         )
                     })?;
+                    let recipient = tokens
+                        .get(5)
+                        .map(|t| {
+                            t.parse::<alloy_primitives::Address>().map_err(|e| {
+                                EasyTesterError::parse(
+                                    path.clone(),
+                                    line_no,
+                                    format!("invalid recipient: {e}"),
+                                    original_line,
+                                )
+                            })
+                        })
+                        .transpose()?;
                     scenario_entries.push(ScenarioEntry {
                         line_no,
                         text: original_line.to_string(),
@@ -798,6 +811,47 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                             dst_actor: None,
                             token_name: tokens[3].to_string(),
                             amount,
+                            recipient,
+                        },
+                    });
+                }
+                "transfer" => {
+                    // transfer <src_subnet> <dst_subnet> <recipient> <amount_sats>
+                    if tokens.len() != 5 {
+                        return Err(EasyTesterError::parse(
+                            path.clone(),
+                            line_no,
+                            "transfer syntax: transfer <src_subnet> <dst_subnet> <recipient> <amount_sats>",
+                            original_line,
+                        ));
+                    }
+                    let recipient =
+                        tokens[3]
+                            .parse::<alloy_primitives::Address>()
+                            .map_err(|e| {
+                                EasyTesterError::parse(
+                                    path.clone(),
+                                    line_no,
+                                    format!("invalid recipient: {e}"),
+                                    original_line,
+                                )
+                            })?;
+                    let amount_sats = parse_u64_allow_underscores(tokens[4]).map_err(|e| {
+                        EasyTesterError::parse(
+                            path.clone(),
+                            line_no,
+                            format!("invalid amount: {e}"),
+                            original_line,
+                        )
+                    })?;
+                    scenario_entries.push(ScenarioEntry {
+                        line_no,
+                        text: original_line.to_string(),
+                        cmd: ScenarioCommand::Transfer {
+                            src_subnet: tokens[1].to_string(),
+                            dst_subnet: tokens[2].to_string(),
+                            recipient,
+                            amount_sats,
                         },
                     });
                 }
@@ -1343,6 +1397,11 @@ fn validate_scenario(
                 src_subnet,
                 dst_subnet,
                 ..
+            }
+            | ScenarioCommand::Transfer {
+                src_subnet,
+                dst_subnet,
+                ..
             } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(
@@ -1360,7 +1419,7 @@ fn validate_scenario(
                         &entry.text,
                     ));
                 }
-                if !created_subnets.contains(dst_subnet) {
+                if !created_subnets.contains(dst_subnet) && !dst_subnet.starts_with('/') {
                     return Err(EasyTesterError::parse(
                         path,
                         entry.line_no,
@@ -2234,6 +2293,7 @@ fn parse_fendermint_scenario_command(
                 EasyTesterError::parse(path, line_no, format!("invalid amount: {e}"), original_line)
             })?;
             Ok(ScenarioCommand::ErcTransfer {
+                recipient: None,
                 src_subnet,
                 src_actor: Some(src_actor),
                 dst_subnet,

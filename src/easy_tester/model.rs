@@ -231,7 +231,8 @@ pub enum ScenarioCommand {
         other_output: bool,
     },
     /// Queue an ERC20 cross-subnet transfer (queues ETX for next checkpoint).
-    /// Db/MonitorTester: 4-arg form (no actors).
+    /// Db/MonitorTester: no actors; `dst_subnet` is a subnet name or a subnet id; `recipient`
+    /// defaults to a random address.
     /// FendermintTester: 6-arg form with `src_actor` and `dst_actor`.
     ErcTransfer {
         src_subnet: String,
@@ -240,6 +241,14 @@ pub enum ScenarioCommand {
         dst_actor: Option<String>,
         token_name: String,
         amount: alloy_primitives::U256,
+        recipient: Option<alloy_primitives::Address>,
+    },
+    /// Queue a native transfer for the next checkpoint of `src_subnet` (db tester only).
+    Transfer {
+        src_subnet: String,
+        dst_subnet: String,
+        recipient: alloy_primitives::Address,
+        amount_sats: u64,
     },
     OutputRead {
         db: OutputDb,

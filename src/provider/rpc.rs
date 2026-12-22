@@ -3,9 +3,9 @@ use crate::{
     db::{self, DatabaseCore, StakingChange},
     eots, epochs,
     ipc_lib::{
-        self, validate_erc_batch_data, IpcCheckpointSubnetMsg, IpcCreateSubnetMsg,
-        IpcFundSubnetMsg, IpcJoinSubnetMsg, IpcJoinUeMsg, IpcKillSubnetMsg, IpcLibError,
-        IpcStakeCollateralMsg, IpcUnstakeCollateralMsg, IpcValidate, SubnetId,
+        self, IpcCheckpointSubnetMsg, IpcCreateSubnetMsg, IpcFundSubnetMsg, IpcJoinSubnetMsg,
+        IpcJoinUeMsg, IpcKillSubnetMsg, IpcLibError, IpcStakeCollateralMsg,
+        IpcUnstakeCollateralMsg, IpcValidate, SubnetId,
     },
     multisig, network, wallet,
 };
@@ -568,6 +568,31 @@ fn send_join(
         .map_err(|e| JsonRpcError::internal(e.to_string()))?;
     info!("Submitted join-ue msg for subnet_id={subnet_id} join_txid={txid}");
     Ok(txid)
+}
+
+/// Leaves out the withdrawals whose address is not a Bitcoin address of the network.
+fn drop_invalid_withdrawals(params: &mut serde_json::Value) {
+    let Some(withdrawals) = params
+        .get_mut("withdrawals")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    withdrawals.retain(|withdrawal| {
+        let valid = withdrawal
+            .get("address")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|address| {
+                address
+                    .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                    .ok()
+            })
+            .is_some_and(|address| address.is_valid_for_network(network()));
+        if !valid {
+            warn!("Withdrawal {withdrawal} left out: not a Bitcoin address of the network");
+        }
+        valid
+    });
 }
 
 /// The parent finality `P_h` of a checkpoint and `P_{h'}` of the previous checkpoint, none for the
@@ -1305,6 +1330,7 @@ fn gen_checkpoint_psbt_blocking(
         None => vec![],
     };
     let finalities = ParentFinalities::of_request(&params)?;
+    drop_invalid_withdrawals(&mut params);
     let mut msg: IpcCheckpointSubnetMsg =
         serde_json::from_value(params).map_err(|e| RpcError::InvalidParams(e.to_string()))?;
     info!(
@@ -1378,10 +1404,11 @@ fn gen_checkpoint_psbt_blocking(
     let should_kill_subnet = subnet.should_kill();
 
     // Fill in the subnet addresses, erroring out if any subnet is not found
-    msg.update_subnets_for_transfer(&*data.db).map_err(|e| {
-        error!("Error updating subnets for transfer: {}", e);
-        RpcError::InvalidParams(e.to_string())
-    })?;
+    msg.update_subnets_for_transfer(&*data.db, finalities.parent_finality_height)
+        .map_err(|e| {
+            error!("Error updating subnets for transfer: {}", e);
+            RpcError::InvalidParams(e.to_string())
+        })?;
 
     let fee_rate = bitcoin_utils::get_fee_rate(&data.btc_watchonly_rpc, None, None);
 
@@ -1455,27 +1482,6 @@ fn gen_checkpoint_psbt_blocking(
             plan.epoch, msg.subnet_id, msg.checkpoint_height, plan.change_address
         );
         info!("Processing {} unstakes.", msg.unstakes.len());
-    }
-
-    // Only token entries need database reads.
-    if !msg.token_registrations.is_empty()
-        || !msg.token_supply_adjustments.is_empty()
-        || !msg.token_transfers.is_empty()
-    {
-        data.db
-            .read_txn()
-            .map_err(|e| ipc_lib::IpcValidateError::InvalidMsg(e.to_string()))
-            .and_then(|read_txn| {
-                validate_erc_batch_data(
-                    msg.subnet_id,
-                    &msg.token_registrations,
-                    &msg.token_supply_adjustments,
-                    &msg.token_transfers,
-                    &*data.db,
-                    &read_txn,
-                )
-            })
-            .map_err(|e| RpcError::InvalidParams(e.to_string()))?;
     }
 
     let unsigned_psbt = msg
@@ -1561,9 +1567,10 @@ pub async fn dev_gen_checkpoint_psbt(
 #[cfg(feature = "dev")]
 fn dev_gen_checkpoint_psbt_blocking(
     data: &ServerData,
-    params: serde_json::Value,
+    mut params: serde_json::Value,
 ) -> Result<GenCheckpointPsbtResponse, JsonRpcError> {
     let finalities = ParentFinalities::of_request(&params)?;
+    drop_invalid_withdrawals(&mut params);
     let mut msg: IpcCheckpointSubnetMsg =
         serde_json::from_value(params).map_err(|e| RpcError::InvalidParams(e.to_string()))?;
     info!(
@@ -1628,10 +1635,11 @@ fn dev_gen_checkpoint_psbt_blocking(
         .into());
     }
 
-    msg.update_subnets_for_transfer(&*data.db).map_err(|e| {
-        error!("Error updating subnets for transfer: {}", e);
-        RpcError::InvalidParams(e.to_string())
-    })?;
+    msg.update_subnets_for_transfer(&*data.db, finalities.parent_finality_height)
+        .map_err(|e| {
+            error!("Error updating subnets for transfer: {}", e);
+            RpcError::InvalidParams(e.to_string())
+        })?;
 
     let fee_rate = bitcoin_utils::get_fee_rate(&data.btc_watchonly_rpc, None, None);
 

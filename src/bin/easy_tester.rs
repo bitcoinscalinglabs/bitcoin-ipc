@@ -328,6 +328,7 @@ fn run_scenario<T: Tester>(
                 dst_actor: _,
                 token_name,
                 amount,
+                recipient,
             } => {
                 tester
                     .exec_erc_transfer(
@@ -336,6 +337,23 @@ fn run_scenario<T: Tester>(
                         &dst_subnet,
                         &token_name,
                         amount,
+                        recipient,
+                    )
+                    .map_err(annotate)?;
+            }
+            ScenarioCommand::Transfer {
+                src_subnet,
+                dst_subnet,
+                recipient,
+                amount_sats,
+            } => {
+                tester
+                    .exec_transfer(
+                        working_height,
+                        &src_subnet,
+                        &dst_subnet,
+                        recipient,
+                        amount_sats,
                     )
                     .map_err(annotate)?;
             }

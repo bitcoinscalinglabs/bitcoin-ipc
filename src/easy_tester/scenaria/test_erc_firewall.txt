@@ -3,8 +3,8 @@
 # The firewall prevents state changes when an operation would exceed
 # the available token balance. Tests:
 # 1. Single transfer exceeding balance is rejected
-# 2. Batch of transfers whose total exceeds balance is rejected (entire batch)
-# 3. Burn exceeding balance (when balance = 0) is rejected
+# 2. Of two transfers whose total exceeds balance, the first applies and the second is rejected
+# 3. Burn exceeding balance is rejected
 setup
 validator1
 validator2
@@ -67,9 +67,9 @@ read token_balance subnet2 TokenA
 expect result.balance = 0
 
 # ──────────────────────────────────────────────────
-# Test 2: Batch of transfers whose total exceeds balance is rejected
+# Test 2: Of two transfers whose total exceeds balance, the second is rejected
 # Two transfers of 60_000 each = 120_000 total > 100_000 balance.
-# The monitor rejects the entire batch — both balances unchanged.
+# The monitor applies the first and rejects the second.
 # ──────────────────────────────────────────────────
 
 erc_transfer subnet1 subnet2 TokenA 60_000
@@ -78,16 +78,16 @@ checkpoint subnet1
 
 block 108
 
-# Entire batch rejected — subnet1 balance unchanged
+# First transfer applied, second rejected
 read token_balance subnet1 TokenA
-expect result.balance = 100_000
+expect result.balance = 40_000
 
 read token_balance subnet2 TokenA
-expect result.balance = 0
+expect result.balance = 60_000
 
 # ──────────────────────────────────────────────────
-# Test 3: Burn exceeding balance (balance = 0) is rejected
-# First drain all tokens to reach balance = 0, then try to burn more.
+# Test 3: Burn exceeding balance is rejected
+# A burn of the former supply exceeds the balance of 40_000; a burn of 1 is accepted.
 # ──────────────────────────────────────────────────
 
 burn_token subnet1 TokenA 100_000
@@ -95,15 +95,15 @@ checkpoint subnet1
 
 block 109
 
-# Burn succeeds: balance goes to 0
+# Burn rejected: balance unchanged
 read token_balance subnet1 TokenA
-expect result.balance = 0
+expect result.balance = 40_000
 
 burn_token subnet1 TokenA 1
 checkpoint subnet1
 
 block 110
 
-# Burn failed — balance still 0
+# Burn accepted: balance 39_999
 read token_balance subnet1 TokenA
-expect result.balance = 0
+expect result.balance = 39_999

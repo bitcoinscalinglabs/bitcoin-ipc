@@ -171,9 +171,23 @@ pub trait Tester {
         _dst_subnet: &str,
         _token_name: &str,
         _amount: alloy_primitives::U256,
+        _recipient: Option<alloy_primitives::Address>,
     ) -> Result<(), EasyTesterError> {
         Err(EasyTesterError::runtime(
             "erc_transfer is not supported by this tester",
+        ))
+    }
+
+    fn exec_transfer(
+        &mut self,
+        _height: u64,
+        _src_subnet: &str,
+        _dst_subnet: &str,
+        _recipient: alloy_primitives::Address,
+        _amount_sats: u64,
+    ) -> Result<(), EasyTesterError> {
+        Err(EasyTesterError::runtime(
+            "transfer is not supported by this tester",
         ))
     }
 

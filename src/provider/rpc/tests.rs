@@ -3,7 +3,7 @@ use crate::collateral::process_join_ue;
 use crate::db::{
     SlashPresigRecord, SubnetCommittee, SubnetValidator, SubnetValidators, UeCollateral,
 };
-use crate::ipc_lib::IpcMessage;
+use crate::ipc_lib::{IpcCrossSubnetErcTransfer, IpcCrossSubnetTransfer, IpcMessage};
 use crate::test_utils::{
     checked, create, create_rand_blockhash, create_rand_eth_addr, create_rand_txid, create_test_db,
     database, generate_subnet, generate_subnet_id, generate_xonly_pubkeys, pubkey, rotation,
@@ -647,6 +647,13 @@ async fn provider_checkpoint_and_reveal(
         .collect();
     let mut params = checkpoint_request(&msg, previous, p_h);
     params["slash_pre_signatures"] = serde_json::to_value(&posted).unwrap();
+    checkpoint_of_params(data, params).await
+}
+
+async fn checkpoint_of_params(
+    data: &Arc<ServerData>,
+    params: serde_json::Value,
+) -> (bitcoin::Psbt, Option<bitcoin::Transaction>) {
     let response = gen_checkpoint_psbt(Data::new(data.clone()), Params(params))
         .await
         .unwrap_or_else(|e| {
@@ -2112,6 +2119,190 @@ async fn a_checkpoint_is_refused_until_the_monitor_has_processed_its_parent_fina
         let error = refusal(checkpoint(params).await.err().expect("refused"));
         assert!(error.contains("-32602"), "{error}");
     }
+}
+
+const MAINNET_ADDRESS: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+const REGTEST_ADDRESS: &str = "bcrt1qpufku8sca56kmxylyd2233mfmnr9eyc4wdsdmd";
+
+/// Adds the withdrawals `(amount, address)` to the request, as posted on the subnet.
+fn push_withdrawals(params: &mut serde_json::Value, withdrawals: &[(u64, &str)]) {
+    let list = params["withdrawals"].as_array_mut().unwrap();
+    list.extend(
+        withdrawals
+            .iter()
+            .map(|(amount, address)| serde_json::json!({ "amount": amount, "address": address })),
+    );
+}
+
+fn transfer(destination: SubnetId, sats: u64) -> IpcCrossSubnetTransfer {
+    IpcCrossSubnetTransfer {
+        amount: Amount::from_sat(sats),
+        destination_subnet_id: destination,
+        subnet_multisig_address: None,
+        subnet_user_address: alloy_primitives::Address::repeat_byte(9),
+    }
+}
+
+fn destination_multisig(n: u8) -> Address {
+    Address::p2tr(&Secp256k1::new(), pubkey(n), None, network())
+}
+
+/// Stores the destination subnet `subnet(n)`, a copy of the state of the fixture with `h_0`, the
+/// kill state and the multisig `destination_multisig(n)`.
+fn save_destination(
+    f: &EpochZeroFixture,
+    n: u8,
+    h_0: Option<u64>,
+    killed: crate::db::SubnetKillState,
+) -> SubnetId {
+    let mut state = f.state();
+    state.id = subnet(n);
+    state.h_0 = h_0;
+    state.killed = killed;
+    state.committee.multisig_address = destination_multisig(n).into_unchecked();
+    let mut txn = f.db.write_txn().unwrap();
+    f.db.save_subnet_state(&mut txn, state.id, &state).unwrap();
+    txn.commit().unwrap();
+    state.id
+}
+
+/// The values of the outputs of `tx` that pay `address`.
+fn paid_to(tx: &bitcoin::Transaction, address: &Address) -> Vec<u64> {
+    tx.output
+        .iter()
+        .filter(|out| out.script_pubkey == address.script_pubkey())
+        .map(|out| out.value.to_sat())
+        .collect()
+}
+
+/// A request with a withdrawal to a mainnet address and one to an address that does not parse
+/// leaves both out: two providers build the same checkpoint with the valid withdrawal only.
+#[tokio::test]
+async fn a_checkpoint_leaves_out_the_withdrawals_to_a_mainnet_address_and_to_an_unparsable_one() {
+    let wallet = WalletRpc::default();
+    let valid = Address::from_str(REGTEST_ADDRESS).unwrap().assume_checked();
+    let mut built = Vec::new();
+    for _ in 0..2 {
+        let f = EpochZeroFixture::new([9000; 4]).await;
+        let mut params = checkpoint_request(&request_of(&f), None, 100);
+        push_withdrawals(
+            &mut params,
+            &[
+                (300_000, "not a bitcoin address"),
+                (200_000, MAINNET_ADDRESS),
+                (100_000, REGTEST_ADDRESS),
+            ],
+        );
+        wallet.0.lock().unwrap().funds = fund_utxos(&f.signer().address, 3);
+        let (_dir, data) = provider(f, &wallet);
+        set_processed(&data, 100);
+        let (psbt, _) = checkpoint_of_params(&data, params).await;
+        let outputs = &psbt.unsigned_tx.output;
+        // The metadata output, the valid withdrawal and the change
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[1].script_pubkey, valid.script_pubkey());
+        assert_eq!(outputs[1].value.to_sat(), 100_000);
+        built.push(psbt.unsigned_tx);
+    }
+    assert_eq!(built[0], built[1]);
+}
+
+/// At `P_h = 100`, a transfer pays its destination only if the destination is active or to be
+/// killed, and the transfers to a destination sum to its dust limit. Every other transfer is left
+/// out.
+#[tokio::test]
+async fn a_checkpoint_pays_the_transfers_to_the_destinations_active_or_to_be_killed_at_p_h_above_the_dust_limit(
+) {
+    use crate::db::SubnetKillState::{Killed, NotKilled, ToBeKilled};
+    let f = EpochZeroFixture::new([9000; 4]).await;
+    let active = save_destination(&f, 61, Some(100), NotKilled);
+    let to_be_killed = save_destination(&f, 62, Some(50), ToBeKilled);
+    let activated_above = save_destination(&f, 63, Some(101), NotKilled);
+    let killed = save_destination(&f, 64, Some(50), Killed { parent_height: 100 });
+    let below_dust = save_destination(&f, 66, Some(50), NotKilled);
+    let unknown = subnet(77);
+    let mut request = request_of(&f);
+    request.transfers = vec![
+        transfer(active, 200),
+        transfer(activated_above, 1_000),
+        transfer(active, 0),
+        transfer(to_be_killed, 1_000),
+        transfer(killed, 1_000),
+        transfer(unknown, 1_000),
+        transfer(below_dust, 100),
+        transfer(active, 300),
+        transfer(below_dust, 100),
+    ];
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().funds = fund_utxos(&f.signer().address, 3);
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 100);
+    let tx = provider_checkpoint(&data, request, None, 100)
+        .await
+        .unsigned_tx;
+    assert_eq!(paid_to(&tx, &destination_multisig(61)), [500]);
+    assert_eq!(paid_to(&tx, &destination_multisig(62)), [1_000]);
+    for n in [63, 64, 66] {
+        assert!(paid_to(&tx, &destination_multisig(n)).is_empty(), "{n}");
+    }
+    // The metadata output, the commitment output, the two transfer outputs and the change
+    assert_eq!(tx.output.len(), 5);
+}
+
+/// Between `P_h = 100` and 120, a destination was activated (at 110) and another was killed (at
+/// 110): a provider that has processed 100 and one that has processed 120 leave out the first,
+/// pay the second and build the same checkpoint and batch-transfer transaction.
+#[tokio::test]
+async fn providers_at_p_h_and_past_it_build_the_same_checkpoint_for_destinations_that_changed_after_p_h(
+) {
+    use crate::db::SubnetKillState::{Killed, NotKilled, ToBeKilled};
+    for before_kill in [NotKilled, ToBeKilled] {
+        let wallet = WalletRpc::default();
+        let mut built = Vec::new();
+        for processed in [100, 120] {
+            let f = EpochZeroFixture::new([9000; 4]).await;
+            let (h_0, killed) = match processed {
+                100 => (None, before_kill.clone()),
+                _ => (Some(110), Killed { parent_height: 110 }),
+            };
+            let activated = save_destination(&f, 61, h_0, NotKilled);
+            let killed_later = save_destination(&f, 62, Some(50), killed);
+            let mut request = request_of(&f);
+            request.transfers = vec![transfer(activated, 1_000), transfer(killed_later, 2_000)];
+            wallet.0.lock().unwrap().funds = fund_utxos(&f.signer().address, 3);
+            let (_dir, data) = provider(f, &wallet);
+            set_processed(&data, processed);
+            let (psbt, reveal) = provider_checkpoint_and_reveal(&data, request, None, 100).await;
+            let tx = psbt.unsigned_tx;
+            assert!(paid_to(&tx, &destination_multisig(61)).is_empty());
+            assert_eq!(paid_to(&tx, &destination_multisig(62)), [2_000]);
+            built.push((tx, reveal));
+        }
+        assert!(built[0].1.is_some());
+        assert_eq!(built[0], built[1], "{before_kill:?}");
+    }
+}
+
+/// An ERC20 transfer above the balance of the source subnet is carried by the checkpoint.
+#[tokio::test]
+async fn a_checkpoint_carries_an_erc20_transfer_above_the_balance_of_the_source_subnet() {
+    use crate::db::SubnetKillState::NotKilled;
+    let f = EpochZeroFixture::new([9000; 4]).await;
+    let destination = save_destination(&f, 61, Some(50), NotKilled);
+    let mut request = request_of(&f);
+    request.token_transfers = vec![IpcCrossSubnetErcTransfer {
+        home_subnet_id: f.id,
+        home_token_address: alloy_primitives::Address::repeat_byte(7),
+        amount: alloy_primitives::U256::from(1_000_000u64),
+        destination_subnet_id: destination,
+        recipient: alloy_primitives::Address::repeat_byte(8),
+    }];
+    let wallet = WalletRpc::default();
+    wallet.0.lock().unwrap().funds = fund_utxos(&f.signer().address, 3);
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 100);
+    let (_, reveal) = provider_checkpoint_and_reveal(&data, request, None, 100).await;
+    assert!(reveal.is_some(), "the batch-transfer transaction");
 }
 
 #[tokio::test]
