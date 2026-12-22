@@ -55,6 +55,29 @@ provider_post() {
   done
 }
 
+# Runs the given command once a second until it succeeds. Stops the script when the provider's
+# monitor has not shown `what` after WAIT_TIMEOUT seconds (default 120).
+wait_until() {
+  local what=$1 timeout=${WAIT_TIMEOUT:-120}
+  local deadline=$((SECONDS + timeout))
+  shift
+  until "$@"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "Error: the provider's monitor has not shown ${what} after ${timeout} seconds" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+}
+
+# Succeeds when the provider at URL $1 (bearer $2) answers method $3 with params $4 and the
+# response passes the jq test $5.
+provider_shows() {
+  curl -s -X POST "$1" -H "Content-Type: application/json" -H "Authorization: Bearer $2" \
+    -d "{\"jsonrpc\": \"2.0\", \"method\": \"$3\", \"params\": $4, \"id\": 1}" |
+    jq -e "$5" > /dev/null 2>&1
+}
+
 rpc_post_raw_or_die() {
   local label="$1"
   local api_url="$2"
@@ -139,7 +162,6 @@ echo "Created subnet: $SUBNET_ID"
 
 # 2. Mine a block
 bitcoin-cli generatetoaddress 1 "$(bitcoin-cli -rpcwallet=default getnewaddress)" > /dev/null
-sleep 3.5
 BLOCK_NUM=$(bitcoin-cli getblockcount)
 BLOCK_HASH=$(bitcoin-cli getblockhash "$BLOCK_NUM")
 echo "Subnet created in block number ${BLOCK_NUM} (hash: ${BLOCK_HASH})"
@@ -157,6 +179,8 @@ join_ue() {
     local ip=$5
     local pubkey=$6
 
+    wait_until "subnet $SUBNET_ID at the provider of ${name}" \
+      provider_shows "$api_url" "$bearer" getgenesisinfo "{\"subnet_id\": \"$SUBNET_ID\"}" '.result != null'
     local payload
     payload=$(cat <<JSON
 {
@@ -199,7 +223,8 @@ join_ue validator4 "$VAL4_API_URL" "$VAL4_BEARER_TOKEN" "$COLLATERAL4" "66.222.4
 
 # 4. Mine another block
 bitcoin-cli generatetoaddress 1 "$(bitcoin-cli -rpcwallet=default getnewaddress)" > /dev/null
-sleep 3.5
+wait_until "the bootstrap of subnet $SUBNET_ID" \
+  provider_shows "$VAL1_API_URL" "$VAL1_BEARER_TOKEN" getsubnet "{\"subnet_id\": \"$SUBNET_ID\"}" '.result != null'
 BLOCK_NUM=$(bitcoin-cli getblockcount)
 BLOCK_HASH=$(bitcoin-cli getblockhash "$BLOCK_NUM")
 echo "Subnet bootstrapped in block number ${BLOCK_NUM} (hash: ${BLOCK_HASH})"
@@ -246,9 +271,10 @@ fund_subnet "$VAL1_API_URL" "$VAL1_BEARER_TOKEN" "$SUBNET_ID" "0xa78bc5d61e0da3c
 
 # 6. Mine one more blocks
 bitcoin-cli generatetoaddress 1 "$(bitcoin-cli -rpcwallet=default getnewaddress)" > /dev/null
-sleep 3.5
 BLOCK_NUM=$(bitcoin-cli getblockcount)
 BLOCK_HASH=$(bitcoin-cli getblockhash "$BLOCK_NUM")
+wait_until "Bitcoin block $BLOCK_NUM processed" \
+  provider_shows "$VAL1_API_URL" "$VAL1_BEARER_TOKEN" getconfirmedcount '[]' ".result >= $BLOCK_NUM"
 echo "Subnet funded in block number ${BLOCK_NUM} (hash: ${BLOCK_HASH})"
 
 bitcoin-cli generatetoaddress 2 "$(bitcoin-cli -rpcwallet=default getnewaddress)" > /dev/null

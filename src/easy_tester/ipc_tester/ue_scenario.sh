@@ -114,6 +114,7 @@ rpc() {
 }
 
 getsubnet() { rpc getsubnet "{\"subnet_id\":\"$SUBNET\"}"; }
+genesis_known() { rpc getgenesisinfo "{\"subnet_id\":\"$SUBNET\"}" > /dev/null; }
 committee_size() { getsubnet | jq '.result.committee.validators | length'; }
 waiting_size() { getsubnet | jq '.result.waiting_committee.validators // [] | length'; }
 config_number() { getsubnet | jq '.result.committee.configuration_number'; }
@@ -684,7 +685,7 @@ step_create() {
   SUBNET=$(echo "$out" | grep -o 'created subnet with id: [^ ]*' | awk '{print $NF}')
   [ -n "$SUBNET" ] || fail "create: no subnet id in the output"
   echo "SUBNET=$SUBNET"
-  wait_blocks 1
+  wait_for "subnet $SUBNET created" 0 genesis_known
   # the subnet state exists only once bootstrapped; before that only the genesis info exists
   check "subnet $SUBNET known to the monitor" rpc getgenesisinfo "{\"subnet_id\":\"$SUBNET\"}"
   local genesis; genesis=$(rpc getgenesisinfo "{\"subnet_id\":\"$SUBNET\"}")
@@ -709,7 +710,7 @@ step_bootstrap() {
       --collateral "$COLLATERAL" --ip "${IP_PREFIX}4" --backup-address "$(new_btc_address)" --epochs "$epochs"
   done
   for n in 1 2 3 4; do join_ue "$n" "$EPOCHS_BOOTSTRAP"; done
-  wait_blocks 2
+  wait_for "committee contains validators 1-4" 0 committee_is 1 2 3 4
   list_validators
   check "committee of 4" [ "$(committee_size)" -eq 4 ]
   for n in 1 2 3 4; do check "collateral output of validator$n unspent on chain" collateral_unspent "$n"; done
