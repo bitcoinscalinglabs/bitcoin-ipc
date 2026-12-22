@@ -205,9 +205,10 @@ l2_rpc() {
   curl -sS --fail-with-body --connect-timeout 2 --max-time 15 "http://${HOST_ADDR:-host.docker.internal}:$1/" \
     -H 'Content-Type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$2\",\"params\":$3}" \
-    | jq -er '.result | strings'
+    | jq -er "${4:-.result | strings}"
 }
 l2_balance() { l2_rpc 8545 eth_getBalance "[\"$1\",\"latest\"]"; }
+final_height() { echo $(( $(l2_rpc 8545 eth_getBlockByNumber '["finalized",false]' '.result.number') )); }
 v5_synced() {
   local head1 head5
   head1=$(l2_rpc 8545 eth_blockNumber '[]') || return 1
@@ -272,13 +273,23 @@ component_pid() {
   echo "$pid"
 }
 start_provider() { provider --env "/root/.ipc/validator$1/.env" >> "$LOGS/provider-validator$1.log" 2>&1 & }
-# The checkpoint relayers of validators 1-4, as the spin-up starts them.
-start_relayers() {
+# The checkpoint relayer of validator n for the subnet, as the spin-up starts it.
+relayer_running() { pgrep -f "validator$1/config\.toml checkpoint relayer --subnet $SUBNET( |$)" >/dev/null; }
+start_relayer() {
+  RUST_LOG=debug nohup ipc-cli --config-path "/root/.ipc/validator$1/config.toml" checkpoint relayer \
+    --subnet "$SUBNET" --checkpoint-interval-sec 5 >> "$LOGS/relayer-subnet-a-validator$1.log" 2>&1 &
+}
+relayers_stopped() {
   local n
-  for n in 1 2 3 4; do
-    RUST_LOG=debug nohup ipc-cli --config-path "/root/.ipc/validator$n/config.toml" checkpoint relayer \
-      --subnet "$SUBNET" --checkpoint-interval-sec 5 >> "$LOGS/relayer-subnet-a-validator$n.log" 2>&1 &
-  done
+  for n in $STOPPED_RELAYERS; do ! relayer_running "$n" || return 1; done
+}
+# Starts each relayer of STOPPED_RELAYERS that does not run; clears it once every one runs.
+restore_relayers() {
+  local n
+  for n in $STOPPED_RELAYERS; do relayer_running "$n" || start_relayer "$n"; done
+  sleep 2
+  for n in $STOPPED_RELAYERS; do relayer_running "$n" || return 1; done
+  STOPPED_RELAYERS=""
 }
 # Validator n runs exactly one provider, whatever its environment file.
 one_provider() { [ "$(pgrep -fc "^provider --env /root/\.ipc/validator$1/")" -eq 1 ]; }
@@ -302,7 +313,7 @@ restore_outage_components() {
       sleep 2
     done
   fi
-  if [ -n "$STOPPED_RELAYERS" ] && ! pgrep -f "checkpoint relayer" >/dev/null; then start_relayers; fi
+  if [ -n "$STOPPED_RELAYERS" ]; then restore_relayers || restored=1; fi
   if [ -n "$STOPPED_L2_NODE" ]; then
     docker start "validator-$STOPPED_L2_NODE-fendermint" \
       "validator-$STOPPED_L2_NODE-cometbft" "validator-$STOPPED_L2_NODE-ethapi" >/dev/null || restored=1
@@ -992,17 +1003,28 @@ step_traffic() {
 
 step_checkpoint_held_back() {
   say "a checkpoint with a withdrawal, held back from Bitcoin while the relayers are stopped, is sent once they run again"
-  local to cp_before; to=$(new_btc_address)
-  pkill -f "checkpoint relayer" || true
-  STOPPED_RELAYERS=1
+  local to cp_before held n txid number cp height=""; to=$(new_btc_address)
+  STOPPED_RELAYERS="1 2 3 4"
+  for n in $STOPPED_RELAYERS; do
+    pkill -f "validator$n/config\.toml checkpoint relayer --subnet $SUBNET( |$)" || true
+  done
+  wait_for "the relayers of validators 1-4 stopped" 0 relayers_stopped
   cp_before=$(cp_number)
   cli user1 cross-msg release --from "$IPC_ADDRESS_OF_USER_1" --subnet "$SUBNET" btc --to "$to" "$WITHDRAWAL"
   sleep $(( 3 * CHECK_PERIOD ))  # several checkpoint periods at 1 s subnet blocks
+  held=$(final_height)
   check "no checkpoint recorded while the relayers are stopped" [ "$(cp_number)" -eq "$cp_before" ]
-  start_relayers
-  STOPPED_RELAYERS=""
-  wait_checkpoints 1
+  restore_relayers || fail "the relayers of validators 1-4 do not run again"
   wait_for "withdrawal of $WITHDRAWAL sats paid to $to" 0 received_is "$to" "$WITHDRAWAL"
+  wait_blocks 1
+  txid=$(bitcoin-cli -rpcwallet=default listreceivedbyaddress 1 false true "$to" | jq -r '.[0].txids[0]')
+  for number in $(seq $((cp_before + 1)) "$(cp_number)"); do
+    cp=$(rpc getsubnetcheckpoint "{\"subnet_id\":\"$SUBNET\",\"number\":$number}") || continue
+    if [ "$(jq -r '.result.txid' <<< "$cp")" = "$txid" ]; then height=$(jq '.result.checkpoint_height' <<< "$cp"); fi
+  done
+  check "a checkpoint recorded after the relayers start again pays the withdrawal ($txid)" [ -n "$height" ]
+  check "its subnet height ${height:-none} was final ($held) while the relayers were stopped" \
+    [ "${height:-$((held + 1))}" -le "$held" ]
 }
 
 step_removal() {
