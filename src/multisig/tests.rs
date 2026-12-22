@@ -513,10 +513,37 @@ fn signature_indices_at_the_length_and_u16_maximum_have_no_member() {
 }
 
 #[test]
-fn threshold_is_exact_at_maximum_total_power() {
-    assert_eq!(multisig_threshold(2_147_483_645), 1_431_655_764);
-    assert_eq!(multisig_threshold(2_147_483_646), 1_431_655_765);
-    assert_eq!(multisig_threshold(2_147_483_647), 1_431_655_765);
+fn multisig_threshold_is_one_more_than_two_thirds_of_the_total_power() {
+    for (power, threshold) in [
+        (4, 3),
+        (5, 4),
+        (6, 5),
+        (7, 5),
+        (8, 6),
+        (9, 7),
+        (10, 7),
+        (2_147_483_645, 1_431_655_764),
+        (2_147_483_646, 1_431_655_765),
+        (2_147_483_647, 1_431_655_765),
+    ] {
+        assert_eq!(multisig_threshold(power), threshold, "total power {power}");
+    }
+}
+
+#[test]
+fn collateral_to_power_discards_a_fraction_of_the_power_unit() {
+    for (satoshis, power) in [(100, 1), (199, 1), (200, 2), (799, 7), (800, 8)] {
+        assert_eq!(
+            collateral_to_power(
+                &Amount::from_sat(satoshis),
+                &Amount::from_sat(100),
+                &Amount::from_sat(100),
+            )
+            .unwrap(),
+            power,
+            "collateral {satoshis} sat"
+        );
+    }
 }
 
 fn create_test_utxo(amount: u64, txid: &str, vout: u32) -> ListUnspentResultEntry {
@@ -2005,21 +2032,26 @@ fn signers_of_spend_psbt_takes_the_keys_from_the_leaf() {
     .unwrap();
 }
 
-/// A transaction with one input per configuration (keys of power 1, threshold 3), each input with
-/// the leaf of its configuration, and the outputs that the inputs spend, in input order.
+/// A transaction with one input per configuration (keys and threshold), each input with the leaf
+/// of its configuration, and the outputs that the inputs spend, in input order.
 pub(crate) fn spend_of_configurations(
     secp: &Secp256k1<All>,
-    configurations: &[&[WeightedKey]],
+    configurations: &[(&[WeightedKey], Power)],
 ) -> (bitcoin::Psbt, Vec<TxOut>) {
     let subnet_id = generate_subnet_id();
     let fee_rate = FeeRate::from_sat_per_vb(2).unwrap();
     let (psbts, spent): (Vec<_>, Vec<_>) = configurations
         .iter()
         .enumerate()
-        .map(|(n, keys)| {
-            let address =
-                create_subnet_multisig_address(secp, &subnet_id, keys, 3, crate::network())
-                    .unwrap();
+        .map(|(n, (keys, threshold))| {
+            let address = create_subnet_multisig_address(
+                secp,
+                &subnet_id,
+                keys,
+                *threshold,
+                crate::network(),
+            )
+            .unwrap();
             let utxo = ListUnspentResultEntry {
                 script_pub_key: address.script_pubkey(),
                 ..create_test_utxo(70_000, &format!("{:064x}", n + 1), 0)
@@ -2032,7 +2064,7 @@ pub(crate) fn spend_of_configurations(
                 secp,
                 &subnet_id,
                 keys,
-                3,
+                *threshold,
                 &address,
                 &[utxo],
                 false,
@@ -2077,7 +2109,7 @@ fn signers_of_spend_psbt_resolves_each_signature_of_a_row_by_its_input() {
         .iter()
         .map(|kp| (kp.x_only_public_key().0, 1))
         .collect();
-    let (psbt, spent) = spend_of_configurations(&secp, &[&keys[..4], &keys[4..]]);
+    let (psbt, spent) = spend_of_configurations(&secp, &[(&keys[..4], 3), (&keys[4..], 3)]);
     let signed = |n: usize| sign_spend_psbt(&secp, psbt.clone(), keypairs[n]).unwrap().1;
     let (a, e) = (signed(0), signed(4));
 
@@ -2102,7 +2134,7 @@ fn signers_of_spend_psbt_drops_a_wrong_input_signature_and_counts_a_repeated_row
         .iter()
         .map(|kp| (kp.x_only_public_key().0, 1))
         .collect();
-    let (psbt, spent) = spend_of_configurations(&secp, &[&keys[..4], &keys[3..]]);
+    let (psbt, spent) = spend_of_configurations(&secp, &[(&keys[..4], 3), (&keys[3..], 3)]);
     let signed = |n: usize| {
         let (_, sigs) = sign_spend_psbt(&secp, psbt.clone(), keypairs[n]).unwrap();
         sigs.into_iter().map(Some).collect::<Vec<_>>()

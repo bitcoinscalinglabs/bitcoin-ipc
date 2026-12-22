@@ -835,45 +835,208 @@ fn checkpoint_of(params: &FinalizeCheckpointPsbtParams) -> bitcoin::Transaction 
     .unsigned_tx
 }
 
-/// Inputs of the configurations {1, 2, 3, 4} and {5, 6, 7, 8}, threshold 3, as after a rotation.
-/// While the signatures of input 1 stay below its threshold, the provider answers a wait for
-/// signatures and neither tests nor sends a transaction.
-#[tokio::test]
-async fn finalize_checkpoint_psbt_below_the_threshold_of_one_input_answers_a_wait_and_sends_nothing(
-) {
-    let (_dir, wallet, data, mut params, _) = checkpoint_to_finalize(&[]).await;
-    let secp = Secp256k1::new();
-    let keypairs: Vec<_> = (1..=8)
-        .map(|n| bitcoin::key::Keypair::from_secret_key(&secp, &secret(n)))
-        .collect();
-    let keys: Vec<multisig::WeightedKey> = keypairs
-        .iter()
-        .map(|kp| (kp.x_only_public_key().0, 1))
-        .collect();
-    let (psbt, _) = multisig::tests::spend_of_configurations(&secp, &[&keys[..4], &keys[4..]]);
-    params.unsigned_psbt_base64 =
-        base64::engine::general_purpose::STANDARD.encode(psbt.serialize());
-    params.signatures = [0, 1, 2, 4, 5]
+/// The keys `secret(n)` with their powers, and the threshold, of the configuration `number`.
+fn configuration(number: u8) -> (Vec<(u8, multisig::Power)>, multisig::Power) {
+    match number {
+        0 => (vec![(1, 3), (2, 2), (3, 1), (4, 1)], 5),
+        1 => (vec![(11, 4), (12, 2), (13, 2), (14, 1)], 7),
+        // Seven whitelist keys, with boot_validators = 4
+        2 => ((21..=27).map(|n| (n, 1)).collect(), 3),
+        3 => ((1..=4).map(|n| (n, 1)).collect(), 3),
+        4 => ((5..=8).map(|n| (n, 1)).collect(), 3),
+        _ => unreachable!(),
+    }
+}
+
+/// A checkpoint with one input per configuration of `configurations`.
+fn checkpoint_of_configurations(configurations: &[u8]) -> bitcoin::Psbt {
+    let configurations: Vec<_> = configurations
         .iter()
         .map(|n| {
-            let (_, sigs) = multisig::sign_spend_psbt(&secp, psbt.clone(), keypairs[*n]).unwrap();
-            sigs.iter().map(|sig| sig.to_string()).collect()
+            let (members, threshold) = configuration(*n);
+            let keys: Vec<multisig::WeightedKey> =
+                members.iter().map(|(k, p)| (pubkey(*k), *p)).collect();
+            (keys, threshold)
         })
         .collect();
+    let configurations: Vec<_> = configurations
+        .iter()
+        .map(|(keys, threshold)| (&keys[..], *threshold))
+        .collect();
+    multisig::tests::spend_of_configurations(&Secp256k1::new(), &configurations).0
+}
 
-    let error = finalize(&data, &params).await.unwrap_err();
-    assert!(error.contains("-32005"), "{error}");
-    assert!(error.contains("input 1 power 2 of 3"), "{error}");
-    let wallet_state = wallet.0.lock().unwrap();
-    assert!(
-        !wallet_state
+/// Signs a checkpoint with the keys `secret(n)`, each key once, so that a key gives the same
+/// signatures in every posted set.
+struct Signer {
+    psbt: bitcoin::Psbt,
+    signatures: std::collections::HashMap<u8, Vec<String>>,
+}
+
+impl Signer {
+    fn new(psbt: &bitcoin::Psbt) -> Self {
+        Self {
+            psbt: psbt.clone(),
+            signatures: Default::default(),
+        }
+    }
+
+    /// Row `r` holds, for each input, the signature of its signer `r` in `signers`, else of
+    /// `secret(200)`, a key of no configuration.
+    fn posted(&mut self, signers: &[&[u8]]) -> Vec<Vec<String>> {
+        let rows = signers.iter().map(|s| s.len()).max().unwrap_or(0);
+        (0..rows)
+            .map(|row| {
+                signers
+                    .iter()
+                    .enumerate()
+                    .map(|(input, s)| {
+                        self.signatures_of(s.get(row).copied().unwrap_or(200))[input].clone()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn signatures_of(&mut self, n: u8) -> &Vec<String> {
+        let psbt = &self.psbt;
+        self.signatures.entry(n).or_insert_with(|| {
+            let secp = Secp256k1::new();
+            let keypair = bitcoin::key::Keypair::from_secret_key(&secp, &secret(n));
+            let (_, signatures) = multisig::sign_spend_psbt(&secp, psbt.clone(), keypair).unwrap();
+            signatures.iter().map(|s| s.to_string()).collect()
+        })
+    }
+}
+
+/// `finalize_checkpoint_psbt` of `psbt` with the signatures `posted`: the wallet after the call
+/// and the response or the error.
+async fn finalize_with_signatures(
+    psbt: &bitcoin::Psbt,
+    posted: Vec<Vec<String>>,
+) -> (WalletRpc, Result<serde_json::Value, String>) {
+    let (_dir, wallet, data, mut params, _) = checkpoint_to_finalize(&[]).await;
+    params.unsigned_psbt_base64 =
+        base64::engine::general_purpose::STANDARD.encode(psbt.serialize());
+    params.signatures = posted;
+    let result = finalize(&data, &params).await;
+    (wallet, result)
+}
+
+/// Below the threshold of any input, also when the other inputs reach theirs or a key of another
+/// configuration signs the input, the provider answers a wait for signatures and neither tests
+/// nor sends a transaction.
+#[tokio::test]
+async fn finalize_checkpoint_psbt_below_the_threshold_of_any_input_answers_a_wait_and_sends_nothing(
+) {
+    let wait = format!(
+        "\"code\":{}",
+        RpcError::SignaturesMissing(String::new()).code()
+    );
+    // Configurations, signers per input, and the reason the error names
+    type Case = (
+        &'static [u8],
+        &'static [&'static [u8]],
+        Option<&'static str>,
+    );
+    let cases: &[Case] = &[
+        (&[0, 1], &[&[], &[]], None),
+        (&[2], &[&[21, 22]], None),
+        (&[0, 0], &[&[1, 3], &[1, 2]], None),
+        (&[0, 0], &[&[1, 2], &[1, 3]], None),
+        (&[0, 1], &[&[1, 3], &[11, 12, 14]], None),
+        (&[0, 1], &[&[1, 2], &[11, 12]], None),
+        (&[0, 1], &[&[1, 3, 11], &[11, 12, 14]], None),
+        (
+            &[3, 4],
+            &[&[1, 2, 3, 5, 6], &[1, 2, 3, 5, 6]],
+            Some("input 1 power 2 of 3"),
+        ),
+    ];
+    for (configurations, signers, reason) in cases {
+        let case = format!("configurations {configurations:?}, signers {signers:?}");
+        let psbt = checkpoint_of_configurations(configurations);
+
+        let posted = Signer::new(&psbt).posted(signers);
+        let (wallet, result) = finalize_with_signatures(&psbt, posted).await;
+
+        let error = result.expect_err(&format!("{case}: finalized below an input threshold"));
+        assert!(error.contains(&wait), "{case}: {error}");
+        if let Some(reason) = reason {
+            assert!(error.contains(reason), "{case}: {error}");
+        }
+        let state = wallet.0.lock().unwrap();
+        assert!(
+            !state
+                .calls
+                .iter()
+                .any(|call| call == "testmempoolaccept" || call == "sendrawtransaction"),
+            "{case}: {:?}",
+            state.calls
+        );
+        assert!(state.submitted.is_empty(), "{case}");
+    }
+}
+
+/// Every input exactly at the threshold of its configuration: the checkpoint is sent once, with
+/// the witness of every input.
+#[tokio::test]
+async fn finalize_checkpoint_psbt_at_the_threshold_of_every_input_sends_the_checkpoint() {
+    let cases: &[(&[u8], &[&[u8]])] = &[
+        (&[2], &[&[21, 22, 23]]),
+        (&[0], &[&[1, 2]]),
+        (&[1], &[&[11, 12, 14]]),
+        (&[0, 0], &[&[1, 2], &[1, 2]]),
+        (&[0, 1], &[&[1, 2], &[11, 12, 14]]),
+    ];
+    for (configurations, signers) in cases {
+        let case = format!("configurations {configurations:?}, signers {signers:?}");
+        let psbt = checkpoint_of_configurations(configurations);
+
+        let posted = Signer::new(&psbt).posted(signers);
+        let (wallet, result) = finalize_with_signatures(&psbt, posted).await;
+
+        let response: FinalizeCheckpointPsbtResponse =
+            serde_json::from_value(result.unwrap_or_else(|e| panic!("{case}: {e}"))).unwrap();
+        assert!(
+            response.tx.input.iter().all(|i| !i.witness.is_empty()),
+            "{case}"
+        );
+        let mut unsigned = response.tx.clone();
+        for input in &mut unsigned.input {
+            input.witness = bitcoin::Witness::new();
+        }
+        assert_eq!(unsigned, psbt.unsigned_tx, "{case}");
+        assert_eq!(response.txid, response.tx.compute_txid().to_string());
+        let state = wallet.0.lock().unwrap();
+        let sends = state
             .calls
             .iter()
-            .any(|call| call == "testmempoolaccept" || call == "sendrawtransaction"),
-        "{:?}",
-        wallet_state.calls
-    );
-    assert!(wallet_state.submitted.is_empty());
+            .filter(|call| *call == "sendrawtransaction")
+            .count();
+        assert_eq!(sends, 1, "{case}");
+        assert_eq!(state.submitted, vec![response.tx], "{case}");
+    }
+}
+
+/// Signatures of keys outside the configuration of an input, among them a key of the other
+/// input's configuration, are dropped: the checkpoint is the one without them.
+#[tokio::test]
+async fn finalize_checkpoint_psbt_drops_signatures_of_keys_outside_the_configuration_of_an_input() {
+    let psbt = checkpoint_of_configurations(&[0, 1]);
+    let mut signer = Signer::new(&psbt);
+    let mut finalized = Vec::new();
+    for signers in [
+        &[&[1, 2][..], &[11, 12, 14]][..],
+        &[&[1, 2, 11, 200], &[11, 12, 14, 1]],
+    ] {
+        let (_, result) = finalize_with_signatures(&psbt, signer.posted(signers)).await;
+        let response: FinalizeCheckpointPsbtResponse =
+            serde_json::from_value(result.unwrap_or_else(|e| panic!("{signers:?}: {e}"))).unwrap();
+        finalized.push(response.tx);
+    }
+
+    assert_eq!(finalized[1], finalized[0]);
 }
 
 /// The batch-transfer transaction of `params`.
