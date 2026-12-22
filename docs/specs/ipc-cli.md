@@ -203,7 +203,7 @@ ipc-cli cross-msg release [--from <address>] --subnet <id> btc --to <address> <s
 ```
 
 - Parameters: `--to` is the Bitcoin L1 address to pay.
-- Action: a withdrawal on the subnet, which a later [checkpoint](transactions/checkpoint.md) pays. The gateway refuses a withdrawal below 546 sat or that is not a whole number of satoshis, and does not check the address (**unimplemented**). A withdrawal to an address that is not a Bitcoin L1 address of the network is lost ([creating the checkpoint](transactions/checkpoint.md#creating-the-transaction)).
+- Action: a withdrawal on the subnet, which a later [checkpoint](transactions/checkpoint.md) pays. The gateway refuses a withdrawal below 546 sat or that is not a whole number of satoshis, and does not check the address. A withdrawal to an address that is not a Bitcoin L1 address of the network is lost ([creating the checkpoint](transactions/checkpoint.md#creating-the-transaction)).
 - Returns: `release performed in epoch: <subnet height>`.
 
 ### Transfer BTC to another subnet
@@ -213,7 +213,7 @@ ipc-cli cross-msg transfer [--source-gateway-address <address>] --source-subnet 
 ```
 
 - Parameters: `--source-gateway-address` defaults to the gateway of the configuration file, `--source-address` to the default key.
-- Action: a cross-subnet transfer on the source subnet, which a [batch-transfer transaction](transactions/batch-transfer.md) carries. The gateway refuses a transfer below 330 sat or that is not a whole number of satoshis (**unimplemented**).
+- Action: a cross-subnet transfer on the source subnet, which a [batch-transfer transaction](transactions/batch-transfer.md) carries. The gateway refuses a transfer below 330 sat or that is not a whole number of satoshis.
 - Returns: `transfer performed in epoch: <subnet height>`.
 
 ### Transfer an ERC20 token to another subnet
