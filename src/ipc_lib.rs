@@ -2640,6 +2640,20 @@ impl IpcCheckpointSubnetMsg {
         let checkpoint_number = subnet_state.last_checkpoint_number.map_or(0, |n| n + 1);
         let epoch = subnet_state.epoch;
 
+        if let Some(n) = subnet_state.last_checkpoint_number {
+            let last = db.get_checkpoint_txn(txn, self.subnet_id, n)?;
+            if last.is_some_and(|last| self.checkpoint_height < last.checkpoint_height) {
+                return Err(IpcValidateError::InvalidField(
+                    "checkpoint_height",
+                    format!(
+                        "Subnet height {} is below that of the last recorded checkpoint",
+                        self.checkpoint_height
+                    ),
+                )
+                .into());
+            }
+        }
+
         // The adopted configuration is `Some` for a rotation checkpoint
         let (last_change_number, committee_number, checkpoint_epoch, adopted) =
             if self.is_rotation_checkpoint {

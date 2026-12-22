@@ -528,6 +528,70 @@ fn a_second_batch_transfer_for_the_same_checkpoint_is_rejected() {
 }
 
 #[test]
+fn a_checkpoint_below_the_last_recorded_height_is_not_recorded() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    save_subnets(&db, &[&source]);
+    let last = checkpoint_msg(&source, 5, vec![], vec![]);
+    record_checkpoint(&db, &last, &checkpoint_tx(&last, &source));
+
+    // A configuration update that the lower checkpoint applies
+    let secp = Secp256k1::new();
+    let key = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[1; 32]).unwrap());
+    let mut wtxn = db.write_txn().unwrap();
+    db.add_stake_change(
+        &mut wtxn,
+        source.id,
+        db::StakeChangeRequest {
+            change: db::StakingChange::Deposit {
+                amount: Amount::from_sat(1_000),
+            },
+            validator_xpk: key.x_only_public_key().0,
+            validator_subnet_address: alloy_primitives::Address::ZERO,
+            configuration_number: 1,
+            committee_after_change: source.committee.clone(),
+            block_height: CHECKPOINT_BLOCK,
+            block_hash: block_hash(),
+            checkpoint_block_height: None,
+            checkpoint_block_hash: None,
+            txid: Txid::all_zeros(),
+        },
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let mut lower = checkpoint_msg(&source, 4, vec![], vec![]);
+    lower.next_committee_configuration_number = 1;
+    let tx = checkpoint_tx(&lower, &source);
+    let mut txn = db.write_txn().unwrap();
+    rejected(
+        lower.save_to_db(
+            &db,
+            &mut txn,
+            CHECKPOINT_BLOCK + 1,
+            block_hash(),
+            tx.compute_txid(),
+        ),
+        "checkpoint_height",
+    );
+    txn.commit().unwrap();
+
+    let state = db.get_subnet_state(source.id).unwrap().unwrap();
+    assert_eq!(state.last_checkpoint_number, Some(0));
+    assert_eq!(
+        db.get_checkpoint(source.id, 0)
+            .unwrap()
+            .unwrap()
+            .checkpoint_height,
+        5
+    );
+    assert!(db.get_checkpoint(source.id, 1).unwrap().is_none());
+    let update = db.get_stake_change(source.id, 1).unwrap().unwrap();
+    assert_eq!(update.checkpoint_block_height, None);
+}
+
+#[test]
 fn only_a_checkpoint_transaction_with_batch_data_has_a_commitment_output() {
     set_test_fvm_network();
     let source = test_utils::generate_subnet(3);
