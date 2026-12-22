@@ -541,8 +541,12 @@ struct WalletState {
     funds: Vec<ListUnspentResultEntry>,
     /// In the mempool
     submitted: Vec<bitcoin::Transaction>,
-    /// In a Bitcoin block
+    /// In a Bitcoin block, with all outputs spent
     confirmed: Vec<bitcoin::Transaction>,
+    /// Outputs of transactions the node does not know
+    missing: Vec<OutPoint>,
+    /// Another copy of the transaction that this method gets reaches the mempool just before
+    copy_before: Option<&'static str>,
     tip: u64,
     /// The next `sendrawtransaction` is refused by the node
     fail_next_send: bool,
@@ -697,16 +701,31 @@ impl jsonrpc::client::Transport for WalletRpc {
             "signrawtransactionwithwallet" => serde_json::json!({"hex": args[0], "complete": true}),
             "testmempoolaccept" => {
                 let hexes: Vec<String> = serde_json::from_value(args[0].clone()).unwrap();
-                let state = self.0.lock().unwrap();
+                let mut state = self.0.lock().unwrap();
                 serde_json::json!(hexes
                     .iter()
                     .map(|raw| {
                         let tx: bitcoin::Transaction =
                             bitcoin::consensus::deserialize(&hex::decode(raw).unwrap()).unwrap();
-                        if tx.input.iter().any(|i| state.spent(&i.previous_output)) {
-                            serde_json::json!({"txid": tx.compute_txid(), "allowed": false, "reject-reason": "txn-mempool-conflict"})
+                        if state.copy_before == Some("testmempoolaccept") {
+                            state.copy_before = None;
+                            state.submitted.push(tx.clone());
+                        }
+                        let txid = tx.compute_txid();
+                        let reason = if txids(&state.submitted).contains(&txid) {
+                            Some("txn-already-in-mempool")
+                        } else if txids(&state.confirmed).contains(&txid)
+                            || tx.input.iter().any(|i| state.missing.contains(&i.previous_output))
+                        {
+                            Some("missing-inputs")
+                        } else if tx.input.iter().any(|i| state.spent(&i.previous_output)) {
+                            Some("txn-mempool-conflict")
                         } else {
-                            serde_json::json!({"txid": tx.compute_txid(), "allowed": true})
+                            None
+                        };
+                        match reason {
+                            Some(reason) => serde_json::json!({"txid": txid, "allowed": false, "reject-reason": reason}),
+                            None => serde_json::json!({"txid": txid, "allowed": true}),
                         }
                     })
                     .collect::<Vec<_>>())
@@ -768,6 +787,20 @@ impl jsonrpc::client::Transport for WalletRpc {
                     gate.wait();
                 }
                 let mut state = self.0.lock().unwrap();
+                if state.copy_before == Some("sendrawtransaction") {
+                    state.copy_before = None;
+                    state.submitted.push(tx);
+                    return Ok(jsonrpc::Response {
+                        result: None,
+                        error: Some(jsonrpc::error::RpcError {
+                            code: -26,
+                            message: "txn-already-in-mempool".to_string(),
+                            data: None,
+                        }),
+                        id: request.id,
+                        jsonrpc: Some("2.0".into()),
+                    });
+                }
                 if std::mem::take(&mut state.fail_next_send) {
                     return Ok(jsonrpc::Response {
                         result: None,
@@ -1112,10 +1145,19 @@ async fn finalize_checkpoint_psbt_sends_the_batch_transfer_of_a_checkpoint_the_n
             let mut state = wallet.0.lock().unwrap();
             state.confirmed = std::mem::take(&mut state.submitted);
         }
+        let earlier_calls = wallet.0.lock().unwrap().calls.len();
 
         let response = finalize(&data, &with_batch).await.unwrap();
 
         let state = wallet.0.lock().unwrap();
+        // Only the batch-transfer transaction is tested and sent
+        for method in ["testmempoolaccept", "sendrawtransaction"] {
+            let count = state.calls[earlier_calls..]
+                .iter()
+                .filter(|c| *c == method)
+                .count();
+            assert_eq!(count, 1, "{method}, in a Bitcoin block: {in_block}");
+        }
         let expected = if in_block {
             vec![batch_transfer]
         } else {
@@ -1128,6 +1170,51 @@ async fn finalize_checkpoint_psbt_sends_the_batch_transfer_of_a_checkpoint_the_n
         );
         assert_eq!(response["already_held"], serde_json::json!([checkpoint]));
     }
+}
+
+/// Another relayer's copy of the checkpoint reaches the node after the lookup, before
+/// `testmempoolaccept` or before `sendrawtransaction`: the checkpoint counts as submitted and
+/// the batch-transfer transaction is sent.
+#[tokio::test]
+async fn finalize_checkpoint_psbt_counts_a_copy_of_the_checkpoint_sent_meanwhile_as_submitted() {
+    for method in ["testmempoolaccept", "sendrawtransaction"] {
+        let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
+        params.signatures = posted;
+        let (params, checkpoint, batch_transfer) = with_batch_transfer(&params);
+        wallet.0.lock().unwrap().copy_before = Some(method);
+
+        let response = finalize(&data, &params)
+            .await
+            .unwrap_or_else(|e| panic!("copy before {method}: {e}"));
+
+        assert_eq!(
+            txids(&wallet.0.lock().unwrap().submitted),
+            vec![checkpoint, batch_transfer],
+            "copy before {method}"
+        );
+        assert_eq!(response["already_held"], serde_json::json!([checkpoint]));
+    }
+}
+
+/// An input whose parent transaction the node does not know: the error is the node's
+/// missing-inputs reason, not a spent input.
+#[tokio::test]
+async fn finalize_checkpoint_psbt_with_an_input_of_an_unknown_transaction_gives_the_node_reason() {
+    let (_dir, wallet, data, mut params, posted) = checkpoint_to_finalize(&[1, 2, 3]).await;
+    params.signatures = posted;
+    let psbt = bitcoin::Psbt::deserialize(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&params.unsigned_psbt_base64)
+            .unwrap(),
+    )
+    .unwrap();
+    wallet.0.lock().unwrap().missing = vec![psbt.unsigned_tx.input[0].previous_output];
+
+    let error = finalize(&data, &params).await.unwrap_err();
+
+    assert!(error.contains("missing-inputs"), "{error}");
+    assert!(!error.contains("input spent"), "{error}");
+    assert!(wallet.0.lock().unwrap().submitted.is_empty());
 }
 
 /// A checkpoint and a batch-transfer transaction that the node both holds: success, nothing sent.

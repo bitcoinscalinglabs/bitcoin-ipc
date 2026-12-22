@@ -272,32 +272,59 @@ pub fn submit_to_mempool(
     Ok(())
 }
 
-/// Sends `tx` to the mempool on its own. Returns `false` when the node already holds `tx`, in its
-/// mempool or in a Bitcoin block (looked up with the transaction index), and `true` when `tx` is
-/// sent now. The error names the transaction that spent an input of `tx` when the mempool holds
-/// it, else the spent input.
+/// Sends `tx` to the mempool on its own. Returns `false` when the node already holds `tx`, also
+/// when another copy of `tx` reaches the node during the call, and `true` when `tx` is sent now.
+/// The error names the transaction that spent an input of `tx` when the mempool holds it, else
+/// the spent input.
 pub fn submit_transaction(rpc: &Client, tx: &Transaction) -> Result<bool, BitcoinUtilsError> {
     let txid = tx.compute_txid();
+    if node_holds(rpc, &txid)? {
+        return Ok(false);
+    }
+    let error = match test_and_send(rpc, tx) {
+        Ok(()) => return Ok(true),
+        Err(e) => e,
+    };
+    if node_holds(rpc, &txid)? {
+        return Ok(false);
+    }
+    match error {
+        BitcoinUtilsError::MempoolAcceptanceFailed(reason) => {
+            Err(spent_input(rpc, tx)?.unwrap_or(BitcoinUtilsError::MempoolAcceptanceFailed(reason)))
+        }
+        e => Err(e),
+    }
+}
+
+/// Whether the node holds `txid`, in its mempool or in a Bitcoin block (transaction index).
+fn node_holds(rpc: &Client, txid: &Txid) -> Result<bool, BitcoinUtilsError> {
     match rpc.call::<serde_json::Value>("getrawtransaction", &[serde_json::json!(txid)]) {
-        Ok(_) => return Ok(false),
+        Ok(_) => Ok(true),
         // -5: no such transaction
         Err(bitcoincore_rpc::Error::JsonRpc(bitcoincore_rpc::jsonrpc::Error::Rpc(e)))
-            if e.code == -5 => {}
-        Err(e) => return Err(e.into()),
+            if e.code == -5 =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
     }
+}
+
+/// Tests `tx` for mempool acceptance and sends it. A rejection is `MempoolAcceptanceFailed`.
+fn test_and_send(rpc: &Client, tx: &Transaction) -> Result<(), BitcoinUtilsError> {
     // A raw call: bitcoincore-rpc 0.19 requires `allowed` in every entry
     let entries: Vec<MempoolAcceptEntry> =
         rpc.call("testmempoolaccept", &[serde_json::json!([tx.raw_hex()])])?;
     if let Some(reason) = mempool_rejection(&entries) {
-        return Err(
-            spent_input(rpc, tx)?.unwrap_or(BitcoinUtilsError::MempoolAcceptanceFailed(reason))
-        );
+        return Err(BitcoinUtilsError::MempoolAcceptanceFailed(reason));
     }
     rpc.send_raw_transaction(tx.raw_hex())?;
-    Ok(true)
+    Ok(())
 }
 
-/// The error for the first input of `tx` that another transaction spent, `None` if none is spent.
+/// The error for the first input of `tx` that another transaction spent, `None` if no spending is
+/// established: no mempool transaction spends an input, and no input of a transaction the node
+/// holds is spent.
 fn spent_input(
     rpc: &Client,
     tx: &Transaction,
@@ -321,9 +348,10 @@ fn spent_input(
     }
     for input in &tx.input {
         let outpoint = input.previous_output;
-        if rpc
-            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?
-            .is_none()
+        if node_holds(rpc, &outpoint.txid)?
+            && rpc
+                .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?
+                .is_none()
         {
             return Ok(Some(BitcoinUtilsError::InputSpent(outpoint.to_string())));
         }
