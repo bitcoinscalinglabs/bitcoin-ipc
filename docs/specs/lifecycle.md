@@ -175,7 +175,7 @@ The subnet's *parent finality* is the latest Bitcoin L1 height that the subnet h
 
 A validator provides four kinds of signatures, all with its validator key except the EOTS vote:
 
-- **Checkpoint signature**: on the subnet's [checkpoint data](transactions/checkpoint.md#creating-the-transaction), by the subnet's configuration at that checkpoint ([applying configuration updates](#applying-configuration-updates-in-the-subnet)).
+- **Checkpoint signature**: on the subnet's [checkpoint data](transactions/checkpoint.md#creating-the-transaction), by the subnet's configuration at that checkpoint ([applying configuration updates](#applying-configuration-updates-in-the-subnet)). The validator sends its [fee estimate](encoding.md#fee-rate) with it. The subnet accepts both only from the validator that signed (fee estimate **unimplemented**).
 - **Bitcoin signatures**: one per input of the checkpoint transaction, by the configuration that locks or names that input ([inputs](transactions/checkpoint.md#inputs)). Each input names its keys, so Bitcoin L1 needs no list of signers.
 - **Slash pre-signature**: on the slash transaction of a collateral UTXO or unbonding output, by the configuration that its slash leaf names ([slash pre-signatures](slashing.md#slash-pre-signatures)).
 - **EOTS vote**: on a subnet block, with the EOTS key, by the [validator set](slashing.md#casting-an-eots-vote) at its height.
