@@ -138,12 +138,13 @@ fn test_ue_collaterals_round_trip_and_spend() {
         .set_ue_collateral_spent(&mut txn, &unknown, spend)
         .is_err());
     txn.commit().unwrap();
-    assert!(db
-        .get_ue_collateral_by_outpoint(&a.outpoint)
-        .unwrap()
-        .unwrap()
-        .spent
-        .is_some());
+    assert_eq!(
+        db.get_ue_collateral_by_outpoint(&a.outpoint)
+            .unwrap()
+            .unwrap()
+            .spent,
+        Some(spend)
+    );
     assert!(db
         .get_ue_collateral(subnet_id, a.join_txid, &a.pubkey)
         .unwrap()
@@ -536,6 +537,46 @@ fn test_saved_transaction_keeps_its_txid_without_witnesses() {
     db.delete_transaction(&mut wtxn, &txid).unwrap();
     wtxn.commit().unwrap();
     assert!(db.get_transaction(&txid).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_spend_keeps_its_bitcoin_height_and_spending_txid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let spend = Spend {
+        height: 12,
+        txid: create_rand_txid(),
+    };
+    let fund = OutPoint::new(create_rand_txid(), 1);
+    let saved = OutPoint::new(create_rand_txid(), 0);
+    {
+        let db = HeedDb::new(path, false).await.unwrap();
+        let mut txn = db.write_txn().unwrap();
+        db.put_fund_utxo(
+            &mut txn,
+            &FundUtxo {
+                subnet_id: generate_subnet_id(),
+                outpoint: fund,
+                value: Amount::from_sat(100_000),
+                committee_number: 0,
+                accepted_height: 10,
+                accepted_txid: fund.txid,
+                spent: Some(spend),
+            },
+        )
+        .unwrap();
+        // A spend before the monitor accepts the output
+        db.put_saved_output_spend(&mut txn, &saved, &spend).unwrap();
+        txn.commit().unwrap();
+    }
+    let db = HeedDb::new(path, false).await.unwrap();
+    let txn = db.read_txn().unwrap();
+    let record = db.get_fund_utxo_txn(&txn, &fund).unwrap().unwrap();
+    assert_eq!(record.spent, Some(spend));
+    assert_eq!(
+        db.get_saved_output_spend_txn(&txn, &saved).unwrap(),
+        Some(spend)
+    );
 }
 
 #[test]

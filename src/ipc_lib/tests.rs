@@ -5799,6 +5799,20 @@ fn a_group_output_spent_before_the_batch_transfer_is_not_a_fund_utxo() {
         test_utils::set_last_processed(&db, REVEAL_BLOCK + 1);
 
         assert_eq!(credited(&db, &dest), vec![1_000], "spent at {spent_at}");
+        let rtxn = db.read_txn().unwrap();
+        let record = db
+            .get_fund_utxo_txn(&rtxn, &output_paying(&tx, &dest.committee))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.spent,
+            Some(db::Spend {
+                height: spent_at,
+                txid: spend.compute_txid()
+            }),
+            "spent at {spent_at}"
+        );
+        drop(rtxn);
         for height in CHECKPOINT_BLOCK..=REVEAL_BLOCK + 1 {
             assert!(
                 fund_utxos_at(&db, &dest, height).is_empty(),
