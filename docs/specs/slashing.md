@@ -99,6 +99,8 @@ The execution of subnet blocks uses the subnet final height.
   - First signing. When its node executes the subnet block that raises the subnet final height to `h + 1` or above, the validator broadcasts its checkpoint signature and its Bitcoin signatures of the checkpoint of `h`, once.
   - Re-signing. When its node executes a subnet block whose height is a multiple of `bottomup_check_period`, after that subnet block's checkpoint, the validator checks every earlier final checkpoint. It broadcasts its checkpoint signature if the checkpoint signatures have not reached the quorum, and its Bitcoin signatures if the checkpoint is above `h_c`, that is, the monitor has not recorded it. It broadcasts only signatures that the subnet does not hold.
 
+  While its node synchronizes from subnet blocks, the validator broadcasts no signatures, and its first re-signing afterwards checks the checkpoints it skipped.
+
   A signature that fails for one checkpoint must not keep the validator from signing the next.
 - The relayer reads heights, events and checkpoint bundles from the subnet with the `finalized` tag of the Ethereum JSON-RPC API.
 - A top-down message counts only once the subnet block that executes it is final.
