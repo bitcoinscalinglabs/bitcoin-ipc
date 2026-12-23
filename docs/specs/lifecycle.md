@@ -192,6 +192,8 @@ Checkpoints pay their fees from the subnet's *fee reserve*, a part of its fund U
 - The monitor seats no validator that has not paid its share ([C_1](#computing-configuration-c_1), [C_e](#computing-configuration-c_e-for-e--2)). No validator can opt out.
 - Anyone may pay for a validator. The provider of a validator pays the validator's share automatically from its wallet, once its monitor has processed the cutoff that starts the epoch, and in epoch 0 with the validator's join.
 
+**Future work.** Users supply the fee reserve instead of fee top-up transactions: each withdrawal output pays its own Bitcoin fee.
+
 ### Collateral refresh
 
 Every collateral UTXO must move once per epoch to the newest configuration, so that no seated collateral UTXO stays locked under a configuration whose validators have exited (collateral refresh **unimplemented**). A checkpoint moves a collateral UTXO with a *refresh pair*: an input that spends the collateral UTXO and the output at the same index that recreates it ([checkpoint format](transactions/checkpoint.md#transaction-format)).
