@@ -1277,17 +1277,7 @@ impl IpcFundSubnetMsg {
 
         self.validate_for_subnet(&genesis_info, &subnet_state)?;
 
-        // The current configuration or the previous one; the K/2 window is not implemented
-        let mut paid = None;
-        for epoch in subnet_state.epoch.saturating_sub(1)..=subnet_state.epoch {
-            let Some(number) = epoch_committee_number(db, txn, self.subnet_id, epoch)? else {
-                continue;
-            };
-            let multisig = configuration_multisig(db, txn, self.subnet_id, number)?;
-            if multisig.is_some_and(|m| m.script_pubkey() == *script_pubkey) {
-                paid = Some(number);
-            }
-        }
+        let paid = paid_configuration(db, txn, self.subnet_id, subnet_state.epoch, script_pubkey)?;
         let Some(committee_number) = paid else {
             return Err(IpcValidateError::InvalidMsg(format!(
                 "Output 1 does not pay the multisig of the current or the previous configuration of subnet {}",
@@ -2208,17 +2198,23 @@ impl IpcCheckpointSubnetMsg {
 
     /// Leaves out the transfers of 0 sat, to a destination that is not active or to be killed at
     /// Bitcoin height `parent_finality_height`, or to a destination whose transfer output would be
-    /// below the dust limit. Sets the multisig address of the remaining destinations.
+    /// below the dust limit. Sets the multisig address that each remaining destination has at
+    /// that height.
     pub fn update_subnets_for_transfer<D: db::DatabaseCore>(
         &mut self,
         db: &D,
         parent_finality_height: u64,
     ) -> Result<(), IpcLibError> {
+        let txn = db.read_txn()?;
         let mut kept = Vec::new();
         let mut dust_limits = BTreeMap::new();
         for mut transfer in std::mem::take(&mut self.transfers) {
             let destination = db
-                .get_subnet_state(transfer.destination_subnet_id)?
+                .get_subnet_state_at_txn(
+                    &txn,
+                    transfer.destination_subnet_id,
+                    parent_finality_height,
+                )?
                 .filter(|subnet| subnet.receives_transfers_at(parent_finality_height));
             match destination {
                 Some(subnet) if transfer.amount > Amount::ZERO => {
@@ -2317,12 +2313,13 @@ impl IpcCheckpointSubnetMsg {
             committee != next_committee || self.is_kill_checkpoint,
             fee_rate,
             unspent,
+            P2TR_DUST_LIMIT,
         )
     }
 
-    /// The checkpoint PSBT: fund inputs from `unspent`, locked under `signer`, change to
-    /// `change_address`, and with `exhaust_unspent` every input of `unspent` (a rotation or
-    /// the kill checkpoint).
+    /// The checkpoint PSBT: fund inputs from `unspent` in its order, locked under `signer`,
+    /// a change of at least `min_deposit` to `change_address`, and with `exhaust_unspent`
+    /// every input of `unspent` (a rotation or the kill checkpoint).
     pub fn build_checkpoint_psbt(
         &self,
         signer: &CheckpointSigner,
@@ -2330,6 +2327,7 @@ impl IpcCheckpointSubnetMsg {
         exhaust_unspent: bool,
         fee_rate: bitcoin::FeeRate,
         unspent: &[bitcoincore_rpc::json::ListUnspentResultEntry],
+        min_deposit: Amount,
     ) -> Result<bitcoin::Psbt, IpcLibError> {
         debug!(
             "Creating checkpoint transactions for subnet_id={}",
@@ -2415,6 +2413,12 @@ impl IpcCheckpointSubnetMsg {
         //
 
         let committee_keys = signer.keys.clone();
+        // A kill checkpoint has no change: its remainder goes to the unstake outputs
+        let min_change = if self.is_kill_checkpoint {
+            P2TR_DUST_LIMIT
+        } else {
+            min_deposit
+        };
 
         let mut checkpoint_tx = multisig::construct_spend_unsigned_transaction(
             &committee_keys,
@@ -2425,6 +2429,7 @@ impl IpcCheckpointSubnetMsg {
             &tx_outs,
             &fee_rate,
             multisig::CHECKPOINT_CONSOLIDATION_LIMIT,
+            min_change,
         )?;
 
         // dbg!(&checkpoint_tx);
@@ -2439,6 +2444,14 @@ impl IpcCheckpointSubnetMsg {
             "Checkpoint has {} of change going to {}",
             change_amount, committee_change_address
         );
+
+        // Without a change output, the remainder is below `min_deposit`
+        if !self.is_kill_checkpoint && checkpoint_tx.output.len() == tx_outs.len() {
+            return Err(multisig::MultisigError::CoinSelectionFailed(format!(
+                "Insufficient funds for a change of at least {min_deposit}"
+            ))
+            .into());
+        }
 
         // If this is a kill checkpoint, we should not have any change
         // we split it among the unstake outputs proportionally
@@ -2491,6 +2504,7 @@ impl IpcCheckpointSubnetMsg {
                     &tx_outs,
                     &fee_rate,
                     multisig::CHECKPOINT_CONSOLIDATION_LIMIT,
+                    min_change,
                 )?;
             }
         }
@@ -2507,6 +2521,7 @@ impl IpcCheckpointSubnetMsg {
             &tx_outs,
             &fee_rate,
             multisig::CHECKPOINT_CONSOLIDATION_LIMIT,
+            min_change,
         )?;
 
         debug!("Checkpoint TX: {checkpoint_tx:?}");
@@ -3746,8 +3761,63 @@ fn signed_committee_number(subnet_state: &db::SubnetState) -> u64 {
     }
 }
 
+/// The number of the configuration of `epoch` or of the epoch before whose multisig is
+/// `script_pubkey`; the K/2 window is not implemented
+fn paid_configuration<D: db::DatabaseCore>(
+    db: &D,
+    txn: &RoTxn,
+    subnet_id: SubnetId,
+    epoch: u64,
+    script_pubkey: &bitcoin::Script,
+) -> Result<Option<u64>, IpcLibError> {
+    let mut paid = None;
+    for epoch in epoch.saturating_sub(1)..=epoch {
+        let Some(number) = epoch_committee_number(db, txn, subnet_id, epoch)? else {
+            continue;
+        };
+        let multisig = configuration_multisig(db, txn, subnet_id, number)?;
+        if multisig.is_some_and(|m| m.script_pubkey() == *script_pubkey) {
+            paid = Some(number);
+        }
+    }
+    Ok(paid)
+}
+
+/// Records output `vout` of `tx`, an accepted multisig join or stake in the Bitcoin block at
+/// `height`, as a fund UTXO if it pays the multisig of the current configuration of the subnet
+/// or of the previous one.
+pub fn record_collateral_output<D: db::DatabaseCore>(
+    db: &D,
+    txn: &mut RwTxn,
+    subnet_id: SubnetId,
+    tx: &Transaction,
+    vout: u32,
+    height: u64,
+) -> Result<(), IpcLibError> {
+    let Some(output) = tx.output.get(vout as usize) else {
+        return Ok(());
+    };
+    let epoch = db
+        .get_subnet_state_txn(txn, subnet_id)?
+        .map_or(0, |subnet| subnet.epoch);
+    if let Some(number) = paid_configuration(db, txn, subnet_id, epoch, &output.script_pubkey)? {
+        let txid = tx.compute_txid();
+        fund_utxos::record_accepted(
+            db,
+            txn,
+            subnet_id,
+            bitcoin::OutPoint::new(txid, vout),
+            output.value,
+            number,
+            height,
+            txid,
+        )?;
+    }
+    Ok(())
+}
+
 /// The multisig of configuration `number` of the subnet (`C_wlist` for number 0)
-fn configuration_multisig<D: db::DatabaseCore>(
+pub(crate) fn configuration_multisig<D: db::DatabaseCore>(
     db: &D,
     txn: &RoTxn,
     subnet_id: SubnetId,

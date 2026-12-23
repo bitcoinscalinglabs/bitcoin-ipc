@@ -1,0 +1,83 @@
+# Test a batch-transfer transaction included in a later Bitcoin block than its checkpoint
+#
+# Scenario:
+# - Two subnets (subnet1, subnet2) with 4 validators each
+# - A native transfer from subnet1 to subnet2 in a checkpoint at Bitcoin block 110, whose
+#   batch-transfer transaction is held back until Bitcoin block 112
+# - Until then the checkpoint has no batch-transfer transaction and subnet2 is not credited
+# - From Bitcoin block 112 subnet2 is credited once, also after a further Bitcoin block
+
+setup
+validator1
+validator2
+validator3
+validator4
+subnet1
+whitelist validator1 validator2 validator3 validator4
+min 4
+subnet2
+whitelist validator1 validator2 validator3 validator4
+min 4
+
+scenario
+
+block 102
+create subnet1
+create subnet2
+
+block 103
+join subnet1 validator1 100_000_000
+join subnet1 validator2 100_000_000
+join subnet1 validator3 100_000_000
+join subnet1 validator4 100_000_000
+
+join subnet2 validator1 100_000_000
+join subnet2 validator2 100_000_000
+join subnet2 validator3 100_000_000
+join subnet2 validator4 100_000_000
+
+deposit subnet1 validator1 100_000_000
+deposit subnet2 validator1 100_000_000
+
+# The first checkpoint of subnet2 activates it and leaves its change as a fund UTXO
+block 105
+checkpoint subnet2
+
+block 110
+transfer subnet1 subnet2 0x0000000000000000000000000000000000000001 100_000
+checkpoint subnet1 @held
+
+block 111
+
+read fund_utxos subnet2
+expect result.count = 1
+expect result.balance = 99_996_937
+
+# the deposit of subnet2
+read rootnet_msgs subnet2
+expect result.count = 1
+
+block 112
+batch-transfer subnet1
+
+block 113
+
+read fund_utxos subnet2
+expect result.count = 2
+expect result.balance = 100_096_937
+expect result.1.accepted_height = 112
+expect result.1.value = 100_000
+
+read rootnet_msgs subnet2
+expect result.count = 2
+expect result.1.kind = fund
+expect result.1.amount = 100_000
+
+block 114
+
+read fund_utxos subnet2
+expect result.count = 2
+expect result.balance = 100_096_937
+
+read rootnet_msgs subnet2
+expect result.count = 2

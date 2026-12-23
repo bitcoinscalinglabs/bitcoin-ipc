@@ -3845,6 +3845,75 @@ fn test_unstake_collateral_unknown_signature() {
     }
 }
 
+/// The remainder of a kill checkpoint goes to the unstake outputs, also below `min_deposit`.
+#[test]
+fn test_kill_checkpoint_distributes_a_remainder_below_min_deposit() {
+    let subnet = test_utils::generate_subnet(3);
+    let unstakes: Vec<_> = subnet
+        .committee
+        .validators
+        .iter()
+        .map(|v| IpcUnstake {
+            amount: Amount::from_sat(300_000),
+            address: v.backup_address.clone(),
+            pubkey: v.pubkey,
+        })
+        .collect();
+    let paid: Amount = unstakes.iter().map(|u| u.amount).sum();
+    let checkpoint_msg = IpcCheckpointSubnetMsg {
+        subnet_id: subnet.id,
+        checkpoint_hash: bitcoin::hashes::sha256::Hash::from_byte_array([42u8; 32]),
+        checkpoint_height: 50,
+        withdrawals: vec![],
+        transfers: vec![],
+        token_registrations: vec![],
+        token_supply_adjustments: vec![],
+        token_transfers: vec![],
+        slash_signatures: vec![],
+        unstakes,
+        change_address: None,
+        change_output: None,
+        next_committee_configuration_number: 1,
+        is_kill_checkpoint: true,
+        is_rotation_checkpoint: false,
+    };
+    let address = subnet.committee.address_checked();
+    let unspent = vec![bitcoincore_rpc::json::ListUnspentResultEntry {
+        txid: bitcoin::Txid::from_str(
+            "f61b1742ca13176464adb3cb66050c00787bb3a4eead37e985f2df1e37718126",
+        )
+        .unwrap(),
+        vout: 0,
+        address: None,
+        label: None,
+        redeem_script: None,
+        witness_script: None,
+        script_pub_key: address.script_pubkey(),
+        amount: paid + Amount::from_sat(104_000),
+        descriptor: None,
+        spendable: true,
+        solvable: true,
+        safe: true,
+        confirmations: 6,
+    }];
+
+    let psbt = checkpoint_msg
+        .build_checkpoint_psbt(
+            &CheckpointSigner::of_committee(&subnet.committee),
+            &address,
+            true,
+            TEST_FEE_RATE,
+            &unspent,
+            Amount::from_sat(1_000_000),
+        )
+        .unwrap();
+
+    let outputs = &psbt.unsigned_tx.output;
+    assert_eq!(outputs.len(), 4, "no change output");
+    let total: Amount = outputs[1..].iter().map(|out| out.value).sum();
+    assert!(total > paid + Amount::from_sat(90_000), "{total}");
+}
+
 #[test]
 fn test_kill_checkpoint_change_distribution() {
     let subnet = test_utils::generate_subnet(3);

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use heed::{RoTxn, RwTxn};
-use log::{debug, error, info, trace, warn};
+use log::{debug, error, info, warn};
 use thiserror::Error;
 use tokio::signal;
 use tokio::time::Duration;
@@ -84,7 +84,6 @@ async fn main() {
     // Init the bitcoincore_rpc client
 
     let btc_rpc = bitcoin_utils::make_rpc_client_from_env();
-    let btc_watchonly_rpc = bitcoin_utils::make_watchonly_rpc_client_from_env();
     bitcoin_utils::check_node(&btc_rpc).unwrap_or_else(|e| panic!("{e}"));
 
     // Set correct fvm network
@@ -108,7 +107,6 @@ async fn main() {
     let mut monitor = Monitor::new(
         db,
         btc_rpc,
-        btc_watchonly_rpc,
         sync_batch_size,
         poll_interval,
         cancel_token.clone(),
@@ -187,27 +185,15 @@ fn is_retryable(e: &MonitorError) -> bool {
     matches!(e, MonitorError::BitcoinRpcError(_))
 }
 
-/// Side-effects that need to be executed after processing blocks
-#[derive(Debug)]
-enum SideEffect {
-    ImportAddress {
-        address: bitcoin::Address,
-        label: String,
-        timestamp: u32, // block.header.time
-    },
-}
-
 // TODO use generics for rpc + add a trait for the monitor
 struct Monitor<D: Database> {
     db: D,
     rpc: bitcoincore_rpc::Client,
-    watchonly_rpc: bitcoincore_rpc::Client,
     sync_batch_size: u64,
     check_interval: Duration,
     /// Height of the next Bitcoin block to process.
     next_height: u64,
     cancel_token: CancellationToken,
-    side_effects: Vec<SideEffect>,
     reward_tracker: Option<RewardTracker>,
 }
 
@@ -218,7 +204,6 @@ where
     fn new(
         db: D,
         rpc: bitcoincore_rpc::Client,
-        watchonly_rpc: bitcoincore_rpc::Client,
         sync_batch_size: u64,
         check_interval: Duration,
         cancel_token: CancellationToken,
@@ -226,12 +211,10 @@ where
         Self {
             db,
             rpc,
-            watchonly_rpc,
             sync_batch_size,
             check_interval,
             cancel_token,
             next_height: 0,
-            side_effects: Vec::new(),
             reward_tracker: None,
         }
     }
@@ -308,9 +291,6 @@ where
             }
         }
 
-        // Process any collected side effects
-        self.process_side_effects()?;
-
         Ok(true)
     }
 
@@ -346,117 +326,8 @@ where
                 }
             }
 
-            // Process any collected side effects
-            self.process_side_effects()?;
-
             tokio::time::sleep(self.check_interval).await;
         }
-    }
-
-    fn import_watchonly_address(
-        &mut self,
-        address: bitcoin::Address,
-        label: String,
-        timestamp: u32,
-    ) {
-        self.side_effects.push(SideEffect::ImportAddress {
-            address,
-            label,
-            timestamp,
-        });
-    }
-
-    fn process_side_effects(&mut self) -> Result<(), MonitorError> {
-        if self.side_effects.is_empty() {
-            trace!("No side effects to process");
-            return Ok(());
-        }
-        debug!("Processing side effects.");
-
-        // Group import address effects
-        let import_addresses: Vec<(bitcoin::Address, String, u32)> = self
-            .side_effects
-            .iter()
-            .map(|effect| {
-                let SideEffect::ImportAddress {
-                    address,
-                    label,
-                    timestamp,
-                } = effect;
-
-                (address.clone(), label.clone(), *timestamp)
-            })
-            .collect();
-
-        if !import_addresses.is_empty() {
-            // Drop addresses whose descriptor is already registered in the watch-only wallet.
-            //
-            // `importdescriptors` adds the descriptor immediately (the address becomes `ismine`
-            // and carries its label) and only then rescans historical blocks for its UTXOs in the
-            // background. That rescan is slow and its RPC call routinely times out or returns
-            // "wallet is rescanning" (handled below). Without this filter we would re-issue
-            // `importdescriptors` on every poll cycle until we observe an `Ok` — but each call
-            // contends the wallet lock and starves the running rescan, so the rescan never
-            // finishes, the `Ok` never comes, and we loop forever (fleet-wide, one bitcoind).
-            // Recognizing "already registered" lets us stop after the first attempt and let the
-            // background rescan complete undisturbed.
-            let pending: Vec<(bitcoin::Address, String, u32)> = import_addresses
-                .into_iter()
-                .filter(|(address, _, _)| {
-                    // On a query error, assume not-imported and let the import below run — it is
-                    // idempotent and its errors are swallowed, so this never gets stuck.
-                    !bitcoin_ipc::wallet::is_address_imported(&self.watchonly_rpc, address)
-                        .unwrap_or(false)
-                })
-                .collect();
-
-            if pending.is_empty() {
-                // Every queued address is registered (its background rescan finishes on its own).
-                self.side_effects.clear();
-                return Ok(());
-            }
-
-            // Import the not-yet-registered addresses in a batch, each with its own timestamp.
-            match bitcoin_ipc::wallet::import_address_batch(&self.watchonly_rpc, &pending) {
-                Ok(_) => {
-                    debug!("Imported {} addresses in batch.", pending.len());
-                    // Clear processed side effects
-                    self.side_effects.clear();
-                    return Ok(());
-                }
-                Err(e) => {
-                    // import_address_batch() may:
-                    // (1) time out (because importdescriptors may take minutes or hours:
-                    // https://bitcoincore.org/en/doc/27.0.0/rpc/wallet/importdescriptors/)
-                    // (2) Return error "Wallet is currently rescanning", if the import of
-                    // another address is still in progress.
-                    // In both cases the descriptor is (or will be) registered, so we swallow the
-                    // error, keep the side effects, and re-check next cycle — where the filter
-                    // above sees it registered and clears it, WITHOUT re-issuing importdescriptors.
-
-                    // Case (1)
-                    if matches!(
-                        &e,
-                        bitcoincore_rpc::Error::JsonRpc(
-                            bitcoincore_rpc::jsonrpc::Error::Transport(_)
-                        )
-                    ) {
-                        warn!("Watch-only import RPC transport error (timeout or connection); descriptor added, rescan continues in background.");
-                        return Ok(());
-                    }
-                    // Case (2)
-                    if matches!(&e, bitcoincore_rpc::Error::JsonRpc(_))
-                        && e.to_string().to_lowercase().contains("rescanning")
-                    {
-                        warn!("Watch-only wallet is rescanning; descriptor added, will confirm next cycle.");
-                        return Ok(());
-                    }
-                    return Err(e.into());
-                }
-            }
-        }
-
-        Ok(())
     }
 
     async fn sync_and_listen(&mut self) -> Result<(), MonitorError> {
@@ -561,14 +432,6 @@ where
                 "Subnet {} begins epoch {} at block {}",
                 outcome.subnet_id, outcome.epoch, block_height
             );
-            if let Some((number, committee)) = outcome.new_committee {
-                let label = format!("{}-{}", outcome.subnet_id, number);
-                self.import_watchonly_address(
-                    committee.address_checked(),
-                    label,
-                    block.header.time,
-                );
-            }
         }
 
         Ok(())
@@ -710,10 +573,6 @@ where
                 let subnet_genesis_info =
                     create_subnet_msg.save_to_db(&self.db, txn, block_height, txid)?;
 
-                let (whitelist_addr, label) = subnet_genesis_info.whitelist_address_label();
-
-                self.import_watchonly_address(whitelist_addr, label, block.header.time);
-
                 info!(
                     "Processed CreateSubnet for Subnet ID: {}",
                     subnet_genesis_info.subnet_id
@@ -754,13 +613,15 @@ where
                 join_subnet_msg.validate_for_subnet(&genesis_info, &subnet_state)?;
 
                 join_subnet_msg.validate()?;
-                if let Some(subnet) =
-                    join_subnet_msg.save_to_db(&self.db, txn, block_height, block_hash, txid)?
-                {
-                    // Subnet bootstrapped
-                    let (committee_addr, label) = subnet.committee_address_label();
-                    self.import_watchonly_address(committee_addr, label, block.header.time);
-                }
+                join_subnet_msg.save_to_db(&self.db, txn, block_height, block_hash, txid)?;
+                ipc_lib::record_collateral_output(
+                    &self.db,
+                    txn,
+                    join_subnet_msg.subnet_id,
+                    tx,
+                    0,
+                    block_height,
+                )?;
 
                 info!(
                     "Processed JoinSubnet for Subnet ID: {} Validator XPK: {} Collateral: {}",
@@ -863,6 +724,14 @@ where
                 msg.validate()?;
                 collateral::refuse_ue_member(&self.db, txn, msg.subnet_id, &msg.pubkey)?;
                 msg.save_to_db(&self.db, txn, block_height, block_hash, txid)?;
+                ipc_lib::record_collateral_output(
+                    &self.db,
+                    txn,
+                    msg.subnet_id,
+                    tx,
+                    1,
+                    block_height,
+                )?;
                 info!(
                     "Processed StakeCollateral for Subnet ID: {} Validator XPK: {} Amount: {}",
                     msg.subnet_id, msg.pubkey, msg.amount
@@ -935,18 +804,14 @@ where
                     )));
                 }
 
-                if let Some(subnet) = collateral::process_join_ue(
+                collateral::process_join_ue(
                     &self.db,
                     txn,
                     &checked,
                     txid,
                     block_height,
                     block_hash,
-                )? {
-                    // Subnet bootstrapped
-                    let (committee_addr, label) = subnet.committee_address_label();
-                    self.import_watchonly_address(committee_addr, label, block.header.time);
-                }
+                )?;
 
                 let join = &checked.msg.join;
                 info!(
@@ -1104,7 +969,6 @@ mod tests {
         eth_utils::set_fvm_network();
         Monitor::new(
             db,
-            rpc(),
             rpc(),
             batch_size,
             Duration::from_secs(1),
@@ -1548,6 +1412,57 @@ mod tests {
         .await;
     }
 
+    /// The collateral of an accepted multisig join or stake that pays the multisig is a fund UTXO.
+    #[tokio::test]
+    async fn test_multisig_join_collateral_is_a_fund_utxo() {
+        let (mut monitor, _dir) = test_monitor().await;
+        let msg = create_subnet_msg(Amount::from_sat(10_000), vec![pubkey(1)]);
+        let create = reveal_tx(&msg.to_bytes().unwrap(), vec![payment(10_000)]);
+        let subnet_id = SubnetId::from_txid(&create.compute_txid());
+        process_and_commit(&mut monitor, 1, bitcoin_block(vec![create]));
+        let multisig = monitor
+            .db
+            .get_subnet_genesis_info(subnet_id)
+            .unwrap()
+            .unwrap()
+            .multisig_address();
+
+        let collateral = bitcoin::TxOut {
+            value: Amount::from_sat(20_000),
+            script_pubkey: multisig.script_pubkey(),
+        };
+        let join = reveal_tx(&join_msg_bytes(subnet_id, 1), vec![collateral]);
+        let outpoint = bitcoin::OutPoint::new(join.compute_txid(), 0);
+        process_and_commit(&mut monitor, 2, bitcoin_block(vec![join]));
+
+        let stake = ipc_lib::IpcStakeCollateralMsg {
+            subnet_id,
+            amount: Amount::from_sat(30_000),
+            pubkey: pubkey(1),
+        }
+        .to_tx(&multisig)
+        .unwrap();
+        let staked = bitcoin::OutPoint::new(stake.compute_txid(), 1);
+        process_and_commit(&mut monitor, 3, bitcoin_block(vec![stake]));
+
+        let txn = monitor.db.read_txn().unwrap();
+        for (outpoint, value, height) in [(outpoint, 20_000, 2), (staked, 30_000, 3)] {
+            let record = monitor
+                .db
+                .get_fund_utxo_txn(&txn, &outpoint)
+                .unwrap()
+                .expect("a fund UTXO");
+            assert_eq!(
+                (
+                    record.value,
+                    record.committee_number,
+                    record.accepted_height
+                ),
+                (Amount::from_sat(value), 0, height)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_skips_malformed_fund_subnet() {
         let (mut monitor, dir) = test_monitor().await;
@@ -1762,9 +1677,16 @@ mod tests {
                 .iter()
                 .map(|(tx, vout)| listed_output(tx, *vout, &signer))
                 .collect();
-            msg.build_checkpoint_psbt(&signer, &signer.address, false, TEST_FEE_RATE, &inputs)
-                .unwrap()
-                .unsigned_tx
+            msg.build_checkpoint_psbt(
+                &signer,
+                &signer.address,
+                false,
+                TEST_FEE_RATE,
+                &inputs,
+                bitcoin_ipc::ipc_lib::P2TR_DUST_LIMIT,
+            )
+            .unwrap()
+            .unsigned_tx
         };
         // A valid OP_RETURN and change for the subnet, funded from an output of another address
         let forged = checkpoint(10, &[(&wallet, 0)]);
@@ -1900,6 +1822,7 @@ mod tests {
                 true,
                 TEST_FEE_RATE,
                 &[utxo],
+                bitcoin_ipc::ipc_lib::P2TR_DUST_LIMIT,
             )
             .unwrap()
             .extract_tx()

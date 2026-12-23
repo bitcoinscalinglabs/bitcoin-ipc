@@ -198,6 +198,12 @@ pub enum ScenarioCommand {
     Checkpoint {
         subnets: Vec<String>,
         shape: RevealShape,
+        /// The batch-transfer transactions are held back until a `batch-transfer`
+        held: bool,
+    },
+    /// Processes the held batch-transfer transaction of the subnet
+    BatchTransfer {
+        subnet_name: String,
     },
     /// A transaction with a checkpoint OP_RETURN of the subnet and a change that pays the multisig
     /// of the checkpoint's configuration, funded from the tester's wallet

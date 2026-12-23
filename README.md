@@ -18,7 +18,7 @@ It signs all Bitcoin multisig transactions using the validator key of each subne
 
 Monitors the Bitcoin network for new blocks and transactions. It processes transactions with IPC-related data. It saves the data in a local database, configurable by `DATABASE_URL` environment variable.
 
-Deleting the database and rerunning monitor should not cause any issues, as only side-effects it has is importing new address as watch-only in Bitcoin Core. It should rebuild the database from the Bitcoin blockchain.
+Deleting the database and rerunning monitor should not cause any issues: it rebuilds the database from the Bitcoin blockchain.
 
 ## Configuration
 

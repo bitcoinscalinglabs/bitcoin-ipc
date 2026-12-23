@@ -39,7 +39,7 @@ use crate::{
     },
     network,
     provider::rpc::{DevMultisignPsbtParams, DevMultisignPsbtResponse},
-    SubnetId, WATCHONLY_WALLET_SUFFIX,
+    SubnetId,
 };
 
 /// The node's tip, the nLockTime of the transactions built here
@@ -659,22 +659,15 @@ impl MonitorTester {
             std::mem::forget(monitor);
             guard.track(monitor_pid);
 
-            // 9b. Wait for the monitor to create the LMDB database file and its watch-only
-            // wallet before starting providers (they open the DB in read-only mode, and a
-            // provider that creates the same wallet concurrently fails on bitcoind's lock).
+            // 9b. Wait for the monitor to create the LMDB database file before starting
+            // providers (they open the DB in read-only mode).
             let mdb_file = db_url.join("data.mdb");
-            let watchonly_wallet = format!("{WALLET_NAME}{WATCHONLY_WALLET_SUFFIX}");
-            let monitor_ready = || {
-                mdb_file.exists()
-                    && bitcoin_cli(&datadir, &["listwallets"])
-                        .is_ok_and(|wallets| wallets.contains(&watchonly_wallet))
-            };
             let db_deadline = Instant::now() + Duration::from_secs(30);
-            while !monitor_ready() {
+            while !mdb_file.exists() {
                 if Instant::now() > db_deadline {
-                    return Err(EasyTesterError::runtime(format!(
-                        "timed out waiting for monitor to initialize DB and wallet '{watchonly_wallet}'"
-                    )));
+                    return Err(EasyTesterError::runtime(
+                        "timed out waiting for monitor to initialize DB".to_string(),
+                    ));
                 }
                 thread::sleep(Duration::from_millis(200));
             }
@@ -1119,6 +1112,7 @@ impl MonitorTester {
         params["previous_parent_finality_height"] =
             self.parent_finalities.get(subnet_name).copied().into();
         params["fee_rate"] = crate::TEST_FEE_RATE.to_sat_per_vb_ceil().into();
+        params["earlier_checkpoints"] = serde_json::json!([]);
         let gen_resp: GenCheckpointPsbtResult =
             self.rpc_call_as(&signer_name, "dev_gencheckpointpsbt", params)?;
         self.parent_finalities
@@ -1913,7 +1907,13 @@ impl Tester for MonitorTester {
         _height: u64,
         subnets: &[String],
         shape: RevealShape,
+        held: bool,
     ) -> Result<(), EasyTesterError> {
+        if held {
+            return Err(EasyTesterError::runtime(
+                "@held is not supported by this tester",
+            ));
+        }
         let via_provider = subnets.len() == 1 && shape == RevealShape::AsBuilt;
         let mut reveals = Vec::new();
         for subnet_name in subnets {

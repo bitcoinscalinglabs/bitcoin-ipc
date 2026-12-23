@@ -594,18 +594,18 @@ fn test_basic() {
         input_weight,
         &change_address,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
 
     assert_eq!(selected.len(), 2);
-    assert!(change.is_some());
-    assert_eq!(change.unwrap().value, Amount::from_sat(450));
+    assert_eq!(change.value, Amount::from_sat(450));
 }
 
 #[test]
 fn test_consolidation_sweeps_dust() {
-    // One large UTXO that alone covers the target, plus dust UTXOs that greedy
-    // largest-first selection would never touch (distinct by vout).
+    // One large UTXO that alone covers the target, plus dust UTXOs that selection in the
+    // given order would never touch (distinct by vout).
     let target = Amount::from_sat(1000);
     let large_txid = "d7f3553b9631f48a2842a2cb6e0f2b6e344bf82d3ee78295a5361adc17b838b1";
     let dust_txid = "7224e1f11ddc838100abd123d23af0d02493001fdd746685dc539fe062b45e3e";
@@ -621,7 +621,7 @@ fn test_consolidation_sweeps_dust() {
         .unwrap()
         .assume_checked();
 
-    // Limit 0: unchanged behaviour — greedy selection takes only the large UTXO.
+    // Limit 0: selection takes only the large UTXO.
     let (selected, _) = select_coins(
         target,
         &utxos,
@@ -630,12 +630,13 @@ fn test_consolidation_sweeps_dust() {
         input_weight,
         &change_address,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].amount, Amount::from_sat(100_000));
 
-    // Limit 3: additionally folds in the 3 smallest dust UTXOs, value into change.
+    // Limit 3: additionally folds in the last 3 UTXOs, value into change.
     let (selected, change) = select_coins(
         target,
         &utxos,
@@ -644,6 +645,7 @@ fn test_consolidation_sweeps_dust() {
         input_weight,
         &change_address,
         3,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
     assert_eq!(selected.len(), 4);
@@ -651,7 +653,7 @@ fn test_consolidation_sweeps_dust() {
     assert!(selected[1..]
         .iter()
         .all(|u| u.amount == Amount::from_sat(330)));
-    assert!(change.is_some());
+    assert!(change.value >= crate::ipc_lib::P2TR_DUST_LIMIT);
 
     // Limit exceeding the available dust sweeps them all without overshooting.
     let (selected, _) = select_coins(
@@ -662,9 +664,97 @@ fn test_consolidation_sweeps_dust() {
         input_weight,
         &change_address,
         100,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
     assert_eq!(selected.len(), 6); // large + all 5 dust
+}
+
+/// The inputs taken beyond the ones that cover the target are the next ones of the list.
+#[test]
+fn test_consolidation_takes_the_next_inputs_of_the_list() {
+    let txids = [
+        "7224e1f11ddc838100abd123d23af0d02493001fdd746685dc539fe062b45e3e",
+        "f4184fc596403b9d638783cf57adfe4c75c605f6356fbc91338530e9831e9e16",
+    ];
+    let mut utxos = vec![create_test_utxo(
+        100_000,
+        "d7f3553b9631f48a2842a2cb6e0f2b6e344bf82d3ee78295a5361adc17b838b1",
+        0,
+    )];
+    for (n, amount) in [1_000, 2_000, 3_000, 4_000].into_iter().enumerate() {
+        utxos.push(create_test_utxo(amount, txids[n % 2], n as u32));
+    }
+    let change_address = Address::from_str("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080")
+        .unwrap()
+        .assume_checked();
+
+    let (selected, _) = select_coins(
+        Amount::from_sat(1000),
+        &utxos,
+        FeeRate::from_sat_per_vb(1).expect("works"),
+        Weight::from_wu(100),
+        Weight::from_wu(50),
+        &change_address,
+        2,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
+    )
+    .unwrap();
+
+    let outpoints = |utxos: &[ListUnspentResultEntry]| -> Vec<_> {
+        utxos.iter().map(|u| (u.txid, u.vout)).collect()
+    };
+    assert_eq!(outpoints(&selected), outpoints(&utxos[..3]));
+}
+
+/// With more inputs than a standard transaction holds, the transaction spends the longest prefix
+/// of the list that fits.
+#[test]
+fn test_inputs_within_the_size_of_a_standard_transaction() {
+    let secp = Secp256k1::new();
+    let committee_keys: Vec<WeightedKey> = generate_keypairs(3)
+        .iter()
+        .map(|kp| (kp.x_only_public_key().0, 1))
+        .collect();
+    let committee_address = create_subnet_multisig_address(
+        &secp,
+        &generate_subnet_id(),
+        &committee_keys,
+        2,
+        bitcoin::Network::Regtest,
+    )
+    .unwrap();
+    let txid = "7224e1f11ddc838100abd123d23af0d02493001fdd746685dc539fe062b45e3e";
+    let utxos: Vec<_> = (0..1_000)
+        .map(|vout| create_test_utxo(10_000, txid, vout))
+        .collect();
+    let max = Weight::from_wu(u64::from(bitcoin::policy::MAX_STANDARD_TX_WEIGHT));
+    let witness = Weight::from_witness_data_size(
+        multisig_spend_max_witness_size(&committee_keys, 2).unwrap() as u64,
+    );
+    let input = Weight::from_non_witness_data_size(bitcoin::TxIn::default().base_size() as u64);
+
+    for exhaust_unspent in [true, false] {
+        let tx = construct_spend_unsigned_transaction(
+            &committee_keys,
+            2,
+            &committee_address,
+            &utxos,
+            exhaust_unspent,
+            &[],
+            &FeeRate::from_sat_per_vb(1).unwrap(),
+            usize::MAX,
+            crate::ipc_lib::P2TR_DUST_LIMIT,
+        )
+        .unwrap();
+        let spent = tx.input.len() as u64;
+        // 2 weight units for the segwit marker and flag
+        let weight = tx.weight() + witness * spent + Weight::from_wu(2);
+        assert!(weight <= max, "exhaust_unspent {exhaust_unspent}: {weight}");
+        assert!(weight + input + witness > max, "one more input fits");
+        let vouts: Vec<_> = tx.input.iter().map(|i| i.previous_output.vout).collect();
+        assert_eq!(vouts, (0..spent as u32).collect::<Vec<_>>());
+    }
 }
 
 #[test]
@@ -682,6 +772,26 @@ fn test_change_below_dust() {
         .unwrap()
         .assume_checked();
 
+    // A remainder below the smallest change is refused
+    let result = select_coins(
+        target,
+        &utxos,
+        fee_rate,
+        base_weight,
+        input_weight,
+        &change_address,
+        0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
+    );
+    assert!(matches!(result, Err(MultisigError::CoinSelectionFailed(_))));
+
+    // A remainder of exactly the smallest change is paid
+    let fee = fee_rate.fee_wu(base_weight + input_weight).unwrap();
+    let utxos = vec![create_test_utxo(
+        (target + fee + crate::ipc_lib::P2TR_DUST_LIMIT).to_sat(),
+        "d7f3553b9631f48a2842a2cb6e0f2b6e344bf82d3ee78295a5361adc17b838b1",
+        0,
+    )];
     let (selected, change) = select_coins(
         target,
         &utxos,
@@ -690,11 +800,11 @@ fn test_change_below_dust() {
         input_weight,
         &change_address,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
-
     assert_eq!(selected.len(), 1);
-    assert!(change.is_none()); // No change expected for exact match
+    assert_eq!(change.value, crate::ipc_lib::P2TR_DUST_LIMIT);
 }
 
 #[test]
@@ -727,6 +837,7 @@ fn test_insufficient_funds() {
         input_weight,
         &change_address,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     );
 
     assert!(result.is_err());
@@ -737,7 +848,7 @@ fn test_insufficient_funds() {
 }
 
 #[test]
-fn test_largest_sort() {
+fn test_given_order() {
     let target = Amount::from_sat(1500);
     let utxos = vec![
         create_test_utxo(
@@ -771,12 +882,13 @@ fn test_largest_sort() {
         input_weight,
         &change_address,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
 
-    // Algorithm should select the 2000 sat UTXO first since it's the largest
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].amount, Amount::from_sat(2000));
+    // The UTXOs are taken in the given order
+    let amounts: Vec<_> = selected.iter().map(|u| u.amount.to_sat()).collect();
+    assert_eq!(amounts, vec![500, 2000]);
 }
 
 #[test]
@@ -803,6 +915,7 @@ fn test_high_fee() {
         input_weight,
         &change_address,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     );
 
     assert!(result.is_err());
@@ -847,6 +960,7 @@ fn test_multiple_utxos_needed() {
         input_weight,
         &change_address,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
 
@@ -862,8 +976,7 @@ fn test_multiple_utxos_needed() {
         .unwrap();
     assert!(total_selected >= target + total_fee);
 
-    // Verify change if present
-    let change_out = change.unwrap();
+    let change_out = change;
     assert_eq!(change_out.script_pubkey, change_address.script_pubkey());
     assert_eq!(change_out.value, total_selected - target - total_fee);
 }
@@ -939,6 +1052,7 @@ fn test_sign_psbt() {
         }],
         &fee_rate,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
 
@@ -1094,6 +1208,7 @@ fn test_signing_and_spending() {
         &[tx_out],
         &fee_rate,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
 
@@ -1285,6 +1400,7 @@ fn test_parallel_signing_and_spending() {
         &[tx_out],
         &fee_rate,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
 
@@ -1719,6 +1835,7 @@ fn test_exhaust_unspent() {
         &[tx_out.clone()],
         &fee_rate,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
 
@@ -1746,6 +1863,7 @@ fn test_exhaust_unspent() {
         &[tx_out.clone()],
         &fee_rate,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
 
@@ -1815,6 +1933,7 @@ fn test_exhaust_unspent() {
         &[tx_out, tx_out2],
         &fee_rate,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
 
@@ -1917,6 +2036,7 @@ fn finalize_from_sigs_counts_valid_signatures_up_to_the_threshold() {
         &[tx_out],
         &fee_rate,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
     let posted = |i: usize| {
@@ -2009,6 +2129,7 @@ fn signers_of_spend_psbt_takes_the_keys_from_the_leaf() {
         &[tx_out],
         &fee_rate,
         0,
+        crate::ipc_lib::P2TR_DUST_LIMIT,
     )
     .unwrap();
     let signed = |keypair: bitcoin::key::Keypair| {
@@ -2077,6 +2198,7 @@ pub(crate) fn spend_of_configurations(
                 &[tx_out],
                 &fee_rate,
                 0,
+                crate::ipc_lib::P2TR_DUST_LIMIT,
             )
             .unwrap();
             let spent = psbt.inputs[0].witness_utxo.clone().unwrap();

@@ -182,13 +182,11 @@ pub fn multisig_threshold(total_power: Power) -> Power {
 pub const MAX_TOTAL_POWER: Power = i32::MAX as Power;
 pub const MIN_CONFIGURATION_SIZE: usize = 4;
 
-/// How many extra (smallest) committee UTXOs a checkpoint folds in beyond what
-/// coin-selection needs. Data-carrying checkpoints leak a small commit-reveal
-/// "reveal" UTXO each time; greedy largest-first selection never spends them, so
-/// they accumulate until a committee rotation must sweep them all at once (which
-/// then produces an oversized, unbroadcastable transaction). Sweeping a bounded
-/// number per checkpoint keeps the committee UTXO set small and drains any backlog
-/// gradually. The cap keeps a single checkpoint from growing too large.
+/// How many committee UTXOs a checkpoint folds in beyond what coin-selection needs:
+/// the next ones in the given order. Data-carrying checkpoints leak a small
+/// commit-reveal "reveal" UTXO each time. Sweeping a bounded number per checkpoint
+/// keeps the committee UTXO set small and drains any backlog gradually. The cap
+/// keeps a single checkpoint from growing too large.
 pub const CHECKPOINT_CONSOLIDATION_LIMIT: usize = 50;
 
 /// The power of a collateral: `⌊amount / power_unit⌋`, for an amount of at least `min_amount`
@@ -245,10 +243,11 @@ fn spend_fee(
 }
 
 /// Selects UTXOs to spend for a transaction
-/// Returns the selected UTXOs and the change output if any
+/// Returns the selected UTXOs and the change output
 ///
-/// It uses the largest utxos first
+/// It takes the UTXOs in the given order, until they leave a change of at least `min_change`
 // TODO improve coin selection algorithm
+#[allow(clippy::too_many_arguments)]
 pub fn select_coins(
     target: Amount,
     utxos: &[bitcoincore_rpc::json::ListUnspentResultEntry],
@@ -256,51 +255,43 @@ pub fn select_coins(
     base_tx_weight: Weight,
     satisfaction_weight_per_input: Weight,
     change_address: &Address,
-    // Fold in up to this many of the smallest leftover UTXOs beyond what is needed to
+    // Fold in up to this many of the next UTXOs beyond what is needed to
     // cover the target, to drain accumulated dust. Pass 0 for plain coin-selection.
     consolidation_limit: usize,
+    min_change: Amount,
 ) -> Result<
     (
         // The list of selected UTXOs
         Vec<bitcoincore_rpc::json::ListUnspentResultEntry>,
-        // Optional change output
-        Option<TxOut>,
+        // The change output
+        TxOut,
     ),
     MultisigError,
 > {
-    let mut utxos = utxos.to_vec();
-    // Sort UTXOs deterministically by amount, txid and vout — largest first.
-    utxos.sort_by(|a, b| {
-        b.amount
-            .cmp(&a.amount)
-            .then(a.txid.cmp(&b.txid))
-            .then(a.vout.cmp(&b.vout))
-    });
-
     trace!(
         "Selecting coins for target amount {}. Unspent: {:?}",
         target,
         utxos
     );
 
-    let non_dust_change_tx_out = bitcoin::TxOut::minimal_non_dust(change_address.script_pubkey());
-
     let mut selected = Vec::with_capacity(utxos.len());
     let mut total_amount = Amount::ZERO;
-    let mut total_weight = base_tx_weight;
+    let fee = |inputs| {
+        spend_fee(
+            fee_rate,
+            base_tx_weight,
+            satisfaction_weight_per_input,
+            inputs,
+        )
+    };
 
-    // Phase 1: greedily take the largest UTXOs until the target plus fee is covered.
+    // Phase 1: take UTXOs until the target, the fee and the smallest change are covered.
     let mut covered_index = None;
     for (index, utxo) in utxos.iter().enumerate() {
         selected.push(utxo.clone());
         total_amount += utxo.amount;
-        total_weight += satisfaction_weight_per_input;
 
-        let total_fee = fee_rate
-            .fee_wu(total_weight)
-            .ok_or(MultisigError::FeeRateOverflow)?;
-
-        if total_amount >= target + total_fee {
+        if total_amount >= target + fee(selected.len())? + min_change {
             covered_index = Some(index);
             break;
         }
@@ -310,35 +301,24 @@ pub fn select_coins(
         "Insufficient funds".to_string(),
     ))?;
 
-    // Phase 2: consolidation. Fold in up to `consolidation_limit` of the smallest
-    // remaining UTXOs (the tail of the largest-first order), so leaked commit-reveal
+    // Phase 2: consolidation. Fold in up to `consolidation_limit` of the next
+    // UTXOs, in the given order, so leaked commit-reveal
     // dust does not accumulate. Their value flows into the change output. This is
-    // best-effort: an input is only swept while the change stays above dust, so
+    // best-effort: an input is only swept while the change stays at least `min_change`, so
     // consolidation can never turn a spendable set into an unbuildable transaction.
     // `consolidation_limit == 0` makes this a no-op and leaves behaviour unchanged.
-    for utxo in utxos[covered_index + 1..]
-        .iter()
-        .rev()
-        .take(consolidation_limit)
-    {
-        let next_weight = total_weight + satisfaction_weight_per_input;
+    for utxo in utxos[covered_index + 1..].iter().take(consolidation_limit) {
         let next_amount = total_amount + utxo.amount;
-        let next_fee = fee_rate
-            .fee_wu(next_weight)
-            .ok_or(MultisigError::FeeRateOverflow)?;
-        // Only sweep if change would still cover the dust threshold afterwards.
-        if next_amount < target + next_fee + non_dust_change_tx_out.value {
+        // Only sweep if the change would still be at least `min_change` afterwards.
+        if next_amount < target + fee(selected.len() + 1)? + min_change {
             break;
         }
         selected.push(utxo.clone());
         total_amount = next_amount;
-        total_weight = next_weight;
     }
 
     // Phase 3: compute the final fee and change over the full selected set.
-    let total_fee = fee_rate
-        .fee_wu(total_weight)
-        .ok_or(MultisigError::FeeRateOverflow)?;
+    let total_fee = fee(selected.len())?;
     let change = total_amount
         .checked_sub(target)
         .and_then(|remainder| remainder.checked_sub(total_fee))
@@ -355,18 +335,13 @@ pub fn select_coins(
         change
     );
 
-    // If change is non-dust, include it; otherwise it becomes extra fee.
-    if change > non_dust_change_tx_out.value {
-        Ok((
-            selected,
-            Some(TxOut {
-                value: change,
-                script_pubkey: change_address.script_pubkey(),
-            }),
-        ))
-    } else {
-        Ok((selected, None))
-    }
+    Ok((
+        selected,
+        TxOut {
+            value: change,
+            script_pubkey: change_address.script_pubkey(),
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -380,19 +355,42 @@ pub fn construct_spend_unsigned_transaction(
     fee_rate: &FeeRate,
     // Extra small UTXOs to sweep in the coin-selection path (ignored when exhausting).
     consolidation_limit: usize,
+    // The smallest change output: a smaller remainder is not paid as change.
+    min_change: Amount,
 ) -> Result<Transaction, MultisigError> {
     trace!("Creating multisig spend tx for tx_outs={:?}", &tx_outs);
 
     // size of the witness data when spending a multisig utxo
-    let spend_witness_size = multisig_spend_max_witness_size(committee_keys, threshold);
+    let spend_witness_size = multisig_spend_max_witness_size(committee_keys, threshold)?;
     // base input size
     let spend_txin_size = bitcoin::TxIn::default().base_size();
     // weight of spending one input
     let spending_weight_per_input = Weight::from_non_witness_data_size(spend_txin_size as u64)
         + Weight::from_witness_data_size(spend_witness_size as u64);
 
-    let non_dust_change_tx_out =
-        bitcoin::TxOut::minimal_non_dust(committee_change_address.script_pubkey());
+    // base transaction, assume a change output; without inputs its weight counts the segwit marker
+    let base_tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![],
+        output: [
+            tx_outs,
+            &[TxOut {
+                value: min_change,
+                script_pubkey: committee_change_address.script_pubkey(),
+            }],
+        ]
+        .concat(),
+    };
+    let base_tx_weight = base_tx.weight();
+
+    // The inputs that a standard transaction holds besides these outputs: a prefix of `unspent`.
+    // 8 weight units are for an input count of three bytes.
+    let inputs_weight = u64::from(bitcoin::policy::MAX_STANDARD_TX_WEIGHT)
+        .saturating_sub(base_tx_weight.to_wu() + 8);
+    let fitting = (inputs_weight / spending_weight_per_input.to_wu()) as usize;
+    let unspent = &unspent[..unspent.len().min(fitting)];
+
     if exhaust_unspent {
         // Use all UTXOs as inputs
         if unspent.is_empty() {
@@ -414,16 +412,7 @@ pub fn construct_spend_unsigned_transaction(
             ));
         }
 
-        let mut unspent = unspent.to_vec();
-        // Sort UTXOs deterministically by amount, txid and vout
-        unspent.sort_by(|a, b| {
-            b.amount
-                .cmp(&a.amount)
-                .then(a.txid.cmp(&b.txid))
-                .then(a.vout.cmp(&b.vout))
-        });
-
-        // Create inputs from all UTXOs
+        // Create inputs from all UTXOs, in the given order
         let inputs = unspent
             .iter()
             .map(|utxo| TxIn {
@@ -448,22 +437,12 @@ pub fn construct_spend_unsigned_transaction(
             output: tx_outs.to_vec(),
         };
 
-        // Create a tentative transaction with potential change output to estimate fees
-        let mut tentative_tx = spend_tx.clone();
-        tentative_tx.output.push(TxOut {
-            value: Amount::from_sat(1), // Placeholder value
-            script_pubkey: committee_change_address.script_pubkey(),
-        });
-
-        // Calculate fee with the correct witness weight
-        let fee = fee_rate
-            .fee_wu(
-                tentative_tx.weight()
-                    + Weight::from_witness_data_size(
-                        spend_witness_size as u64 * unspent.len() as u64,
-                    ),
-            )
-            .ok_or(MultisigError::FeeRateOverflow)?;
+        let fee = spend_fee(
+            *fee_rate,
+            base_tx_weight,
+            spending_weight_per_input,
+            unspent.len(),
+        )?;
 
         // Calculate remaining amount after outputs and fees
         let remaining = match total_input_amount.checked_sub(total_output_amount) {
@@ -482,18 +461,19 @@ pub fn construct_spend_unsigned_transaction(
             }
         };
 
-        // Only add the change output if it's above the dust threshold
-        if remaining > non_dust_change_tx_out.value {
+        // Only add the change output if it holds at least `min_change`
+        if remaining >= min_change {
             spend_tx.output.push(TxOut {
                 value: remaining,
                 script_pubkey: committee_change_address.script_pubkey(),
             });
         } else {
             trace!(
-                "Change amount {} is dust, not creating change output",
-                remaining
+                "Change amount {} is below {}, not creating change output",
+                remaining,
+                min_change
             );
-            // The dust becomes an additional fee
+            // The remainder becomes an additional fee
         }
 
         debug!("Multisig Spend Transaction {:?}", &spend_tx);
@@ -504,15 +484,6 @@ pub fn construct_spend_unsigned_transaction(
         // Calculate the total amount to spend for the outputs
         let amount = tx_outs.iter().map(|tx_out| tx_out.value).sum::<Amount>();
 
-        // base transaction, assume a change output
-        let base_tx = Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![],
-            output: [tx_outs, &[non_dust_change_tx_out]].concat(),
-        };
-        let base_tx_weight = base_tx.weight();
-
         // coin selection from utxos
         let (selected_utxos, change) = select_coins(
             amount,
@@ -522,6 +493,7 @@ pub fn construct_spend_unsigned_transaction(
             spending_weight_per_input,
             committee_change_address,
             consolidation_limit,
+            min_change,
         )?;
 
         let inputs = selected_utxos
@@ -543,9 +515,7 @@ pub fn construct_spend_unsigned_transaction(
             input: inputs,
             output: tx_outs.to_vec(),
         };
-        if let Some(change_tx_out) = change {
-            spend_tx.output.push(change_tx_out);
-        }
+        spend_tx.output.push(change);
 
         Ok(spend_tx)
     }
@@ -565,6 +535,7 @@ pub fn construct_spend_psbt(
     fee_rate: &FeeRate,
     // Extra small UTXOs to sweep in the coin-selection path (ignored when exhausting).
     consolidation_limit: usize,
+    min_change: Amount,
 ) -> Result<bitcoin::Psbt, MultisigError> {
     trace!("Creating multisig spend PSBT for tx_outs={:?}", &tx_outs);
 
@@ -578,6 +549,7 @@ pub fn construct_spend_psbt(
         tx_outs,
         fee_rate,
         consolidation_limit,
+        min_change,
     )?;
 
     // Create the PSBT from the unsigned transaction
@@ -764,6 +736,21 @@ pub fn finalize_spend_psbt(
     Ok(finalized_tx)
 }
 
+/// Whether the scriptPubKey of the output that each input of `psbt` spends (`witness_utxo`)
+/// commits to the leaf of that input (`tap_scripts`).
+pub fn leaves_are_committed(secp: &Secp256k1<All>, psbt: &bitcoin::Psbt) -> bool {
+    psbt.inputs.iter().all(|input| {
+        let (Some((control_block, (script, _))), Some(spent)) =
+            (input.tap_scripts.iter().next(), &input.witness_utxo)
+        else {
+            return false;
+        };
+        spent.script_pubkey.is_p2tr()
+            && XOnlyPublicKey::from_slice(&spent.script_pubkey.as_bytes()[2..])
+                .is_ok_and(|key| control_block.verify_taproot_commitment(secp, key, script))
+    })
+}
+
 /// For every input of `psbt`: the keys with their powers and the threshold of its leaf
 /// (`tap_scripts`), and the sighash that its signatures cover.
 fn leaf_sighashes(
@@ -921,6 +908,8 @@ pub fn finalize_spend_psbt_from_sigs(
         }
         witness.push(script.to_bytes());
         witness.push(control_block.serialize());
+        // The transaction is the unsigned transaction with these witnesses only
+        input.final_script_sig = None;
         input.final_script_witness = Some(witness);
         input.tap_script_sigs.clear();
         input.tap_scripts.clear();

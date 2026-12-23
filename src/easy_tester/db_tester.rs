@@ -115,6 +115,7 @@ pub struct DbTester {
     pending_erc_transfers: HashMap<String, Vec<IpcCrossSubnetErcTransfer>>,
     pending_transfers: HashMap<String, Vec<IpcCrossSubnetTransfer>>,
     pending_presigns: HashMap<String, Vec<super::model::PresignSpec>>,
+    held_reveals: HashMap<String, Vec<Transaction>>,
     last_rootnet_msgs: Option<LastRootnetMsgs>,
     last_token_balance: Option<alloy_primitives::U256>,
     // Reward fields
@@ -175,6 +176,7 @@ impl DbTester {
             pending_erc_transfers: HashMap::new(),
             pending_transfers: HashMap::new(),
             pending_presigns: HashMap::new(),
+            held_reveals: HashMap::new(),
             last_rootnet_msgs: None,
             last_token_balance: None,
             reward_tracker,
@@ -723,6 +725,7 @@ impl DbTester {
                 change_address != signer.address,
                 fee_rate,
                 &inputs,
+                crate::ipc_lib::P2TR_DUST_LIMIT,
             )
             .map_err(|e| EasyTesterError::runtime(format!("checkpoint transaction: {e}")))?;
         let spent: Vec<_> = psbt
@@ -1209,6 +1212,7 @@ impl Tester for DbTester {
         height: u64,
         subnets: &[String],
         shape: RevealShape,
+        held: bool,
     ) -> Result<(), EasyTesterError> {
         let mut reveals = Vec::new();
         for subnet_name in subnets {
@@ -1249,7 +1253,14 @@ impl Tester for DbTester {
                 transfers,
                 slash_signatures,
             )?;
-            reveals.extend(reveal);
+            if held {
+                self.held_reveals
+                    .entry(subnet_name.clone())
+                    .or_default()
+                    .extend(reveal);
+            } else {
+                reveals.extend(reveal);
+            }
 
             if let Some(rt) = &mut self.reward_tracker {
                 let mut txn = self.db.write_txn().map_err(|e| {
@@ -1271,6 +1282,17 @@ impl Tester for DbTester {
             }
         }
         self.process_batch_reveals(height, reveals, shape)
+    }
+
+    fn exec_batch_transfer(
+        &mut self,
+        height: u64,
+        subnet_name: &str,
+    ) -> Result<(), EasyTesterError> {
+        let reveals = self.held_reveals.remove(subnet_name).ok_or_else(|| {
+            EasyTesterError::runtime(format!("no held batch-transfer for '{subnet_name}'"))
+        })?;
+        self.process_batch_reveals(height, reveals, RevealShape::AsBuilt)
     }
 
     fn exec_register_token(

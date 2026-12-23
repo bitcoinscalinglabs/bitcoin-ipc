@@ -327,6 +327,7 @@ curl -X POST http://localhost:3030/api \
         "parent_finality_height": 1090,
         "previous_parent_finality_height": 1089,
         "fee_rate": 10,
+        "earlier_checkpoints": [],
         "withdrawals": [
             {
                 "amount": 25000,
@@ -363,6 +364,7 @@ curl -X POST http://localhost:3030/api \
         "parent_finality_height": 1090,
         "previous_parent_finality_height": 1089,
         "fee_rate": 10,
+        "earlier_checkpoints": [],
         "withdrawals": [
             {
                 "amount": 25000,
@@ -387,7 +389,8 @@ curl -X POST http://localhost:3030/api \
         "checkpoint_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
         "parent_finality_height": 1090,
         "previous_parent_finality_height": 1089,
-        "fee_rate": 10
+        "fee_rate": 10,
+        "earlier_checkpoints": []
     },
     "id": 1
 }' | jq

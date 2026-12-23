@@ -6,7 +6,7 @@ use crate::{
     multisig::{
         create_subnet_multisig_address, multisig_threshold, Configuration, Power, WeightedKey,
     },
-    network, wallet, SubnetId,
+    network, SubnetId,
 };
 use async_trait::async_trait;
 use bitcoin::{address::NetworkUnchecked, Address, BlockHash, Txid, XOnlyPublicKey};
@@ -491,18 +491,6 @@ impl SubnetCommittee {
         self.validators.iter().map(|v| v.pubkey).collect()
     }
 
-    pub fn get_unspent(
-        &self,
-        rpc: &bitcoincore_rpc::Client,
-    ) -> Result<Vec<bitcoincore_rpc::json::ListUnspentResultEntry>, wallet::WalletError> {
-        let address = self
-            .multisig_address
-            .clone()
-            .require_network(network())
-            .expect("Multisig should be valid for saved subnet genesis info");
-        wallet::get_unspent_for_address(rpc, &address)
-    }
-
     pub fn is_validator(&self, pubkey: &XOnlyPublicKey) -> bool {
         self.validators.iter().any(|v| &v.pubkey == pubkey)
     }
@@ -683,12 +671,6 @@ impl SubnetState {
             .expect("Multisig should be valid for saved subnet genesis info")
     }
 
-    pub fn committee_address_label(&self) -> (bitcoin::Address, String) {
-        let address = self.multisig_address();
-        let label = format!("{}-{}", self.id, self.committee_number);
-        (address, label)
-    }
-
     pub fn is_validator(&self, pubkey: &XOnlyPublicKey) -> bool {
         self.committee.is_validator(pubkey)
     }
@@ -813,12 +795,6 @@ impl SubnetGenesisInfo {
             network(),
         )
         .expect("Multisig should be valid for saved subnet genesis info")
-    }
-
-    pub fn whitelist_address_label(&self) -> (bitcoin::Address, String) {
-        let address = self.multisig_address();
-        let label = format!("{}-{}", self.subnet_id, 0);
-        (address, label)
     }
 
     pub fn to_subnet(&self) -> SubnetState {

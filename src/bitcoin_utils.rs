@@ -27,7 +27,7 @@ use bitcoin::{
 use bitcoincore_rpc::json::EstimateMode;
 use bitcoincore_rpc::{Auth, Client, RawTx, RpcApi};
 
-use crate::{network, HIGH_FEE, HIGH_FEE_RATE, WATCHONLY_WALLET_SUFFIX};
+use crate::{network, HIGH_FEE, HIGH_FEE_RATE};
 
 /// How long to wait between retries when bitcoind reports the wallet is mid-load.
 const WALLET_LOAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
@@ -85,26 +85,6 @@ pub fn make_rpc_client_from_env() -> Client {
     // it here. A wallet that won't load breaks every later RPC, so fail loud.
     load_wallet(&rpc, &wallet_name)
         .unwrap_or_else(|e| panic!("Error loading wallet {}: {}", wallet_name, e));
-    rpc
-}
-
-pub fn make_watchonly_rpc_client_from_env() -> Client {
-    let rpc_user = std::env::var("RPC_USER").expect("RPC_USER env var not defined");
-    let rpc_pass = std::env::var("RPC_PASS").expect("RPC_PASS env var not defined");
-    let rpc_url = std::env::var("RPC_URL").expect("RPC_URL env var not defined");
-    let user_wallet_name = std::env::var("WALLET_NAME").expect("WALLET_NAME env var not defined");
-    let wallet_name = format!("{}{}", user_wallet_name, WATCHONLY_WALLET_SUFFIX);
-
-    let rpc = match init_rpc_client(rpc_user, rpc_pass, rpc_url, wallet_name.clone()) {
-        Ok(rpc) => rpc,
-        Err(e) => {
-            panic!("Error making bitcoincore rpc client: {}", e);
-        }
-    };
-
-    create_or_load_wallet(&rpc, &wallet_name, true)
-        .unwrap_or_else(|_| panic!("Error creating {}", wallet_name));
-
     rpc
 }
 
@@ -706,45 +686,6 @@ pub fn check_fee(
         fee_rate: rate,
         conditions,
     })
-}
-
-pub fn create_or_load_wallet(
-    rpc: &Client,
-    wallet_name: &str,
-    disable_private_keys: bool,
-) -> Result<(), BitcoinUtilsError> {
-    // Positional createwallet args up to load_on_startup (pos 7); null keeps the defaults
-    // for blank/passphrase/avoid_reuse/descriptors. load_on_startup=true so a freshly
-    // created wallet also survives bitcoind restarts
-    let wallet = rpc.call::<bitcoincore_rpc::json::LoadWalletResult>(
-        "createwallet",
-        &[
-            wallet_name.into(),
-            disable_private_keys.into(),
-            serde_json::Value::Null,
-            serde_json::Value::Null,
-            serde_json::Value::Null,
-            serde_json::Value::Null,
-            true.into(),
-        ],
-    );
-    if wallet.is_ok() {
-        let wallet_info = wallet.unwrap();
-        trace!("Created wallet '{}': {:?}", wallet_name, wallet_info);
-        return Ok(());
-    }
-
-    let create_err = wallet.unwrap_err();
-    if !create_err.to_string().contains("already exists") {
-        error!("Error creating wallet '{}': {}", wallet_name, create_err);
-        return Err(BitcoinUtilsError::BitcoinRpcError(create_err));
-    }
-
-    trace!(
-        "Wallet '{}' already exists. Attempting to load it.",
-        wallet_name
-    );
-    load_wallet(rpc, wallet_name)
 }
 
 /// Load a wallet that already exists, retrying if bitcoind reports it is mid-loading.

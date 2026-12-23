@@ -16,7 +16,7 @@ use crate::ipc_lib::{
 };
 use crate::slash::{sign_slash, SlashSignatureEntry};
 use bitcoin::{Address, OutPoint};
-use bitcoincore_rpc::{json::ListUnspentResultEntry, jsonrpc};
+use bitcoincore_rpc::jsonrpc;
 use std::sync::{Arc, Mutex};
 
 use crate::{
@@ -508,7 +508,14 @@ impl EpochZeroFixture {
             .clone()
             .assume_checked();
         let tx = msg
-            .build_checkpoint_psbt(&signer, &change, false, crate::TEST_FEE_RATE, &[unspent])
+            .build_checkpoint_psbt(
+                &signer,
+                &change,
+                false,
+                crate::TEST_FEE_RATE,
+                &[unspent],
+                crate::ipc_lib::P2TR_DUST_LIMIT,
+            )
             .unwrap()
             .unsigned_tx;
         let reveal = msg
@@ -653,7 +660,6 @@ mod tests {
 /// The state of the Bitcoin L1 node and wallet that `WalletRpc` answers from.
 #[derive(Default)]
 pub struct WalletState {
-    pub funds: Vec<ListUnspentResultEntry>,
     /// In the mempool
     pub submitted: Vec<bitcoin::Transaction>,
     /// In a Bitcoin block, with all outputs spent
@@ -834,28 +840,6 @@ impl jsonrpc::client::Transport for WalletRpc {
                     "mempoolminfee": state.mempool_min_fee.unwrap_or(0.00001),
                     "minrelaytxfee": state.min_relay_fee.unwrap_or(0.00001)
                 })
-            }
-            "listunspent" => {
-                let addresses: Vec<String> = serde_json::from_value(args[2].clone()).unwrap();
-                let state = self.0.lock().unwrap();
-                serde_json::to_value(
-                    state
-                        .funds
-                        .iter()
-                        .filter(|fund| {
-                            addresses.contains(
-                                &fund
-                                    .address
-                                    .as_ref()
-                                    .unwrap()
-                                    .clone()
-                                    .assume_checked()
-                                    .to_string(),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap()
             }
             "fundrawtransaction" => {
                 // Wallet templates use legacy serialization. Decode their fields separately,

@@ -33,7 +33,7 @@ flowchart LR
   GW["gateway (GatewayDiamond)"]
   REL["relayer (ipc-cli checkpoint relayer)"]
 
-  MON -->|"getblockhash(), getblock(), importdescriptors()"| BTC
+  MON -->|"getblockhash(), getblock()"| BTC
   MON -->|"process_block() writes"| DB
   PRV -->|"reads"| DB
   CMT -->|"prepare_proposal(), process_proposal(), begin_block(),<br/>deliver_tx(), end_block(), commit()"| APP

@@ -135,6 +135,7 @@ mod tests {
                 false,
                 crate::TEST_FEE_RATE,
                 &[input],
+                crate::ipc_lib::P2TR_DUST_LIMIT,
             )
             .unwrap()
             .unsigned_tx

@@ -1,4 +1,4 @@
-use log::{debug, error, trace};
+use log::{error, trace};
 use thiserror::Error;
 
 use bitcoin::{
@@ -10,10 +10,7 @@ use bitcoin::{
     Amount, FeeRate,
 };
 
-use bitcoincore_rpc::{
-    json::{FundRawTransactionOptions, ListUnspentResultEntry},
-    Client, RawTx, RpcApi,
-};
+use bitcoincore_rpc::{json::FundRawTransactionOptions, Client, RawTx, RpcApi};
 
 /// Funds `tx` from the wallet at `fee_rate`, with nLockTime `tip` and nSequence `sequence` on
 /// every input. Returns it with its fee.
@@ -97,84 +94,6 @@ pub fn sign_tx(rpc: &Client, unsigned_tx: Transaction) -> Result<Transaction, Wa
 
 pub fn get_new_address(rpc: &Client) -> Result<bitcoin::Address, WalletError> {
     Ok(rpc.get_new_address(None, None)?.assume_checked())
-}
-
-pub fn get_unspent_for_address(
-    rpc: &Client,
-    addr: &bitcoin::Address,
-) -> Result<Vec<ListUnspentResultEntry>, WalletError> {
-    let mut unspent = rpc.list_unspent(None, None, Some(&[addr]), None, None)?;
-    // exact ordering doesn't matter, we care about having it deterministic
-    // coin selection or similar should order it more specifically
-    unspent.sort_by(|a, b| {
-        b.amount
-            .cmp(&a.amount)
-            .then(a.txid.cmp(&b.txid))
-            .then(a.vout.cmp(&b.vout))
-    });
-    // debug!("get_unspent_for_address {addr}: {unspent:?}");
-    Ok(unspent)
-}
-
-pub fn import_address_batch(
-    rpc: &Client,
-    addresses: &[(bitcoin::Address, String, u32)], // (address, label, unix_timestamp)
-) -> Result<Vec<bitcoincore_rpc::json::ImportMultiResult>, bitcoincore_rpc::Error> {
-    use bitcoincore_rpc::json::{ImportDescriptors, Timestamp};
-
-    let json_reqs = addresses
-        .iter()
-        .map(|(address, label, timestamp)| {
-            let raw_descriptor = format!("addr({})", address);
-            let descriptor_info = rpc.get_descriptor_info(&raw_descriptor)?;
-            let descriptor = descriptor_info.descriptor;
-
-            let req = ImportDescriptors {
-                descriptor,
-                label: Some(label.clone()),
-                timestamp: Timestamp::Time((*timestamp).into()),
-                active: None,
-                range: None,
-                next_index: None,
-                internal: None,
-            };
-            Ok(req)
-        })
-        .collect::<Result<Vec<ImportDescriptors>, bitcoincore_rpc::Error>>()?;
-
-    let json_reqs = json_reqs
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<Vec<serde_json::Value>, serde_json::Error>>()?;
-
-    let args: [serde_json::Value; 1] = [json_reqs.into()];
-
-    debug!(
-        "Importing {} descriptors into wallet: {}",
-        addresses.len(),
-        args[0]
-    );
-
-    rpc.call("importdescriptors", &args)
-}
-
-/// Returns true if the address's descriptor is already registered in the (watch-only) wallet,
-/// regardless of whether its follow-up rescan has finished.
-///
-/// `importdescriptors` adds the descriptor immediately — the address becomes `ismine` and carries
-/// its label — and only then rescans historical blocks for its UTXOs in the background. That rescan
-/// can be slow (its RPC call may time out or report "wallet is rescanning"), but the registration
-/// itself is already done, so `getaddressinfo` returns the label/`ismine` even while the rescan is
-/// still in progress. Callers use this to avoid re-issuing `importdescriptors` for an address that
-/// is already registered (which would only contend the wallet lock and starve the running rescan).
-pub fn is_address_imported(
-    rpc: &Client,
-    address: &bitcoin::Address,
-) -> Result<bool, bitcoincore_rpc::Error> {
-    let info = rpc.get_address_info(address)?;
-    Ok(info.is_mine.unwrap_or(false)
-        || info.is_watchonly.unwrap_or(false)
-        || !info.labels.is_empty())
 }
 
 #[derive(Error, Debug)]

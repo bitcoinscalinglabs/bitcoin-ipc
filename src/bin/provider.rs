@@ -59,7 +59,6 @@ async fn main() -> std::io::Result<()> {
     // Init the bitcoincore_rpc client
 
     let btc_rpc = Arc::new(bitcoin_utils::make_rpc_client_from_env());
-    let btc_watchonly_rpc = Arc::new(bitcoin_utils::make_watchonly_rpc_client_from_env());
     bitcoin_utils::check_node(&btc_rpc).map_err(|e| {
         error!("{e}");
         std::io::Error::other(e)
@@ -87,7 +86,6 @@ async fn main() -> std::io::Result<()> {
     let server_data = Arc::new(provider::ServerData {
         db,
         btc_rpc,
-        btc_watchonly_rpc,
         validator_keys: Arc::new(validator_keys),
         eots_keys: Arc::new(eots_keys),
     });

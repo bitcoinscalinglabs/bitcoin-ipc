@@ -639,14 +639,20 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                     });
                 }
                 "checkpoint" => {
-                    let (tokens, shape) = split_shape(&tokens).map_err(|e| {
+                    let held = tokens.last() == Some(&"@held");
+                    let tokens = if held {
+                        &tokens[..tokens.len() - 1]
+                    } else {
+                        &tokens[..]
+                    };
+                    let (tokens, shape) = split_shape(tokens).map_err(|e| {
                         EasyTesterError::parse(path.clone(), line_no, e, original_line)
                     })?;
                     if tokens.len() < 2 {
                         return Err(EasyTesterError::parse(
                             path.clone(),
                             line_no,
-                            "checkpoint syntax: checkpoint <subnetName> [<subnetName>...] [@<shape>]",
+                            "checkpoint syntax: checkpoint <subnetName> [<subnetName>...] [@<shape>] [@held]",
                             original_line,
                         ));
                     }
@@ -656,6 +662,24 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                         cmd: ScenarioCommand::Checkpoint {
                             subnets: tokens[1..].iter().map(|s| s.to_string()).collect(),
                             shape,
+                            held,
+                        },
+                    });
+                }
+                "batch-transfer" => {
+                    if tokens.len() != 2 {
+                        return Err(EasyTesterError::parse(
+                            path.clone(),
+                            line_no,
+                            "batch-transfer syntax: batch-transfer <subnetName>",
+                            original_line,
+                        ));
+                    }
+                    scenario_entries.push(ScenarioEntry {
+                        line_no,
+                        text: original_line.to_string(),
+                        cmd: ScenarioCommand::BatchTransfer {
+                            subnet_name: tokens[1].to_string(),
                         },
                     });
                 }
@@ -1346,7 +1370,7 @@ fn validate_scenario(
                 }
             }
             // The subnet is resolved when the command runs
-            ScenarioCommand::ForgedCheckpoint { .. } => {}
+            ScenarioCommand::ForgedCheckpoint { .. } | ScenarioCommand::BatchTransfer { .. } => {}
             ScenarioCommand::Checkpoint { subnets, .. } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(

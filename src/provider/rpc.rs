@@ -7,7 +7,7 @@ use crate::{
         IpcJoinUeMsg, IpcKillSubnetMsg, IpcLibError, IpcStakeCollateralMsg,
         IpcUnstakeCollateralMsg, IpcValidate, SubnetId,
     },
-    multisig, network, wallet,
+    multisig, network,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use bitcoin::hashes::Hash;
@@ -17,6 +17,7 @@ use log::{debug, error, info, trace, warn};
 use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -119,7 +120,6 @@ impl actix_web::error::ResponseError for RpcError {
 pub struct ServerData {
     pub db: Arc<db::HeedDb>,
     pub btc_rpc: Arc<Client>,
-    pub btc_watchonly_rpc: Arc<Client>,
     /// The validator keys, one per subnet
     pub validator_keys: Arc<ValidatorKeys>,
     /// The EOTS keys, one per subnet, with the seeds of their nonces and the votes signed
@@ -721,6 +721,8 @@ struct CheckpointPlan {
     signer: ipc_lib::CheckpointSigner,
     change_address: bitcoin::Address,
     unspent: Vec<bitcoincore_rpc::json::ListUnspentResultEntry>,
+    /// The configuration updates that no checkpoint has applied
+    stake_changes: Vec<db::StakeChangeRequest>,
     epoch: u64,
     rotation: bool,
     /// Spends every fund UTXO
@@ -728,7 +730,8 @@ struct CheckpointPlan {
 }
 
 impl CheckpointPlan {
-    /// The plan of the checkpoint with `finalities`, without the unspent outputs. Its epoch is
+    /// The plan of the checkpoint with `finalities`, without the unspent outputs and the
+    /// configuration updates. Its epoch is
     /// the epoch at `P_h + 1`, that of the previous checkpoint the epoch at `P_{h'} + 1`.
     fn of_finalities(
         db: &db::HeedDb,
@@ -752,6 +755,7 @@ impl CheckpointPlan {
             signer,
             change_address,
             unspent: Vec::new(),
+            stake_changes: Vec::new(),
             epoch,
             rotation,
             sweep,
@@ -805,17 +809,232 @@ fn check_checkpoint_signer(
     Ok(())
 }
 
+/// A checkpoint that the subnet created and that the monitor has not recorded at `P_h`: its
+/// checkpoint transaction posted to the subnet, with the Bitcoin signatures of each signer, one
+/// per input.
+#[derive(Deserialize, Debug)]
+struct EarlierCheckpoint {
+    checkpoint_height: u64,
+    unsigned_psbt_base64: String,
+    signatures: Vec<Vec<String>>,
+}
+
+impl EarlierCheckpoint {
+    /// The `earlier_checkpoints` of a `gencheckpointpsbt` request, in subnet height order.
+    fn of_request(params: &mut serde_json::Value) -> Result<Vec<Self>, JsonRpcError> {
+        let value = params
+            .as_object_mut()
+            .and_then(|params| params.remove("earlier_checkpoints"))
+            .ok_or_else(|| RpcError::InvalidParams("earlier_checkpoints missing".to_string()))?;
+        let earlier: Vec<Self> = serde_json::from_value(value)
+            .map_err(|e| RpcError::InvalidParams(format!("earlier_checkpoints: {e}")))?;
+        if earlier
+            .windows(2)
+            .any(|pair| pair[0].checkpoint_height >= pair[1].checkpoint_height)
+        {
+            return Err(RpcError::InvalidParams(
+                "earlier_checkpoints not in subnet height order".to_string(),
+            )
+            .into());
+        }
+        Ok(earlier)
+    }
+
+    /// The checkpoint transaction with its witnesses, if every input spends one of `funds` and
+    /// its Bitcoin signatures reach the threshold of the configuration that locks it.
+    fn signed_tx(
+        &self,
+        secp: &bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::All>,
+        funds: &BTreeMap<bitcoin::OutPoint, bitcoin::TxOut>,
+    ) -> Result<bitcoin::Transaction, String> {
+        let psbt = BASE64_STANDARD
+            .decode(self.unsigned_psbt_base64.as_bytes())
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| bitcoin::Psbt::deserialize(&bytes).map_err(|e| e.to_string()))?;
+        let spends_funds = psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .zip(&psbt.inputs)
+            .all(|(input, spent)| {
+                funds
+                    .get(&input.previous_output)
+                    .is_some_and(|output| spent.witness_utxo.as_ref() == Some(output))
+            });
+        if psbt.inputs.is_empty() || !spends_funds || !multisig::leaves_are_committed(secp, &psbt) {
+            return Err("an input spends no fund UTXO".to_string());
+        }
+        // A malformed signature counts as missing for its input
+        let signatures: Vec<Vec<_>> = self
+            .signatures
+            .iter()
+            .map(|sigs| sigs.iter().map(|sig| sig.parse().ok()).collect())
+            .collect();
+        let signers =
+            multisig::signers_of_spend_psbt(secp, &psbt, &signatures).map_err(|e| e.to_string())?;
+        multisig::finalize_spend_psbt_from_sigs(secp, &psbt, &signers).map_err(|e| e.to_string())
+    }
+}
+
+/// The state of the subnet at Bitcoin height `height`.
+fn subnet_state_at(
+    db: &db::HeedDb,
+    subnet_id: SubnetId,
+    height: u64,
+) -> Result<db::SubnetState, JsonRpcError> {
+    let txn = db.read_txn().map_err(RpcError::DbError)?;
+    let state = db.state_at(&txn, Some(height)).map_err(RpcError::from)?;
+    let subnet = state
+        .subnet_state(subnet_id)
+        .map_err(RpcError::DbError)?
+        .ok_or(RpcError::InvalidParams(format!(
+            "Subnet {subnet_id} not found."
+        )))?;
+    Ok(subnet)
+}
+
+/// The plan of the checkpoint of `msg`, from the monitor's state at `P_h`, where `subnet` is
+/// the subnet's state, and from `earlier`: each earlier checkpoint spends its inputs, adds its
+/// change output and applies the configuration updates up to its
+/// `next_committee_configuration_number`.
 fn plan_checkpoint(
     data: &ServerData,
     genesis_info: &db::SubnetGenesisInfo,
     subnet: &db::SubnetState,
     finalities: ParentFinalities,
     msg: &mut IpcCheckpointSubnetMsg,
+    earlier: &[EarlierCheckpoint],
 ) -> Result<CheckpointPlan, JsonRpcError> {
     let mut plan = CheckpointPlan::of_finalities(&data.db, genesis_info, subnet, finalities)?;
     msg.is_rotation_checkpoint = plan.rotation;
-    plan.unspent = wallet::get_unspent_for_address(&data.btc_watchonly_rpc, &plan.signer.address)
-        .map_err(|e| JsonRpcError::from(RpcError::InternalError(e.to_string())))?;
+
+    let subnet_id = msg.subnet_id;
+    let txn = data.db.read_txn().map_err(RpcError::DbError)?;
+    let state = data
+        .db
+        .state_at(&txn, Some(finalities.parent_finality_height))
+        .map_err(RpcError::from)?;
+    let recorded = match subnet.last_checkpoint_number {
+        Some(number) => state
+            .checkpoint(subnet_id, number)
+            .map_err(RpcError::DbError)?,
+        None => None,
+    };
+    let recorded_height = recorded.as_ref().map_or(0, |c| c.checkpoint_height);
+    // One entry for every checkpoint height above the last recorded one and below `h`
+    let period = genesis_info.create_subnet_msg.bottomup_check_period;
+    let first = (recorded_height / period + 1) * period;
+    if earlier.iter().any(|entry| {
+        let height = entry.checkpoint_height;
+        height < first || height >= msg.checkpoint_height || height % period != 0
+    }) {
+        return Err(RpcError::InvalidParams(format!(
+            "earlier_checkpoints: not a checkpoint height above the last recorded checkpoint height {recorded_height} and below {}",
+            msg.checkpoint_height
+        ))
+        .into());
+    }
+    let mut sent = earlier.iter().map(|entry| entry.checkpoint_height);
+    for height in (first..msg.checkpoint_height).step_by(period as usize) {
+        if sent.next() != Some(height) {
+            return Err(RpcError::SignaturesMissing(format!(
+                "earlier checkpoint of subnet height {height}: missing"
+            ))
+            .into());
+        }
+    }
+
+    // The fund UTXOs at `P_h`, each with the multisig of its configuration
+    let mut multisigs = BTreeMap::new();
+    let mut funds = BTreeMap::new();
+    for utxo in fund_utxos::at(&state, subnet_id).map_err(RpcError::DbError)? {
+        let number = utxo.committee_number;
+        let script_pubkey = match multisigs.get(&number) {
+            Some(script_pubkey) => bitcoin::ScriptBuf::clone(script_pubkey),
+            None => {
+                let multisig = ipc_lib::configuration_multisig(&*data.db, &txn, subnet_id, number)
+                    .map_err(|e| RpcError::InternalError(e.to_string()))?
+                    .ok_or_else(|| {
+                        RpcError::InternalError(format!(
+                            "configuration {number} of subnet {subnet_id} not found"
+                        ))
+                    })?
+                    .script_pubkey();
+                multisigs.insert(number, multisig.clone());
+                multisig
+            }
+        };
+        let output = bitcoin::TxOut {
+            value: utxo.value,
+            script_pubkey,
+        };
+        funds.insert(utxo.outpoint, output);
+    }
+
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let mut previous = recorded.map(|c| c.txid);
+    let mut applied = 0;
+    for entry in earlier {
+        let refused = |reason: String| {
+            RpcError::SignaturesMissing(format!(
+                "earlier checkpoint of subnet height {}: {reason}",
+                entry.checkpoint_height
+            ))
+        };
+        let tx = entry.signed_tx(&secp, &funds).map_err(refused)?;
+        let checkpoint = IpcCheckpointSubnetMsg::from_checkpoint_tx(&*data.db, &txn, &tx)
+            .map_err(|e| refused(e.to_string()))?;
+        if checkpoint.subnet_id != subnet_id
+            || checkpoint.checkpoint_height != entry.checkpoint_height
+        {
+            return Err(refused("not the checkpoint of that subnet height".to_string()).into());
+        }
+        for input in &tx.input {
+            funds.remove(&input.previous_output);
+        }
+        let txid = tx.compute_txid();
+        if let Some((vout, _)) = checkpoint.change_output {
+            funds.insert(
+                bitcoin::OutPoint::new(txid, vout),
+                tx.output[vout as usize].clone(),
+            );
+        }
+        previous = Some(txid);
+        applied = applied.max(checkpoint.next_committee_configuration_number);
+    }
+
+    // The change of the previous checkpoint first, the others in ascending order of outpoint
+    let multisig = plan.signer.address.script_pubkey();
+    let mut unspent: Vec<_> = funds
+        .into_iter()
+        .filter(|(_, output)| output.script_pubkey == multisig)
+        .collect();
+    unspent.sort_by_key(|(outpoint, _)| Some(outpoint.txid) != previous);
+    plan.unspent = unspent
+        .into_iter()
+        .map(
+            |(outpoint, output)| bitcoincore_rpc::json::ListUnspentResultEntry {
+                txid: outpoint.txid,
+                vout: outpoint.vout,
+                address: None,
+                label: None,
+                redeem_script: None,
+                witness_script: None,
+                script_pub_key: output.script_pubkey,
+                amount: output.value,
+                confirmations: 0,
+                spendable: true,
+                solvable: true,
+                descriptor: None,
+                safe: true,
+            },
+        )
+        .collect();
+    plan.stake_changes = state
+        .unapplied_stake_changes(subnet_id)
+        .map_err(RpcError::DbError)?;
+    plan.stake_changes
+        .retain(|change| change.configuration_number > applied);
     Ok(plan)
 }
 
@@ -1329,6 +1548,7 @@ fn gen_checkpoint_psbt_blocking(
     };
     let finalities = ParentFinalities::of_request(&params)?;
     let fee_rate = checkpoint_fee_rate(&params)?;
+    let earlier = EarlierCheckpoint::of_request(&mut params)?;
     drop_invalid_withdrawals(&mut params);
     let mut msg: IpcCheckpointSubnetMsg =
         serde_json::from_value(params).map_err(|e| RpcError::InvalidParams(e.to_string()))?;
@@ -1352,7 +1572,13 @@ fn gen_checkpoint_psbt_blocking(
     }
     msg.slash_signatures = {
         let txn = data.db.read_txn().map_err(RpcError::DbError)?;
-        carried_slash_entries(&*data.db, &txn, msg.subnet_id, &posted)
+        carried_slash_entries(
+            &*data.db,
+            &txn,
+            msg.subnet_id,
+            &posted,
+            finalities.parent_finality_height,
+        )
     };
     fit_slash_entries(&mut msg).map_err(|e| RpcError::InternalError(e.to_string()))?;
 
@@ -1362,18 +1588,7 @@ fn gen_checkpoint_psbt_blocking(
         );
     }
 
-    // Check subnet exists
-    let subnet = data
-        .db
-        .get_subnet_state(msg.subnet_id)
-        .map_err(|e| {
-            error!("Error getting subnet info from Db: {}", e);
-            RpcError::DbError(e)
-        })?
-        .ok_or(RpcError::InvalidParams(format!(
-            "Subnet {} not found.",
-            msg.subnet_id
-        )))?;
+    let subnet = subnet_state_at(&data.db, msg.subnet_id, finalities.parent_finality_height)?;
 
     let secp = bitcoin::secp256k1::Secp256k1::new();
 
@@ -1385,7 +1600,7 @@ fn gen_checkpoint_psbt_blocking(
             "Subnet {} not found.",
             msg.subnet_id
         )))?;
-    let plan = plan_checkpoint(data, &genesis_info, &subnet, finalities, &mut msg)?;
+    let plan = plan_checkpoint(data, &genesis_info, &subnet, finalities, &mut msg, &earlier)?;
     check_checkpoint_signer(&plan.signer, &validator_xonly_pubkey)?;
 
     if subnet.is_killed() {
@@ -1464,15 +1679,7 @@ fn gen_checkpoint_psbt_blocking(
             msg.unstakes.len()
         );
     } else if plan.rotation && subnet.is_activated() {
-        let unconfirmed_stake_changes = data
-            .db
-            .get_unconfirmed_stake_changes(msg.subnet_id)
-            .map_err(|e| {
-                error!("Error getting unconfirmed stake changes from Db: {}", e);
-                RpcError::DbError(e)
-            })?;
-        msg.unstakes =
-            rotation_unstakes(&unconfirmed_stake_changes, &subnet.committee, &ue_members);
+        msg.unstakes = rotation_unstakes(&plan.stake_changes, &subnet.committee, &ue_members);
 
         info!(
             "Rotation checkpoint of epoch {} of subnet {} at subnet height {} to multisig address {}",
@@ -1488,6 +1695,7 @@ fn gen_checkpoint_psbt_blocking(
             exhaust_unspent,
             fee_rate,
             unspent,
+            genesis_info.create_subnet_msg.min_deposit,
         )
         .map_err(|e| {
             error!(
@@ -1568,6 +1776,7 @@ fn dev_gen_checkpoint_psbt_blocking(
 ) -> Result<GenCheckpointPsbtResponse, JsonRpcError> {
     let finalities = ParentFinalities::of_request(&params)?;
     let fee_rate = checkpoint_fee_rate(&params)?;
+    let earlier = EarlierCheckpoint::of_request(&mut params)?;
     drop_invalid_withdrawals(&mut params);
     let mut msg: IpcCheckpointSubnetMsg =
         serde_json::from_value(params).map_err(|e| RpcError::InvalidParams(e.to_string()))?;
@@ -1596,17 +1805,7 @@ fn dev_gen_checkpoint_psbt_blocking(
         );
     }
 
-    let subnet = data
-        .db
-        .get_subnet_state(msg.subnet_id)
-        .map_err(|e| {
-            error!("Error getting subnet info from Db: {}", e);
-            RpcError::DbError(e)
-        })?
-        .ok_or(RpcError::InvalidParams(format!(
-            "Subnet {} not found.",
-            msg.subnet_id
-        )))?;
+    let subnet = subnet_state_at(&data.db, msg.subnet_id, finalities.parent_finality_height)?;
 
     let secp = bitcoin::secp256k1::Secp256k1::new();
 
@@ -1618,7 +1817,7 @@ fn dev_gen_checkpoint_psbt_blocking(
             "Subnet {} not found.",
             msg.subnet_id
         )))?;
-    let plan = plan_checkpoint(data, &genesis_info, &subnet, finalities, &mut msg)?;
+    let plan = plan_checkpoint(data, &genesis_info, &subnet, finalities, &mut msg, &earlier)?;
     check_checkpoint_signer(&plan.signer, &validator_xonly_pubkey)?;
 
     if subnet.is_killed() {
@@ -1648,6 +1847,7 @@ fn dev_gen_checkpoint_psbt_blocking(
             plan.sweep,
             fee_rate,
             &plan.unspent,
+            genesis_info.create_subnet_msg.min_deposit,
         )
         .map_err(|e| {
             error!(
@@ -3024,12 +3224,14 @@ pub async fn get_unslashable_outputs(
 
 /// The posted slash pre-signature entries a checkpoint carries: invalid signatures are dropped,
 /// an entry is kept only when the valid ones reach the threshold, with the valid ones in ascending
-/// order of index until their powers reach it.
+/// order of index until their powers reach it. An entry of an output accepted above Bitcoin
+/// height `parent_finality_height` is left out.
 pub(crate) fn carried_slash_entries<D: DatabaseCore>(
     db: &D,
     txn: &heed::RoTxn,
     subnet_id: SubnetId,
     posted: &[crate::slash::PostedSlashSignatures],
+    parent_finality_height: u64,
 ) -> Vec<crate::slash::SlashSignatureEntry> {
     let mut entries = Vec::new();
     for entry in posted {
@@ -3047,7 +3249,7 @@ pub(crate) fn carried_slash_entries<D: DatabaseCore>(
                 entry.outpoint()
             );
         }
-        if !checked.reaches_threshold() {
+        if !checked.reaches_threshold() || checked.record.accepted_height > parent_finality_height {
             continue;
         }
         entries.push((

@@ -74,6 +74,7 @@ CHECKPOINT_RESPONSE=$(curl -s -X POST "$API_URL" \
         \"parent_finality_height\": $PARENT_FINALITY_HEIGHT,
         \"previous_parent_finality_height\": $PREVIOUS_PARENT_FINALITY_HEIGHT,
         \"fee_rate\": 10,
+        \"earlier_checkpoints\": [],
         \"withdrawals\": [
             {
                 \"amount\": 25000,

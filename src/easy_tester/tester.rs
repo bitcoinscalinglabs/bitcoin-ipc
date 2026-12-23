@@ -137,7 +137,19 @@ pub trait Tester {
         height: u64,
         subnets: &[String],
         shape: RevealShape,
+        held: bool,
     ) -> Result<(), EasyTesterError>;
+
+    /// Processes the held batch-transfer transaction of the subnet at `height`
+    fn exec_batch_transfer(
+        &mut self,
+        _height: u64,
+        _subnet_name: &str,
+    ) -> Result<(), EasyTesterError> {
+        Err(EasyTesterError::runtime(
+            "batch-transfer is not supported by this tester",
+        ))
+    }
 
     fn exec_register_token(
         &mut self,

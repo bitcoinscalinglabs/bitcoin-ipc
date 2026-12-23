@@ -261,9 +261,18 @@ fn run_scenario<T: Tester>(
                     )
                     .map_err(annotate)?;
             }
-            ScenarioCommand::Checkpoint { subnets, shape } => {
+            ScenarioCommand::Checkpoint {
+                subnets,
+                shape,
+                held,
+            } => {
                 tester
-                    .exec_checkpoint(working_height, &subnets, shape)
+                    .exec_checkpoint(working_height, &subnets, shape, held)
+                    .map_err(annotate)?;
+            }
+            ScenarioCommand::BatchTransfer { subnet_name } => {
+                tester
+                    .exec_batch_transfer(working_height, &subnet_name)
                     .map_err(annotate)?;
             }
             ScenarioCommand::ForgedCheckpoint { subnet_name } => {

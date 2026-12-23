@@ -108,9 +108,6 @@ pub const HIGH_FEE: bitcoin::Amount = bitcoin::Amount::from_sat(10_000_000);
 /// needs the validator's confirmation.
 pub const NEAR_CUTOFF_BLOCKS: u64 = 5;
 
-/// Name of the wallet used to store the subnet validator multisig addresses
-pub const WATCHONLY_WALLET_SUFFIX: &str = "_subnets_watchonly";
-
 #[cfg(test)]
 mod tests {
     use super::*;
