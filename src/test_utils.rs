@@ -658,6 +658,8 @@ pub struct WalletState {
     pub submitted: Vec<bitcoin::Transaction>,
     /// In a Bitcoin block, with all outputs spent
     pub confirmed: Vec<bitcoin::Transaction>,
+    /// Only in a stale Bitcoin block
+    pub stale: Vec<bitcoin::Transaction>,
     /// Outputs of transactions the node does not know
     pub missing: Vec<OutPoint>,
     /// Outputs that a transaction in a Bitcoin block spent; the node holds their transactions
@@ -926,17 +928,24 @@ impl jsonrpc::client::Transport for WalletRpc {
             "getrawtransaction" => {
                 let txid: Txid = serde_json::from_value(args[0].clone()).unwrap();
                 let state = self.0.lock().unwrap();
-                match state
-                    .submitted
-                    .iter()
-                    .chain(&state.confirmed)
-                    .find(|tx| tx.compute_txid() == txid)
-                {
-                    Some(tx) => serde_json::json!(bitcoin::consensus::encode::serialize_hex(tx)),
-                    None if state.spent_in_block.iter().any(|o| o.txid == txid) => {
-                        serde_json::json!("")
+                let find = |txs: &[bitcoin::Transaction]| {
+                    txs.iter()
+                        .find(|tx| tx.compute_txid() == txid)
+                        .map(bitcoin::consensus::encode::serialize_hex)
+                };
+                // The raw transaction and the confirmations of its Bitcoin block, none in the mempool
+                let (raw, confirmations) = match (
+                    find(&state.submitted),
+                    find(&state.confirmed),
+                    find(&state.stale),
+                ) {
+                    (Some(raw), _, _) => (raw, None),
+                    (_, Some(raw), _) => (raw, Some(1)),
+                    (_, _, Some(raw)) => (raw, Some(0)),
+                    _ if state.spent_in_block.iter().any(|o| o.txid == txid) => {
+                        (String::new(), Some(1))
                     }
-                    None => {
+                    _ => {
                         return Ok(jsonrpc::Response {
                             result: None,
                             error: Some(jsonrpc::error::RpcError {
@@ -948,6 +957,15 @@ impl jsonrpc::client::Transport for WalletRpc {
                             jsonrpc: Some("2.0".into()),
                         })
                     }
+                };
+                match confirmations {
+                    _ if args.get(1) != Some(&serde_json::json!(true)) => serde_json::json!(raw),
+                    None => serde_json::json!({"txid": txid}),
+                    Some(confirmations) => serde_json::json!({
+                        "txid": txid,
+                        "blockhash": bitcoin::BlockHash::from_byte_array([0xbb; 32]),
+                        "confirmations": confirmations,
+                    }),
                 }
             }
             "gettxspendingprevout" => {

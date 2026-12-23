@@ -293,10 +293,12 @@ pub fn submit_transaction(rpc: &Client, tx: &Transaction) -> Result<bool, Bitcoi
     }
 }
 
-/// Whether the node holds `txid`, in its mempool or in a Bitcoin block (transaction index).
+/// Whether the node holds `txid`, in its mempool or in a Bitcoin block of the active chain.
 fn node_holds(rpc: &Client, txid: &Txid) -> Result<bool, BitcoinUtilsError> {
-    match rpc.call::<serde_json::Value>("getrawtransaction", &[serde_json::json!(txid)]) {
-        Ok(_) => Ok(true),
+    let args = [serde_json::json!(txid), serde_json::json!(true)];
+    match rpc.call::<serde_json::Value>("getrawtransaction", &args) {
+        // No Bitcoin block: in the mempool. 0 confirmations: in a stale Bitcoin block.
+        Ok(tx) => Ok(tx["blockhash"].is_null() || tx["confirmations"].as_u64() >= Some(1)),
         // -5: no such transaction
         Err(bitcoincore_rpc::Error::JsonRpc(bitcoincore_rpc::jsonrpc::Error::Rpc(e)))
             if e.code == -5 =>
@@ -1243,6 +1245,16 @@ mod tests {
                 "in a Bitcoin block: {in_block}"
             );
         }
+    }
+
+    #[test]
+    fn submit_transaction_sends_again_a_transaction_in_a_stale_bitcoin_block() {
+        let wallet = WalletRpc::default();
+        let tx = transaction_to_submit();
+        wallet.0.lock().unwrap().stale.push(tx.clone());
+
+        assert!(submit_transaction(&wallet.client(), &tx).unwrap());
+        assert_eq!(wallet.0.lock().unwrap().submitted, vec![tx]);
     }
 
     /// The error per node answer. An input spent by a mempool transaction names that transaction.
