@@ -1185,6 +1185,16 @@ mod tests {
                 submit_transaction(&wallet.client(), &tx).is_ok(),
                 "in a Bitcoin block: {in_block}"
             );
+            assert!(
+                !wallet
+                    .0
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .any(|c| c == "sendrawtransaction"),
+                "in a Bitcoin block: {in_block}"
+            );
         }
     }
 
