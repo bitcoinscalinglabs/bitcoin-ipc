@@ -14,11 +14,12 @@ use bitcoincore_rpc::{
     Client, RawTx, RpcApi,
 };
 
-/// Funds `tx` from the wallet, with nLockTime `tip` and nSequence `0xfffffffe` on every input.
+/// Funds `tx` from the wallet, with nLockTime `tip` and nSequence `sequence` on every input.
 pub fn fund_tx(
     rpc: &Client,
     tx: Transaction,
     tip: u64,
+    sequence: Sequence,
     mode: Option<EstimateMode>,
 ) -> Result<Transaction, WalletError> {
     trace!("Funding transaction: {:?}", &tx);
@@ -73,7 +74,7 @@ pub fn fund_tx(
         .and_then(|height| LockTime::from_height(height).ok())
         .ok_or(WalletError::InvalidTip(tip))?;
     for input in &mut funded_tx.input {
-        input.sequence = Sequence::ENABLE_LOCKTIME_NO_RBF;
+        input.sequence = sequence;
     }
 
     trace!("Funded transaction: {}", funded_tx.raw_hex());

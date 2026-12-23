@@ -3,6 +3,7 @@ use bitcoin::address::NetworkUnchecked;
 use bitcoin::hashes::Hash;
 use bitcoin::key::constants::{SCHNORR_PUBLIC_KEY_SIZE, SCHNORR_SIGNATURE_SIZE};
 use bitcoin::Amount;
+use bitcoin::Sequence;
 use bitcoin::Transaction;
 use bitcoin::Txid;
 use bitcoin::XOnlyPublicKey;
@@ -1411,7 +1412,8 @@ impl IpcFundSubnetMsg {
         let fund_tx = self.to_tx(multisig_address)?;
 
         // Construct, fund and sign the transaction
-        let fund_tx = crate::wallet::fund_tx(rpc, fund_tx, tip, None)?;
+        let fund_tx =
+            crate::wallet::fund_tx(rpc, fund_tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, None)?;
         trace!("Fund msg funded TX: {fund_tx:?}");
         let fund_tx = crate::wallet::sign_tx(rpc, fund_tx)?;
         trace!("Fund msg signed TX: {fund_tx:?}");
@@ -3884,7 +3886,7 @@ impl IpcStakeCollateralMsg {
         let tx = self.to_tx(multisig_address)?;
 
         // Construct, fund and sign the stake transaction
-        let tx = crate::wallet::fund_tx(rpc, tx, tip, None)?;
+        let tx = crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, None)?;
         trace!("Stake msg funded TX: {tx:?}");
         let tx = crate::wallet::sign_tx(rpc, tx)?;
         trace!("Stake msg signed TX: {tx:?}");
@@ -4350,7 +4352,7 @@ impl IpcUnstakeCollateralMsg {
         let tx = self.to_tx(fee_rate, multisig_address, signature)?;
 
         // Construct, fund and sign the stake transaction
-        let mut tx = crate::wallet::fund_tx(rpc, tx, tip, None)?;
+        let mut tx = crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, None)?;
         trace!("Unstake msg funded TX (empty signature): {tx:?}");
 
         let first_prev_txid = tx
@@ -4747,7 +4749,7 @@ impl IpcKillSubnetMsg {
         let tx = self.to_tx(fee_rate, multisig_address, signature)?;
 
         // Construct, fund and sign the stake transaction
-        let mut tx = crate::wallet::fund_tx(rpc, tx, tip, None)?;
+        let mut tx = crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, None)?;
         trace!("Kill subnet msg funded TX (empty signature): {tx:?}");
 
         let first_prev_txid = tx

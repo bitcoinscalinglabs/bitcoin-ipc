@@ -2159,8 +2159,8 @@ fn chain_join_ue_and_exit() {
 }
 
 /// Run with `cargo test --lib nlocktime_tip -- --ignored`: needs bitcoind in PATH.
-/// Each kind, built at `tip`, enters the mempool with nLockTime `tip` and nSequence
-/// `0xfffffffe` on every input.
+/// Each kind, built at `tip`, enters the mempool with nLockTime `tip` and, on every input,
+/// nSequence `0xfffffffe` in a commit-reveal pair and `0xfffffffd` otherwise.
 #[test]
 #[ignore]
 fn built_transactions_have_nlocktime_tip() {
@@ -2278,6 +2278,11 @@ fn built_transactions_have_nlocktime_tip() {
     for (kind, submit) in kinds {
         let tip = rpc.get_block_count().unwrap();
         submit(rpc, tip);
+        let sequence = if ["deposit", "stake", "unstake", "kill"].contains(&kind) {
+            bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME
+        } else {
+            bitcoin::Sequence::ENABLE_LOCKTIME_NO_RBF
+        };
         let txids = rpc.get_raw_mempool().unwrap();
         assert!(!txids.is_empty(), "{kind}: nothing in the mempool");
         for txid in txids {
@@ -2288,9 +2293,7 @@ fn built_transactions_have_nlocktime_tip() {
                 "{kind}"
             );
             assert!(
-                tx.input
-                    .iter()
-                    .all(|input| input.sequence == bitcoin::Sequence::ENABLE_LOCKTIME_NO_RBF),
+                tx.input.iter().all(|input| input.sequence == sequence),
                 "{kind}: {:?}",
                 tx.input
             );

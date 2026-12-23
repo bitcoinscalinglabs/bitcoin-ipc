@@ -558,7 +558,8 @@ pub fn create_commit_reveal_txs(
     // Fund commit tx
     //
 
-    let commit_tx = crate::wallet::fund_tx(rpc, commit_tx, tip, None)?;
+    let commit_tx =
+        crate::wallet::fund_tx(rpc, commit_tx, tip, Sequence::ENABLE_LOCKTIME_NO_RBF, None)?;
     reveal_tx.lock_time = commit_tx.lock_time;
 
     trace!("Commit TX funded: {}", commit_tx.raw_hex());
@@ -1693,5 +1694,22 @@ mod tests {
                 "script {bytes:x?}"
             );
         }
+    }
+
+    /// A commit transaction has nLockTime `tip` and nSequence `0xfffffffe` on every input.
+    #[test]
+    fn the_commit_transaction_signals_no_replacement_and_has_nlocktime_tip() {
+        let wallet = WalletRpc::default();
+        let rpc = wallet.client();
+        let address = crate::wallet::get_new_address(&rpc).unwrap();
+        let (commit, _) =
+            create_commit_reveal_txs(&rpc, &Secp256k1::new(), &address, &[1], None, None, 500)
+                .unwrap();
+        assert_eq!(commit.lock_time, LockTime::from_height(500).unwrap());
+        assert!(!commit.input.is_empty());
+        assert!(commit
+            .input
+            .iter()
+            .all(|input| input.sequence == Sequence::ENABLE_LOCKTIME_NO_RBF));
     }
 }

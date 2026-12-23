@@ -2575,6 +2575,39 @@ async fn join_ue_is_refused_while_the_monitor_has_not_processed_tip_minus_confir
     assert_eq!(submitted(&wallet), 2);
 }
 
+/// The deposit transaction has nLockTime `tip` and nSequence `0xfffffffd` on every input.
+#[tokio::test]
+async fn the_deposit_transaction_signals_replacement_and_has_nlocktime_tip() {
+    let f = EpochZeroFixture::new([1000; 4]).await;
+    let id = f.id;
+    let wallet = WalletRpc::default();
+    let tip = 200 + crate::confirmations();
+    wallet.0.lock().unwrap().tip = tip;
+    let (_dir, data) = provider(f, &wallet);
+    set_processed(&data, 200);
+    succeeded(
+        fund_subnet(
+            Data::new(data.clone()),
+            Params(IpcFundSubnetMsg {
+                subnet_id: id,
+                amount: Amount::from_sat(555_000),
+                address: alloy_primitives::Address::from([7; 20]),
+            }),
+        )
+        .await,
+    );
+    let deposit = wallet.0.lock().unwrap().submitted[0].clone();
+    assert_eq!(
+        deposit.lock_time,
+        bitcoin::absolute::LockTime::from_height(tip as u32).unwrap()
+    );
+    assert!(!deposit.input.is_empty());
+    assert!(deposit
+        .input
+        .iter()
+        .all(|input| input.sequence == bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME));
+}
+
 /// While the monitor has not processed `tip − CONFIRMATIONS`, every request that sends a Bitcoin
 /// transaction other than the checkpoint is refused with `MonitorBehind`, also for a subnet the
 /// monitor does not know yet.
