@@ -5936,6 +5936,96 @@ fn checkpoint_commitment_output_is_refused_only_below_the_dust_limit() {
 }
 
 #[test]
+fn checkpoint_and_batch_transfer_have_nlocktime_0_and_final_nsequences() {
+    set_test_fvm_network();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(2);
+    let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
+    let tx = checkpoint_tx(&msg, &source);
+    for tx in [&tx, &reveal_of(&msg, &tx)] {
+        assert_eq!(tx.lock_time, bitcoin::absolute::LockTime::ZERO);
+        assert!(!tx.input.is_empty());
+        assert!(tx
+            .input
+            .iter()
+            .all(|i| i.sequence == bitcoin::Sequence::MAX));
+    }
+}
+
+/// The transactions that each wallet-paid message sends, with the wallet's fee `fund_fee` BTC
+fn submitted(kind: &str, fund_fee: f64, confirmed: bool) -> Result<Vec<Transaction>, IpcLibError> {
+    let wallet = test_utils::WalletRpc::default();
+    wallet.0.lock().unwrap().fund_fee = Some(fund_fee);
+    let rpc = wallet.client();
+    let id = test_utils::generate_subnet_id();
+    let multisig = test_utils::create_rand_addr();
+    let amount = Amount::from_sat(1_000_000);
+    let rate = FeeRate::from_sat_per_vb(2).unwrap();
+    let tip = 10_000;
+    match kind {
+        "create" => create_parameters()
+            .submit_to_bitcoin(&rpc, tip, rate, confirmed)
+            .map(drop),
+        "join" => IpcJoinSubnetMsg {
+            subnet_id: id,
+            collateral: amount,
+            ip: "127.0.0.1:26656".parse().unwrap(),
+            backup_address: multisig.as_unchecked().clone(),
+            pubkey: test_utils::pubkey(1),
+        }
+        .submit_to_bitcoin(&rpc, &multisig, tip, rate, confirmed)
+        .map(drop),
+        "stake" => IpcStakeCollateralMsg {
+            subnet_id: id,
+            amount,
+            pubkey: test_utils::pubkey(1),
+        }
+        .submit_to_bitcoin(&rpc, &multisig, tip, rate, confirmed)
+        .map(drop),
+        "deposit" => IpcFundSubnetMsg {
+            subnet_id: id,
+            amount,
+            address: alloy_primitives::Address::repeat_byte(1),
+        }
+        .submit_to_bitcoin(&rpc, &multisig, tip, rate, confirmed)
+        .map(drop),
+        "unstake" => IpcUnstakeCollateralMsg {
+            subnet_id: id,
+            amount,
+            pubkey: Some(test_utils::pubkey(1)),
+        }
+        .submit_to_bitcoin(&rpc, &multisig, test_utils::secret(1), tip)
+        .map(drop),
+        "kill" => IpcKillSubnetMsg {
+            subnet_id: id,
+            pubkey: Some(test_utils::pubkey(1)),
+        }
+        .submit_to_bitcoin(&rpc, &multisig, test_utils::secret(1), tip)
+        .map(drop),
+        _ => unreachable!(),
+    }?;
+    let sent = wallet.0.lock().unwrap().submitted.clone();
+    Ok(sent)
+}
+
+#[test]
+fn every_wallet_paid_transaction_has_nlocktime_tip_and_nonfinal_nsequences() {
+    set_test_fvm_network();
+    for kind in ["create", "join", "stake", "deposit", "unstake", "kill"] {
+        let sent = submitted(kind, 0.00001, false).unwrap();
+        assert!(!sent.is_empty(), "{kind}");
+        for tx in sent {
+            assert_eq!(tx.lock_time.to_consensus_u32(), 10_000, "{kind}");
+            assert!(!tx.input.is_empty(), "{kind}");
+            assert!(
+                tx.input.iter().all(|i| i.sequence < bitcoin::Sequence::MAX),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "unimplemented: the K/2 delayed-arrival window (checkpoint.md, Fund UTXOs)"]
 fn a_group_paying_the_previous_multisig_is_credited_until_the_delayed_arrival_window_ends() {
     set_test_fvm_network();

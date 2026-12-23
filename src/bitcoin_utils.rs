@@ -1794,13 +1794,13 @@ mod tests {
         }
     }
 
-    /// A commit transaction has nLockTime `tip` and nSequence `0xfffffffe` on every input.
+    /// A commit-reveal pair has nLockTime `tip` and nSequence `0xfffffffe` on every input.
     #[test]
-    fn the_commit_transaction_signals_no_replacement_and_has_nlocktime_tip() {
+    fn the_commit_reveal_pair_signals_no_replacement_and_has_nlocktime_tip() {
         let wallet = WalletRpc::default();
         let rpc = wallet.client();
         let address = crate::wallet::get_new_address(&rpc).unwrap();
-        let (commit, _, _) = create_commit_reveal_txs(
+        let (commit, reveal, _) = create_commit_reveal_txs(
             &rpc,
             &Secp256k1::new(),
             &address,
@@ -1811,12 +1811,14 @@ mod tests {
             crate::TEST_FEE_RATE,
         )
         .unwrap();
-        assert_eq!(commit.lock_time, LockTime::from_height(500).unwrap());
-        assert!(!commit.input.is_empty());
-        assert!(commit
-            .input
-            .iter()
-            .all(|input| input.sequence == Sequence::ENABLE_LOCKTIME_NO_RBF));
+        for tx in [commit, reveal] {
+            assert_eq!(tx.lock_time, LockTime::from_height(500).unwrap());
+            assert!(!tx.input.is_empty());
+            assert!(tx
+                .input
+                .iter()
+                .all(|input| input.sequence == Sequence::ENABLE_LOCKTIME_NO_RBF));
+        }
     }
 
     /// A node with fee estimate `estimate` and mempool minimum fee rate `minimum`, in sat/vB.

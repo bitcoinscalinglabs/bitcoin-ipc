@@ -194,3 +194,40 @@ pub enum WalletError {
     #[error("Bitcoin height {0} is not an nLockTime height")]
     InvalidTip(u64),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{create_rand_addr, WalletRpc};
+
+    #[test]
+    fn a_funded_transaction_has_nlocktime_tip_and_the_given_nsequence_on_every_input() {
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![bitcoin::TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: create_rand_addr().script_pubkey(),
+            }],
+        };
+        let rpc = WalletRpc::default().client();
+        let fund = |tip, sequence| fund_tx(&rpc, tx.clone(), tip, sequence, crate::TEST_FEE_RATE);
+        for tip in [0, 1, 10_000, 499_999_999] {
+            for sequence in [
+                Sequence::ENABLE_LOCKTIME_NO_RBF,
+                Sequence::ENABLE_RBF_NO_LOCKTIME,
+            ] {
+                let (funded, _) = fund(tip, sequence).unwrap();
+                assert_eq!(u64::from(funded.lock_time.to_consensus_u32()), tip);
+                assert_eq!(funded.input.len(), 2);
+                assert!(funded.input.iter().all(|input| input.sequence == sequence));
+            }
+        }
+        // A tip that is no nLockTime height
+        assert!(matches!(
+            fund(500_000_000, Sequence::ENABLE_LOCKTIME_NO_RBF),
+            Err(WalletError::InvalidTip(500_000_000))
+        ));
+    }
+}
