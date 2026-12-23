@@ -6039,13 +6039,14 @@ fn checkpoint_commitment_output_is_refused_only_below_the_dust_limit() {
 }
 
 #[test]
-fn checkpoint_and_batch_transfer_have_nlocktime_0_and_final_nsequences() {
+fn checkpoint_and_batch_transfer_have_version_2_nlocktime_0_and_final_nsequences() {
     set_test_fvm_network();
     let source = test_utils::generate_subnet(3);
     let dest = test_utils::generate_subnet(2);
     let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
     let tx = checkpoint_tx(&msg, &source);
     for tx in [&tx, &reveal_of(&msg, &tx)] {
+        assert_eq!(tx.version, bitcoin::transaction::Version::TWO);
         assert_eq!(tx.lock_time, bitcoin::absolute::LockTime::ZERO);
         assert!(!tx.input.is_empty());
         assert!(tx
