@@ -1283,28 +1283,6 @@ fn checkpoint_fee_rate(params: &serde_json::Value) -> Result<bitcoin::FeeRate, J
         .ok_or_else(|| RpcError::InvalidParams("fee_rate missing, 0 or too large".into()).into())
 }
 
-/// Refuses `fee_rate` above five times the node's fee estimate for inclusion within 2 Bitcoin
-/// blocks. Without such an estimate it makes no check.
-fn check_checkpoint_fee_rate(
-    data: &ServerData,
-    fee_rate: bitcoin::FeeRate,
-) -> Result<(), JsonRpcError> {
-    let estimate = bitcoin_utils::node_fee_estimate(
-        &data.btc_watchonly_rpc,
-        2,
-        bitcoincore_rpc::json::EstimateMode::Conservative,
-    )
-    .map_err(|e| RpcError::InternalError(e.to_string()))?;
-    let rate = fee_rate.to_sat_per_vb_ceil();
-    match estimate {
-        Some(estimate) if rate > estimate.saturating_mul(5) => Err(RpcError::InvalidParams(format!(
-            "fee_rate {rate} sat/vB is more than five times the node's fee estimate {estimate} sat/vB"
-        ))
-        .into()),
-        _ => Ok(()),
-    }
-}
-
 /// `getfeeestimate`: the fee estimate that the validator sends with its checkpoint signature, in
 /// sat/vB.
 pub async fn get_fee_estimate(data: Data<Arc<ServerData>>) -> Result<u64, JsonRpcError> {
@@ -1430,8 +1408,6 @@ fn gen_checkpoint_psbt_blocking(
             error!("Error updating subnets for transfer: {}", e);
             RpcError::InvalidParams(e.to_string())
         })?;
-
-    check_checkpoint_fee_rate(data, fee_rate)?;
 
     let unspent = &plan.unspent;
     let mut exhaust_unspent = plan.sweep;

@@ -6026,6 +6026,30 @@ fn every_wallet_paid_transaction_has_nlocktime_tip_and_nonfinal_nsequences() {
 }
 
 #[test]
+fn the_value_moved_of_a_join_or_stake_is_its_collateral_and_a_create_subnet_has_none() {
+    set_test_fvm_network();
+    // A fee of 50_001 sat is above 5% of the collateral of 1_000_000 sat
+    for (kind, sends) in [("join", 2), ("stake", 1), ("create", 2)] {
+        let refused = kind != "create";
+        let unconfirmed = submitted(kind, 0.00050001, false);
+        assert_eq!(unconfirmed.is_err(), refused, "{kind}");
+        if refused {
+            assert!(matches!(
+                unconfirmed,
+                Err(IpcLibError::BitcoinUtilsError(
+                    bitcoin_utils::BitcoinUtilsError::NeedsConfirmation(_)
+                ))
+            ));
+        }
+        assert_eq!(
+            submitted(kind, 0.00050001, true).unwrap().len(),
+            sends,
+            "{kind}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "unimplemented: the K/2 delayed-arrival window (checkpoint.md, Fund UTXOs)"]
 fn a_group_paying_the_previous_multisig_is_credited_until_the_delayed_arrival_window_ends() {
     set_test_fvm_network();

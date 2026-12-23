@@ -681,6 +681,10 @@ pub struct WalletState {
     pub no_estimate: bool,
     /// The node's mempool minimum fee rate in BTC/kvB, 0.00001 when unset
     pub mempool_min_fee: Option<f64>,
+    /// The node's minimum relay fee rate in BTC/kvB, 0.00001 when unset
+    pub min_relay_fee: Option<f64>,
+    /// The confirmation target of every `estimatesmartfee`, in Bitcoin blocks
+    pub estimate_targets: Vec<u64>,
     /// The fee of every funded transaction in BTC, 0.00001 when unset
     pub fund_fee: Option<f64>,
     /// The options of every `fundrawtransaction`, in order
@@ -814,7 +818,8 @@ impl jsonrpc::client::Transport for WalletRpc {
                 .to_string())
             }
             "estimatesmartfee" => {
-                let state = self.0.lock().unwrap();
+                let mut state = self.0.lock().unwrap();
+                state.estimate_targets.push(args[0].as_u64().unwrap());
                 if state.no_estimate {
                     serde_json::json!({"errors": ["Insufficient data or no feerate found"], "blocks": 0})
                 } else {
@@ -825,7 +830,7 @@ impl jsonrpc::client::Transport for WalletRpc {
                 let state = self.0.lock().unwrap();
                 serde_json::json!({
                     "mempoolminfee": state.mempool_min_fee.unwrap_or(0.00001),
-                    "minrelaytxfee": 0.00001
+                    "minrelaytxfee": state.min_relay_fee.unwrap_or(0.00001)
                 })
             }
             "listunspent" => {

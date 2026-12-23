@@ -126,4 +126,23 @@ mod tests {
     fn regtest_subnet_id_prefix_is_b4() {
         assert_eq!(l1_name(), "/b4");
     }
+
+    /// Runs in a child process without environment: other tests set `FALLBACK_FEE_RATE_FILE`.
+    #[test]
+    fn the_fallback_fee_rate_has_no_default() {
+        const CHILD: &str = "FALLBACK_FEE_RATE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(fallback_fee_rate(), None);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::the_fallback_fee_rate_has_no_default"])
+            .env_clear()
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
 }

@@ -1847,6 +1847,10 @@ mod tests {
             .map_err(|e| e.to_string())
         };
         assert_eq!(rate(Some(10.0), 1.0, Some(5), None), Ok(5));
+        assert_eq!(rate(Some(10.0), 1.0, Some(5), Some(30)), Ok(5));
+        assert_eq!(rate(Some(10.0), 1.0, Some(40), Some(30)), Ok(40));
+        assert_eq!(rate(None, 1.0, Some(5), Some(30)), Ok(5));
+        assert_eq!(rate(Some(10.0), 1.0, None, Some(30)), Ok(10));
         assert!(rate(Some(10.0), 3.0, Some(1), None)
             .unwrap_err()
             .contains("below the node's minimum"));
@@ -1861,6 +1865,45 @@ mod tests {
         assert!(rate(None, 1.0, Some(u64::MAX), None)
             .unwrap_err()
             .contains("too large"));
+
+        // The higher of the minimum relay fee rate and the mempool minimum, rounded up
+        for (relay, mempool) in [(3.001, 1.0), (1.0, 3.001)] {
+            let node = fee_node(Some(1.0), mempool);
+            node.0.lock().unwrap().min_relay_fee = Some(relay / 100_000.0);
+            let rpc = node.client();
+            let rate = |requested, fallback| {
+                fee_rate_from(&rpc, requested, 6, EstimateMode::Economical, fallback)
+            };
+            assert_eq!(rate(None, None).unwrap().to_sat_per_vb_ceil(), 4);
+            assert!(matches!(
+                rate(Some(3), None),
+                Err(BitcoinUtilsError::FeeRateBelowMinimum {
+                    rate: 3,
+                    minimum: 4
+                })
+            ));
+            assert_eq!(rate(Some(4), None).unwrap().to_sat_per_vb_ceil(), 4);
+            node.0.lock().unwrap().no_estimate = true;
+            assert_eq!(rate(None, Some(1)).unwrap().to_sat_per_vb_ceil(), 4);
+        }
+    }
+
+    #[test]
+    fn the_wallet_rate_estimate_is_for_6_bitcoin_blocks_and_the_checkpoint_one_for_2() {
+        let node = fee_node(Some(2.001), 1.0);
+        assert_eq!(
+            get_fee_rate(&node.client(), None)
+                .unwrap()
+                .to_sat_per_vb_ceil(),
+            3
+        );
+        assert_eq!(
+            checkpoint_fee_estimate(&node.client())
+                .unwrap()
+                .to_sat_per_vb_ceil(),
+            3
+        );
+        assert_eq!(node.0.lock().unwrap().estimate_targets, vec![6, 2]);
     }
 
     #[test]
@@ -1933,6 +1976,29 @@ mod tests {
         );
         assert_eq!(
             check_fee(rate(100), sat(10_000_000), None, None, false),
+            Ok(())
+        );
+        assert_eq!(
+            check_fee(
+                rate(10),
+                sat(10_000_000),
+                Some(sat(1_000_000_000)),
+                None,
+                false
+            ),
+            Ok(())
+        );
+        // 5% of the value moved is not rounded down
+        assert_eq!(
+            check_fee(rate(1), sat(1), Some(sat(19)), None, false),
+            Err(NeedsConfirmation {
+                fee: sat(1),
+                fee_rate: 1,
+                conditions: vec!["fee above 5% of the value moved"]
+            })
+        );
+        assert_eq!(
+            check_fee(rate(1), sat(1), Some(sat(20)), None, false),
             Ok(())
         );
     }

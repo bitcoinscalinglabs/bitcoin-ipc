@@ -4630,7 +4630,13 @@ async fn a_deposit_with_a_high_fee_is_refused_without_the_confirmation_and_sent_
 #[tokio::test]
 async fn an_exit_pays_the_given_fee_rate_and_a_high_fee_needs_the_confirmation() {
     let tip = 2_000 + crate::confirmations();
-    for (fee_rate, confirm, sent) in [(5, false, true), (100, false, false), (100, true, true)] {
+    for (fee_rate, confirm, sent, condition) in [
+        (5, false, true, ""),
+        (100, false, false, "fee above 5% of the value moved"),
+        (100, true, true, ""),
+        (101, false, false, "fee rate above 100 sat/vB"),
+        (101, true, true, ""),
+    ] {
         let f = SubnetFixture::new(tip, 2_000, Some(H_0), true).await;
         f.add_collateral(1, 100_000, (tip - 1) as u32);
         let params = json!({ "subnet_id": f.id, "fee_rate": fee_rate, "confirm": confirm });
@@ -4646,10 +4652,37 @@ async fn an_exit_pays_the_given_fee_rate_and_a_high_fee_needs_the_confirmation()
             assert_eq!(fee, (fee_rate * txs[0].weight().to_wu()).div_ceil(4));
         } else {
             assert_eq!(answer["error"]["code"], -32006, "{answer}");
-            assert_eq!(
-                answer["error"]["data"]["conditions"][0],
-                "fee above 5% of the value moved"
-            );
+            assert_eq!(answer["error"]["data"]["conditions"][0], condition);
+        }
+        // The inputs pay the fee, no wallet funds it
+        let calls = &f.wallet.0.lock().unwrap().calls;
+        assert!(!calls.iter().any(|m| m == "fundrawtransaction"));
+    }
+}
+
+#[tokio::test]
+async fn an_exit_fee_above_5_percent_of_the_value_of_its_inputs_needs_the_confirmation() {
+    let tip = 2_000 + crate::confirmations();
+    let exit = |value: u64, confirm: bool| async move {
+        let f = SubnetFixture::new(tip, 2_000, Some(H_0), true).await;
+        f.add_collateral(1, value, (tip - 1) as u32);
+        let params = json!({ "subnet_id": f.id, "fee_rate": 10, "confirm": confirm });
+        let answer = rpc(&make_rpc_server(f.data.clone()), "unstakeue", params).await;
+        (answer, f.submitted())
+    };
+    let (_, txs) = exit(100_000, true).await;
+    let fee = (10 * txs[0].weight().to_wu()).div_ceil(4);
+    for (value, sent) in [
+        (20 * fee - 1, false),
+        (20 * fee, true),
+        (20 * fee + 1, true),
+    ] {
+        let (answer, txs) = exit(value, false).await;
+        assert_eq!(txs.len(), usize::from(sent), "{value}: {answer}");
+        if sent {
+            assert_eq!(value - txs[0].output[0].value.to_sat(), fee);
+        } else {
+            assert_eq!(answer["error"]["code"], -32006, "{answer}");
         }
     }
 }
@@ -4705,13 +4738,10 @@ async fn a_checkpoint_request_without_fee_rate_is_refused() {
 }
 
 #[tokio::test]
-async fn a_checkpoint_above_five_times_the_node_estimate_is_refused() {
-    assert!(checkpoint_answer(Some(10.0), Some(50)).await.is_ok());
-    let error = checkpoint_answer(Some(10.0), Some(51)).await.err().unwrap();
-    assert!(serde_json::to_string(&error)
-        .unwrap()
-        .contains("more than five times"));
-    // Without a node estimate no check
+async fn a_checkpoint_is_built_at_its_fee_rate_whatever_the_node_estimate() {
+    for fee_rate in [1, 51, 1000] {
+        assert!(checkpoint_answer(Some(10.0), Some(fee_rate)).await.is_ok());
+    }
     assert!(checkpoint_answer(None, Some(60)).await.is_ok());
 }
 
