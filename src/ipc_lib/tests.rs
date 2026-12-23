@@ -7016,3 +7016,140 @@ fn the_multisig_unstake_output_is_at_least_the_dust_limit_at_2_sat_per_vb() {
         .unwrap();
     assert!(tx.output[1].value >= bitcoin::Amount::from_sat(330));
 }
+
+/// Checks that a checkpoint with a withdrawal that needs all `inputs` UTXOs and `transfers`
+/// transfers, signed by every key of the configuration, and its batch-transfer transaction pay at
+/// least `fee_r` of their weight at `rate`, and at 1 sat/vB at least their virtual size.
+fn assert_checkpoint_pays_the_fee_rate(
+    powers: &[multisig::Power],
+    threshold: multisig::Power,
+    inputs: usize,
+    transfers: usize,
+    rate: u64,
+    exhaust_unspent: bool,
+) {
+    let secp = Secp256k1::new();
+    let subnet_id = test_utils::generate_subnet_id();
+    let keypairs = test_utils::generate_keypairs(powers.len());
+    let configuration = multisig::Configuration {
+        keys: keypairs
+            .iter()
+            .zip(powers)
+            .map(|(keypair, power)| (keypair.x_only_public_key().0, *power))
+            .collect(),
+        threshold,
+    };
+    let signer = CheckpointSigner::of_configuration(&subnet_id, &configuration).unwrap();
+    let utxo_value = Amount::from_sat(100_000_000);
+    let unspent: Vec<_> = (0..inputs)
+        .map(|_| {
+            let mut utxo = test_utils::create_rand_utxo_entry(Some(utxo_value));
+            utxo.script_pub_key = signer.address.script_pubkey();
+            utxo
+        })
+        .collect();
+    let destination = test_utils::generate_subnet_id();
+    let destination_address = test_utils::create_rand_addr().into_unchecked();
+    let msg = IpcCheckpointSubnetMsg {
+        subnet_id,
+        checkpoint_hash: <bitcoin::hashes::sha256::Hash as bitcoin::hashes::Hash>::from_byte_array(
+            [1; 32],
+        ),
+        checkpoint_height: 1,
+        next_committee_configuration_number: 0,
+        withdrawals: vec![test_utils::create_rand_ipc_withdrawal(Some(
+            utxo_value.to_sat() * inputs as u64 - utxo_value.to_sat() / 2,
+        ))],
+        transfers: (0..transfers)
+            .map(|_| IpcCrossSubnetTransfer {
+                amount: Amount::from_sat(10_000),
+                destination_subnet_id: destination,
+                subnet_multisig_address: Some(destination_address.clone()),
+                subnet_user_address: test_utils::create_rand_eth_addr(),
+            })
+            .collect(),
+        token_registrations: vec![],
+        token_supply_adjustments: vec![],
+        token_transfers: vec![],
+        slash_signatures: vec![],
+        unstakes: vec![],
+        change_address: Some(signer.address.as_unchecked().clone()),
+        change_output: None,
+        is_kill_checkpoint: false,
+        is_rotation_checkpoint: false,
+    };
+    let fee_rate = bitcoin::FeeRate::from_sat_per_vb_unchecked(rate);
+    let psbt = msg
+        .build_checkpoint_psbt(
+            &signer,
+            &signer.address,
+            exhaust_unspent,
+            fee_rate,
+            &unspent,
+            P2TR_DUST_LIMIT,
+        )
+        .unwrap();
+    let psbt = keypairs.iter().fold(psbt, |psbt, keypair| {
+        multisig::sign_spend_psbt(&secp, psbt, *keypair).unwrap().0
+    });
+    let checkpoint =
+        multisig::finalize_spend_psbt(&secp, &subnet_id, &configuration.keys, threshold, &psbt)
+            .unwrap();
+    assert_eq!(checkpoint.input.len(), inputs);
+    let reveal = msg
+        .make_reveal_batch_transfer_tx(checkpoint.compute_txid(), fee_rate, &signer.address)
+        .unwrap()
+        .unwrap();
+    let outputs = |tx: &Transaction| tx.output.iter().map(|output| output.value).sum::<Amount>();
+    let commitment = checkpoint.output[msg.checkpoint_outputs().commitment()].value;
+    for (name, tx, fee) in [
+        (
+            "checkpoint",
+            &checkpoint,
+            utxo_value * inputs as u64 - outputs(&checkpoint),
+        ),
+        ("batch-transfer", &reveal, commitment - outputs(&reveal)),
+    ] {
+        let fee_r = fee_rate.fee_wu(tx.weight()).unwrap();
+        assert!(
+            fee >= fee_r && (rate > 1 || fee >= Amount::from_sat(tx.vsize() as u64)),
+            "{name}: fee {fee} below fee_r {fee_r} or {} vB at {rate} sat/vB (powers {powers:?}, \
+             threshold {threshold}, {inputs} inputs, {transfers} transfers, exhaust \
+             {exhaust_unspent})",
+            tx.vsize()
+        );
+    }
+}
+
+// encoding.md § Fee rate, transactions/checkpoint.md: the checkpoint and its batch-transfer
+// transaction pay `fee_r` at `r_h` for the largest witness, in which every key signs.
+#[test]
+fn checkpoint_and_batch_transfer_pay_the_fee_rate_with_every_signature() {
+    let powers = [1, 16, 17, 127, 128, 255, 256, 32767, 40000];
+    let mut configurations: Vec<(Vec<multisig::Power>, multisig::Power)> = powers
+        .iter()
+        .flat_map(|&power| [1, power, 2 * power].map(|threshold| (vec![power, power], threshold)))
+        .collect();
+    configurations.push((powers.to_vec(), powers.iter().sum()));
+    for rate in [1, 3] {
+        for exhaust_unspent in [false, true] {
+            for (powers, threshold) in &configurations {
+                for inputs in [1, 2] {
+                    assert_checkpoint_pays_the_fee_rate(
+                        powers,
+                        *threshold,
+                        inputs,
+                        1,
+                        rate,
+                        exhaust_unspent,
+                    );
+                }
+            }
+            // An input count above 252 takes three bytes.
+            assert_checkpoint_pays_the_fee_rate(&[1, 1], 1, 300, 1, rate, exhaust_unspent);
+            for transfers in 2..=8 {
+                assert_checkpoint_pays_the_fee_rate(&[1], 1, 1, transfers, rate, exhaust_unspent);
+            }
+        }
+    }
+}

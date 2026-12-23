@@ -94,12 +94,12 @@ block 108
 # Output 0 of the batch-transfer transaction, then the change, both of C_1 (configuration 2)
 read fund_utxos subnet1
 expect result.count = 2
-expect result.balance = 99894909
+expect result.balance = 99894894
 expect result.0.accepted_height = 107
 expect result.0.value = 1100
 expect result.0.committee_number = 2
 expect result.1.accepted_height = 107
-expect result.1.value = 99893809
+expect result.1.value = 99893794
 expect result.1.committee_number = 2
 
 read fund_utxos subnet2
@@ -124,12 +124,12 @@ block 109
 # Output 0 of the batch-transfer transaction, then the change, both of C_1 (configuration 2)
 read fund_utxos subnet1
 expect result.count = 2
-expect result.balance = 99788146
+expect result.balance = 99788111
 expect result.0.accepted_height = 108
 expect result.0.value = 1100
 expect result.0.committee_number = 2
 expect result.1.accepted_height = 108
-expect result.1.value = 99787046
+expect result.1.value = 99787011
 expect result.1.committee_number = 2
 
 # ──────────────────────────────────────────────────
@@ -143,7 +143,7 @@ block 110
 # Only its change is left
 read fund_utxos subnet1
 expect result.count = 1
-expect result.balance = 99783426
+expect result.balance = 99783371
 expect result.0.accepted_height = 109
-expect result.0.value = 99783426
+expect result.0.value = 99783371
 expect result.0.committee_number = 2

@@ -209,44 +209,39 @@ pub fn collateral_to_power(
         .ok_or(MultisigError::CollateralTooHigh)
 }
 
-/// Calculates the size in bytes of witness elements for spending a multisig utxo
-/// Calculates the "worst case" size, assuming all public keys' signatures are included
-/// Useful for fee calculations.
-//
-// NOTE: this is quite sensitive as it's not easy to change if the multisig script is changed
-// maybe consider using a real transaction to calculate the size at compile time?
-pub fn multisig_spend_max_witness_size(public_keys: &[WeightedKey], threshold: Power) -> usize {
-    let committee_size = public_keys.len();
+/// Size in bytes of the witness of a multisig spend in which every key signs.
+pub fn multisig_spend_max_witness_size(
+    public_keys: &[WeightedKey],
+    threshold: Power,
+) -> Result<usize, MultisigError> {
+    let mut witness = Witness::new();
+    for _ in public_keys {
+        witness.push([0; bitcoin::key::constants::SCHNORR_SIGNATURE_SIZE]);
+    }
+    witness.push(create_multisig_script(public_keys, threshold)?.as_bytes());
+    witness.push(
+        [0; bitcoin::taproot::TAPROOT_CONTROL_BASE_SIZE
+            + bitcoin::taproot::TAPROOT_CONTROL_NODE_SIZE],
+    );
+    Ok(witness.size())
+}
 
-    let signatures_size = bitcoin::key::constants::SCHNORR_SIGNATURE_SIZE * committee_size;
-
-    let script_size = 1
-        + public_keys
-            .iter()
-            .map(|(_, power)| {
-                bitcoin::key::constants::SCHNORR_PUBLIC_KEY_SIZE + 5 + VarInt::from(*power).size()
-            })
-            .sum::<usize>()
-        + VarInt::from(threshold).size()
-        + 1;
-
-    // Control block calculation:
-    // - TAPROOT_CONTROL_BASE_SIZE (33 bytes: 1 byte version + 32 bytes internal key)
-    // - TAPROOT_CONTROL_NODE_SIZE (32 bytes for the merkle node)
-    let control_block_content_size =
-        bitcoin::taproot::TAPROOT_CONTROL_BASE_SIZE + bitcoin::taproot::TAPROOT_CONTROL_NODE_SIZE;
-
-    let var_ints =
-	    // varint for the number of witnesses, which is a signature for each committee member + script + control block
-	    bitcoin::VarInt::from(committee_size + 2).size()
-	    // each schnorr sig
-        + VarInt::from(bitcoin::key::constants::SCHNORR_SIGNATURE_SIZE).size() * committee_size
-        // script size
-        + VarInt::from(script_size).size()
-        // control block size
-        + VarInt::from(control_block_content_size).size();
-
-    signatures_size + script_size + control_block_content_size + var_ints
+/// Fee at `fee_rate` of a spend with `inputs` inputs of weight `input_weight` each, where
+/// `base_weight` is the weight of the transaction without inputs.
+fn spend_fee(
+    fee_rate: FeeRate,
+    base_weight: Weight,
+    input_weight: Weight,
+    inputs: usize,
+) -> Result<Amount, MultisigError> {
+    // An input count above 252 takes more than the one byte that `base_weight` counts.
+    let input_count_size = VarInt::from(inputs).size() - 1;
+    let weight = base_weight
+        + input_weight * inputs as u64
+        + Weight::from_non_witness_data_size(input_count_size as u64);
+    fee_rate
+        .fee_wu(weight)
+        .ok_or(MultisigError::FeeRateOverflow)
 }
 
 /// Selects UTXOs to spend for a transaction

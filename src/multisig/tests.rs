@@ -276,7 +276,7 @@ fn test_spend_multisig_script() {
         witness.push(control_block.serialize());
 
         // Test the spend witness size calculation
-        let spend_witness_size = multisig_spend_max_witness_size(&committee_keys, 3);
+        let spend_witness_size = multisig_spend_max_witness_size(&committee_keys, 3).unwrap();
         dbg!(spend_witness_size);
         dbg!(witness.size());
         assert!(witness.size() < spend_witness_size);
@@ -447,7 +447,7 @@ fn test_witness_size_calculation() {
         let actual_size = witness.size();
 
         // Calculate using our function
-        let calculated_size = multisig_spend_max_witness_size(&public_keys, threshold);
+        let calculated_size = multisig_spend_max_witness_size(&public_keys, threshold).unwrap();
 
         // They should match
         println!(
