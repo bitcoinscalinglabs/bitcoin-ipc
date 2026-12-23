@@ -5914,7 +5914,6 @@ fn batch_transfer_output_0_is_110_times_the_fee_rate_and_at_least_330_sat() {
 }
 
 #[test]
-#[ignore = "the monitor checks the commitment output's value only against the dust limit of 330 sat (checkpoint.md, Verifying the transaction)"]
 fn checkpoint_commitment_output_is_refused_only_below_the_dust_limit() {
     set_test_fvm_network();
     let db = test_utils::create_test_db();

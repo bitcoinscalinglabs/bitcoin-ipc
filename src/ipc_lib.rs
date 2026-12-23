@@ -2622,6 +2622,12 @@ impl IpcCheckpointSubnetMsg {
                 expected_outputs
             )));
         }
+        if outputs.has_commitment && tx.output[outputs.commitment()].value < P2TR_DUST_LIMIT {
+            return Err(err(format!(
+                "Commitment output of {} is below the dust limit",
+                tx.output[outputs.commitment()].value
+            )));
+        }
 
         let subnet = db
             .get_subnet_state_txn(txn, subnet_id)?
