@@ -5193,6 +5193,84 @@ async fn thirty_checkpoints_are_built_one_after_the_other_before_the_monitor_rec
         previous = Some(tx);
     }
     assert_eq!(t.last_checkpoint_number(), None, "nothing is stored");
+    for entry in &earlier {
+        let psbt = base64::engine::general_purpose::STANDARD
+            .decode(entry["unsigned_psbt_base64"].as_str().unwrap())
+            .unwrap();
+        let txid = bitcoin::Psbt::deserialize(&psbt)
+            .unwrap()
+            .unsigned_tx
+            .compute_txid();
+        assert!(
+            t.data.db.get_transaction(&txid).unwrap().is_none(),
+            "{txid}"
+        );
+    }
+    let txn = t.data.db.read_txn().unwrap();
+    let state = t.data.db.state_at(&txn, Some(P_H)).unwrap();
+    let funds = fund_utxos::at(&state, t.id).unwrap();
+    assert_eq!(
+        funds
+            .iter()
+            .map(|f| (f.outpoint, f.spent))
+            .collect::<Vec<_>>(),
+        vec![(fund_outpoint(0), None)],
+        "the fund UTXOs at P_h"
+    );
+}
+
+/// The checkpoint after two earlier ones spends none of their inputs again.
+#[tokio::test]
+async fn a_checkpoint_spends_no_input_of_an_earlier_checkpoint_again() {
+    let t = Chain::new(&[1_000_000, 10_000_000], 330).await;
+    let one = t.built(t.height(1), P_H, &[]);
+    let mut earlier = vec![earlier_checkpoint(t.height(1), &one, &AT_THRESHOLD)];
+    let two = t.built(t.height(2), P_H, &earlier);
+    earlier.push(earlier_checkpoint(t.height(2), &two, &AT_THRESHOLD));
+    let three = t.built(t.height(3), P_H, &earlier).unsigned_tx;
+    for spent in one.unsigned_tx.input.iter().chain(&two.unsigned_tx.input) {
+        assert!(
+            three
+                .input
+                .iter()
+                .all(|i| i.previous_output != spent.previous_output),
+            "{} spent again",
+            spent.previous_output
+        );
+    }
+}
+
+/// A fund UTXO that the monitor accepts above `P_h` changes neither the checkpoint nor its
+/// batch-transfer transaction, from the checkpoint route and the dev route.
+#[tokio::test]
+async fn a_checkpoint_request_gives_the_same_transactions_after_later_bitcoin_blocks() {
+    let mut t = Chain::new(&[10_000_000], 330).await;
+    t.msg
+        .token_registrations
+        .push(crate::ipc_lib::IpcErcTokenRegistration {
+            home_token_address: alloy_primitives::Address::from([1; 20]),
+            name: "Bitcoin".into(),
+            symbol: "BTC".into(),
+            decimals: 8,
+            initial_supply: alloy_primitives::U256::ZERO,
+        });
+    let one = t.built(t.height(1), P_H, &[]);
+    let entry = earlier_checkpoint(t.height(1), &one, &AT_THRESHOLD);
+    let request = t.request(t.height(2), P_H, &[entry]);
+    let expected = succeeded(t.generate(request.clone()));
+    assert!(expected.batch_transfer_tx_hex.is_some());
+    fund_record(&t.data.db, t.id, fund_outpoint(1), 9_000_000, 0, P_H + 5);
+    set_processed(&t.data, P_H + 10);
+    let actual = succeeded(t.generate(request.clone()));
+    assert_eq!(actual.unsigned_psbt_base64, expected.unsigned_psbt_base64);
+    assert_eq!(actual.batch_transfer_tx_hex, expected.batch_transfer_tx_hex);
+    #[cfg(feature = "dev")]
+    {
+        let dev =
+            succeeded(dev_gen_checkpoint_psbt(Data::new(t.data.clone()), Params(request)).await);
+        assert_eq!(dev.unsigned_psbt_base64, expected.unsigned_psbt_base64);
+        assert_eq!(dev.batch_transfer_tx_hex, expected.batch_transfer_tx_hex);
+    }
 }
 
 /// The monitor records checkpoint 1 above `P_h`: the request at `P_h` with it as an earlier
@@ -5284,15 +5362,19 @@ async fn an_earlier_checkpoint_not_above_the_last_recorded_one_is_refused_before
     t.assert_refused_before_any_bitcoin_rpc(at, "at the height of checkpoint 2");
 }
 
-/// An earlier checkpoint whose Bitcoin signatures are below the threshold, or that has no
-/// transaction, is refused with the wait for signatures. At the threshold it is built upon.
+/// An earlier checkpoint whose Bitcoin signatures are below the threshold, also the first of two,
+/// or that has no transaction, is refused with the wait for signatures. At the threshold it is
+/// built upon.
 #[tokio::test]
 async fn an_earlier_checkpoint_below_the_threshold_is_refused_until_its_signatures_reach_it() {
     let t = Chain::new(&[10_000_000], 330).await;
     let (first, second) = (t.height(1), t.height(2));
     let one = t.built(first, P_H, &[]);
     let below = earlier_checkpoint(first, &one, &BELOW_THRESHOLD);
-    t.assert_signatures_missing(t.request(second, P_H, &[below]), "two signatures of three");
+    t.assert_signatures_missing(
+        t.request(second, P_H, &[below.clone()]),
+        "two signatures of three",
+    );
     let empty = serde_json::json!({
         "checkpoint_height": first,
         "unsigned_psbt_base64": "",
@@ -5304,6 +5386,11 @@ async fn an_earlier_checkpoint_below_the_threshold_is_refused_until_its_signatur
     assert_eq!(
         two.unsigned_tx.input[0].previous_output,
         change_outpoint(&one.unsigned_tx)
+    );
+    let entry_two = earlier_checkpoint(second, &two, &AT_THRESHOLD);
+    t.assert_signatures_missing(
+        t.request(t.height(3), P_H, &[below, entry_two]),
+        "the first of two",
     );
 }
 
@@ -5328,6 +5415,39 @@ async fn of_two_transactions_posted_for_one_height_only_the_one_at_the_threshold
         two.unsigned_tx.input[0].previous_output,
         change_outpoint(&b.unsigned_tx)
     );
+}
+
+/// An earlier checkpoint counts once the Bitcoin signatures of every input reach the threshold of
+/// the configuration that locks that input.
+#[test]
+fn an_earlier_checkpoint_counts_once_every_input_reaches_the_threshold_of_its_configuration() {
+    let psbt = checkpoint_of_configurations(&[0, 1]);
+    let funds: BTreeMap<_, _> = psbt
+        .unsigned_tx
+        .input
+        .iter()
+        .zip(&psbt.inputs)
+        .map(|(input, spent)| (input.previous_output, spent.witness_utxo.clone().unwrap()))
+        .collect();
+    let mut signer = Signer::new(&psbt);
+    let cases: &[(&[&[u8]], bool)] = &[
+        (&[&[1, 2], &[]], false),
+        (&[&[], &[11, 12, 14]], false),
+        (&[&[1, 2], &[11, 12, 14]], true),
+    ];
+    for (signers, counts) in cases {
+        let earlier = EarlierCheckpoint {
+            checkpoint_height: 10,
+            unsigned_psbt_base64: base64::engine::general_purpose::STANDARD
+                .encode(psbt.serialize()),
+            signatures: signer.posted(signers),
+        };
+        assert_eq!(
+            earlier.signed_tx(&Secp256k1::new(), &funds).is_ok(),
+            *counts,
+            "signers {signers:?}"
+        );
+    }
 }
 
 /// The checkpoint transaction of `height` spending `outpoint` of `value` sat under `C_wlist`.
@@ -5610,7 +5730,9 @@ async fn a_rotation_checkpoint_pays_an_unstake_from_the_outputs_of_a_multisig_jo
 }
 
 /// A rotation checkpoint of epoch 2 pays the unstake of the validator 4, whose stake change no
-/// recorded checkpoint confirmed. The rotation checkpoint of epoch 3 that follows it pays none.
+/// recorded checkpoint confirmed. The rotation checkpoint of epoch 3 that follows it does not pay
+/// it again, and pays the unstake of the validator 3, whose stake change comes after `P_h` of the
+/// first.
 #[tokio::test]
 async fn a_rotation_checkpoint_does_not_pay_an_unstake_that_an_earlier_checkpoint_pays() {
     use crate::db::{StakeChangeRequest, StakingChange};
@@ -5619,7 +5741,12 @@ async fn a_rotation_checkpoint_does_not_pay_an_unstake_that_an_earlier_checkpoin
     // The validator 4 is an ordinary member with a withdrawal that no checkpoint confirmed
     let mut state = f.state();
     state.committee.validators[3].join_txid = create_rand_txid();
+    state.committee.validators[2].join_txid = create_rand_txid();
     let unstake = state.committee.validators[3]
+        .backup_address
+        .clone()
+        .assume_checked();
+    let later_unstake = state.committee.validators[2]
         .backup_address
         .clone()
         .assume_checked();
@@ -5641,10 +5768,21 @@ async fn a_rotation_checkpoint_does_not_pay_an_unstake_that_an_earlier_checkpoin
         txid: create_rand_txid(),
     };
     let change_number = change.configuration_number;
+    let later = StakeChangeRequest {
+        change: StakingChange::Withdraw {
+            amount: Amount::from_sat(200_000),
+        },
+        validator_xpk: pubkey(3),
+        configuration_number: change_number + 1,
+        block_height: 1100,
+        txid: create_rand_txid(),
+        ..change.clone()
+    };
     let mut txn = f.db.write_txn().unwrap();
     f.db.save_subnet_state(&mut txn, f.id, &state, 1090)
         .unwrap();
     f.db.add_stake_change(&mut txn, f.id, change).unwrap();
+    f.db.add_stake_change(&mut txn, f.id, later).unwrap();
     txn.commit().unwrap();
     f.cutoff(1180);
     assert_eq!(f.state().epoch, 3);
@@ -5664,6 +5802,11 @@ async fn a_rotation_checkpoint_does_not_pay_an_unstake_that_an_earlier_checkpoin
             .iter()
             .any(|o| o.value.to_sat() == 300_000 && o.script_pubkey == unstake.script_pubkey())
     };
+    let pays_later = |psbt: &bitcoin::Psbt| {
+        psbt.unsigned_tx.output.iter().any(|o| {
+            o.value.to_sat() == 200_000 && o.script_pubkey == later_unstake.script_pubkey()
+        })
+    };
     let is_rotation = |psbt: &bitcoin::Psbt| {
         psbt.unsigned_tx.output[0]
             .script_pubkey
@@ -5678,7 +5821,7 @@ async fn a_rotation_checkpoint_does_not_pay_an_unstake_that_an_earlier_checkpoin
     first["next_committee_configuration_number"] = change_number.into();
     let first = succeeded(generate(&t.data, first)).unsigned_psbt;
     assert!(
-        is_rotation(&first) && pays(&first),
+        is_rotation(&first) && pays(&first) && !pays_later(&first),
         "the first rotation checkpoint pays it"
     );
 
@@ -5691,6 +5834,7 @@ async fn a_rotation_checkpoint_does_not_pay_an_unstake_that_an_earlier_checkpoin
         !pays(&second),
         "the second pays no unstake that the first pays"
     );
+    assert!(pays_later(&second), "the second pays the later unstake");
     assert_eq!(
         second.unsigned_tx.input[0].previous_output,
         change_outpoint(&first.unsigned_tx)

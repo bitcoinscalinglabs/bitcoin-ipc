@@ -127,7 +127,7 @@ The monitor tester reads `validators`, `ue_collaterals`, `withdrawals` and `subn
 | `test_erc_*.txt`, `test_reveal_shapes_batch.txt`, `test_reveal_shapes_create.txt`, `test_rewards.txt` | `testers/db.txt` or `testers/monitor.txt` |
 | `test_ue_exit.txt`, `test_epoch_zero_deposit_release.txt`, `test_deposit_output_1.txt`, `test_ue_collateral_spent_before_reveal.txt`, `test_validator_key_per_subnet.txt`, `test_checkpoint_inputs.txt` | `testers/monitor-ue.txt` only (`unstake-ue`, `@collateral-spent` and `forged-checkpoint` spend real outputs, and the provider commands need providers) |
 | `test_batch_transfer_records.txt`, `test_fund_utxo_records.txt` | `testers/db.txt` only (uses `transfer`) |
-| `test_multisig_join_stake_unstake.txt` | `testers/db-ue.txt` only (collaterals above the regtest supply) |
+| `test_multisig_join_stake_unstake.txt`, `test_later_checkpoint_pays_multisig_unstake.txt` | `testers/db-ue.txt` only (collaterals above the regtest supply) |
 | every other `test_*.txt` except `test_fendermint_transfers.txt` | `testers/db-ue.txt` or `testers/monitor-ue.txt` |
 
 ---

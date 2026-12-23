@@ -1,0 +1,47 @@
+# A later checkpoint pays out a multisig unstake.
+
+setup
+
+validator1
+validator2
+validator3
+validator4
+
+subnet1
+whitelist validator1 validator2 validator3 validator4
+min 4
+epoch_length 10
+
+scenario
+
+block 1
+create subnet1
+
+block 2
+join subnet1 validator1 1000000000000
+join subnet1 validator2 1000000000000
+join subnet1 validator3 1000000000000
+join subnet1 validator4 1000000000000
+# Funds for the checkpoints
+deposit subnet1 validator1 100000000
+
+block 3
+checkpoint subnet1
+
+block 4
+unstake subnet1 validator1 100000000000
+
+block 12
+checkpoint subnet1
+
+block 22
+read withdrawals subnet1
+expect result.count = 1
+expect result.validator1 = 100000000000
+
+block 23
+checkpoint subnet1
+read withdrawals subnet1
+expect result.count = 0
+read fund_utxos subnet1
+expect result.count = 1
