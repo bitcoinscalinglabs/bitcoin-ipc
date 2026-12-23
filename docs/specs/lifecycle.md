@@ -274,7 +274,7 @@ A provider builds a transaction for the next Bitcoin block, at height `tip + 1`,
 
 When the monitor processes a create transaction, it checks:
 
-- `p ≤ 15`, `min_validator_stake ≥ power_unit`, `0 < boot_validators`, `bottomup_check_period > 0`, `K > 0`, `min_cross_msg_fee > 0` and `kill_vote_period > 0`.
+- `p ≤ 15`, `min_validator_stake ≥ power_unit`, `0 < boot_validators`, `bottomup_check_period > 0`, `K > 0`, `min_cross_msg_fee > 0`, `kill_vote_period > 0` and `Q > 0` (`Q > 0` **unimplemented**).
 - The keys of `whitelist` are distinct, `boot_validators ≤ |whitelist| ≤ 350` and `boot_validators ≤ active_validators_limit ≤ 350`, so that every slash transaction stays within the 10,000 vB of TRUC ([slash](transactions/slash.md#transaction-format)).
 - `1 ≤ min_timeout ≤ max_timeout` and `3K ≤ 65535`, the largest relative timelock in Bitcoin blocks.
 - `min_deposit ≥ 330`, the dust limit of the P2TR output that a deposit transaction creates.
@@ -304,7 +304,7 @@ No monitor can check these conditions, because they relate the parameters to the
 - Deposits are safe and live if `K/2 ≥ d + Δ_incl`, which the first condition implies.
 - A validator that equivocates loses its collateral to the slash transaction if `K ≥ 2d + Δ_adopt + 2(Δ_obs + Δ_incl)`.
 
-The creator should choose `Q` of about the fees of the checkpoints of one epoch.
+The creator should choose `Q` of about the fees of the checkpoints of one epoch, and `min_deposit` of at least the fee of spending one fund UTXO with every key of the configuration signing, at the highest fee rate that the subnet expects to pay.
 
 A reasonable choice is `boot_validators = |whitelist|`. The threshold of `C_wlist` is then above 2/3 of its members. With a smaller value it may not be: a `whitelist` of 10 keys with `boot_validators = 4` has threshold 3, so 3 non-honest validators, which the [honest validators](#assumptions) assumption allows, can spend `MS(C_wlist)`. The cost is that the subnet bootstraps only if every whitelisted validator joins.
 

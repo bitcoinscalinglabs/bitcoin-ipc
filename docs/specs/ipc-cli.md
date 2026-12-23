@@ -36,10 +36,10 @@ ipc-cli wallet import --wallet-type eots --subnet <id> --path <key file> --nonce
 ### Create a subnet
 
 ```
-ipc-cli subnet create --parent <prefix> --min-validators <n> --bottomup-check-period <n> [--active-validators-limit <n>] btc --min-validator-stake <sats> --power-unit-exponent <p> [--min-cross-msg-fee <sats>] --validator-whitelist <keys> --epoch-length <n> --min-timeout <n> --max-timeout <n> --min-deposit <sats> --kill-vote-period <n> --kill-delay-period <n> [--fee-rate <sat/vB>]
+ipc-cli subnet create --parent <prefix> --min-validators <n> --bottomup-check-period <n> [--active-validators-limit <n>] btc --min-validator-stake <sats> --power-unit-exponent <p> [--min-cross-msg-fee <sats>] --validator-whitelist <keys> --epoch-length <n> --min-timeout <n> --max-timeout <n> --min-deposit <sats> --fee-reserve <sats> --kill-vote-period <n> --kill-delay-period <n> [--fee-rate <sat/vB>]
 ```
 
-- Parameters: `--parent` is the prefix of the Bitcoin L1 network ([network parameters](lifecycle.md#network-parameters)). `--validator-whitelist` is a comma-separated list of x-only keys in hex. `--epoch-length` sets `K`. Every other flag sets the [subnet parameter](lifecycle.md#subnet-parameters) of the same name. Defaults: `--active-validators-limit` 100, `--min-cross-msg-fee` 1.
+- Parameters: `--parent` is the prefix of the Bitcoin L1 network ([network parameters](lifecycle.md#network-parameters)). `--validator-whitelist` is a comma-separated list of x-only keys in hex. `--epoch-length` sets `K`, and `--fee-reserve` sets `Q` (`--fee-reserve` **unimplemented**). Every other flag sets the [subnet parameter](lifecycle.md#subnet-parameters) of the same name. Defaults: `--active-validators-limit` 100, `--min-cross-msg-fee` 1.
 - Action: submits a [create transaction](transactions/create-subnet.md), whose reveal transaction pays a new address of the provider's wallet.
 - Returns: logs `created subnet with id: <subnet id>`.
 
