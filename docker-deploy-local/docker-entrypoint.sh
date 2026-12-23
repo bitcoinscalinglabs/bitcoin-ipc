@@ -23,7 +23,8 @@ EOF
 fi
 
 # Fallback fee rate of every provider in sat/vB: regtest nodes usually give no fee estimate
-[ -z "$FALLBACK_FEE_RATE_FILE" ] || echo "${FALLBACK_FEE_RATE:-3}" > "$FALLBACK_FEE_RATE_FILE"
+# (written once, so that a change survives restarts)
+[ -z "$FALLBACK_FEE_RATE_FILE" ] || [ -f "$FALLBACK_FEE_RATE_FILE" ] || echo "${FALLBACK_FEE_RATE:-3}" > "$FALLBACK_FEE_RATE_FILE"
 
 # Start Bitcoin Core daemon (with PID file for graceful shutdown)
 echo "Starting Bitcoin Core daemon..."

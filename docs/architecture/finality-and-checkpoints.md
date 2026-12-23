@@ -38,9 +38,9 @@ flowchart LR
   PRV -->|"reads"| DB
   CMT -->|"prepare_proposal(), process_proposal(), begin_block(),<br/>deliver_tx(), end_block(), commit()"| APP
   APP -->|"fevm_invoke() submits signed transactions"| CMT
-  APP -->|"createBottomUpCheckpoint(), commitParentFinality(), storeValidatorChanges(),<br/>getLatestParentFinality(), setSubnetFinalHeight(), subnetFinalHeight(),<br/>addCheckpointSignature(), addBitcoinCheckpointSignature(), addSlashPreSignature()"| GW
+  APP -->|"createBottomUpCheckpoint(), commitParentFinality(), storeValidatorChanges(),<br/>getLatestParentFinality(), setSubnetFinalHeight(), subnetFinalHeight(), getCheckpointFeeRate(),<br/>addCheckpointSignature(), addBitcoinCheckpointSignature(), addSlashPreSignature()"| GW
   APP -->|"agreed_state(), proposal(), agreed_state_wait(), check_proposal(),<br/>execute_proposal(), add_block(), update_power_table(), notify_committed()"| TAL
-  APP -->|"getunslashableoutputs(), signslash(), gencheckpointpsbt(),<br/>getconfirmedcount(), getblockhash(), getstakechanges(), getrootnetmessages()"| PRV
+  APP -->|"getunslashableoutputs(), signslash(), getfeeestimate(), gencheckpointpsbt(),<br/>getconfirmedcount(), getblockhash(), getstakechanges(), getrootnetmessages()"| PRV
   APP -->|"publish_vote_loop()"| GOS
   GOS -->|"dispatch_vote() calls add_vote() of VoteTally"| APP
   GOS -->|"dispatch_vote() calls add_vote()"| TAL
@@ -48,7 +48,7 @@ flowchart LR
   VL -->|"signeotsvote()"| PRV
   VL -->|"publish_vote()"| GOS
   TAL -->|"geteotsrecords()"| PRV
-  PRV -->|"listunspent(), estimatesmartfee(), testmempoolaccept(), sendrawtransaction()"| BTC
+  PRV -->|"listunspent(), estimatesmartfee(), getmempoolinfo(), testmempoolaccept(), sendrawtransaction()"| BTC
   REL -->|"QuorumReached events, getCheckpointSignatureBundle(), getBitcoinCheckpointSignatures()"| GW
   REL -->|"getsubnetcheckpoint(), finalizecheckpointpsbt()"| PRV
 
@@ -96,7 +96,7 @@ flowchart LR
   CMT -->|"commit()"| CO
   PP -->|"geteotsrecords()"| PRV
   PR -->|"geteotsrecords()"| PRV
-  EB -->|"getunslashableoutputs(), signslash(), gencheckpointpsbt()"| PRV
+  EB -->|"getunslashableoutputs(), signslash(), getfeeestimate(), gencheckpointpsbt()"| PRV
 
   subgraph Legend
     LB["bitcoin-ipc repository"]
@@ -138,7 +138,7 @@ sequenceDiagram
 
   Note over CMT,APP: Fendermint creates a checkpoint at subnet height h
   CMT->>APP: end_block(h)
-  APP->>APP: maybe_create_checkpoint(), createBottomUpCheckpoint()
+  APP->>APP: maybe_create_checkpoint(), createBottomUpCheckpoint() records r_h
   CMT->>APP: commit(h)
   APP->>TAL: notify_committed(h)
   TAL->>PRV: signeotsvote()
@@ -151,8 +151,8 @@ sequenceDiagram
   APP->>APP: setSubnetFinalHeight()
   CMT->>APP: end_block()
   APP->>APP: newly_final_checkpoints(): first signing of the checkpoint of h
-  APP->>PRV: gencheckpointpsbt()
-  APP->>CMT: fevm_invoke(): addCheckpointSignature(), addBitcoinCheckpointSignature()
+  APP->>PRV: getfeeestimate(), gencheckpointpsbt() with fee_rate r_h
+  APP->>CMT: fevm_invoke(): addCheckpointSignature() with the fee estimate, addBitcoinCheckpointSignature()
   CMT->>APP: deliver_tx(): addCheckpointSignature(), addBitcoinCheckpointSignature()
   Note over CMT,APP: end_block() at each later multiple of bottomup_check_period: checkpoints_to_resign(), re-signing
   REL->>APP: QuorumReached events, getCheckpointSignatureBundle(), getBitcoinCheckpointSignatures()
@@ -166,12 +166,13 @@ sequenceDiagram
   PRV-->>TAL: the EOTS keys, their EOTS nonce commitments and the checkpoint of h
 ```
 
-`should_create_checkpoint()` also creates a checkpoint at a subnet height that is not a multiple of `bottomup_check_period`: a height where `commitBottomUpMsg()` of the gateway cut a full `BottomUpMsgBatch` (`maxMsgsPerBottomUpBatch` messages).
+`should_create_checkpoint()` creates a checkpoint at a subnet height that holds a `BottomUpMsgBatch` or is a multiple of `bottomup_check_period`. Both are multiples of `bottomup_check_period`: `commitBottomUpMsg()` of the gateway puts each message in the batch of the next multiple (`getNextEpoch()`), or of a later multiple when that batch holds `maxMsgsPerBottomUpBatch` messages.
 
 - First signing and re-signing ([protocol consumers](../specs/slashing.md#protocol-consumers)) both run in `end()` of `exec.rs`, through `broadcast_signatures()`.
 - `checkpoints_to_resign()` reads `getIncompleteCheckpoints()`, `getCheckpointSignatureBundle()` (`checkpoint_signatories()`) and `hasBitcoinCheckpointSignature()` of the gateway, and `agreed_checkpointed_height()` of the EOTS tally.
 - `broadcast_bitcoin_signature()` passes the slash pre-signatures of `getSlashPreSignatures()` to `gencheckpointpsbt()`, grouped per output (`slash_pre_signatures`: `txid`, `vout`, the signatures without an index). The provider matches each signature to a key of the output's configuration by verifying it. `post_slash_pre_signatures()` calls `getunslashableoutputs()`, reads `getSlashOutput()` for the validator's address, and calls `signslash()`, then submits `addSlashPreSignature()` (output and signature only, stored under the sender's address) through `fevm_invoke()`.
-- `broadcast_bitcoin_signature()` also passes `parent_finality_height`, the parent finality `P_h` of the checkpoint of subnet height `h`, and `previous_parent_finality_height`, the parent finality `P_{h'}` of the previous checkpoint `h'` (null for the first checkpoint). In `end()`, `set_previous_heights()` finds `h'`: the highest height below `h`, at or above the multiple of `bottomup_check_period` below `h`, with a checkpoint in the gateway. `parent_finality_at()` reads `getLatestParentFinality()` of the gateway in the state after subnet block `x` with the ABCI query path `/parent_finality` at height `x + 1`. Fendermint answers this query only from its state history: when the history no longer holds that state (`state_hist_size`, a node started from a snapshot), the query fails and the node signs nothing for the checkpoint. The provider refuses with `RpcError::MonitorBehind` while its monitor has not processed `P_h`. It takes the epoch of the checkpoint at `P_h + 1` and that of the previous checkpoint at `P_{h'} + 1`: the checkpoint is a rotation checkpoint when the first is greater, its inputs are under the configuration of the previous checkpoint's epoch, and its change goes to the multisig of its own epoch's configuration.
+- `broadcast_bitcoin_signature()` also passes `parent_finality_height`, the parent finality `P_h` of the checkpoint of subnet height `h`, and `previous_parent_finality_height`, the parent finality `P_{h'}` of the previous checkpoint `h'` (null for the first checkpoint). In `end()`, `set_previous_heights_and_fee_rates()` finds `h'`: the highest height below `h`, at or above the multiple of `bottomup_check_period` below `h`, with a checkpoint in the gateway. `parent_finality_at()` reads `getLatestParentFinality()` of the gateway in the state after subnet block `x` with the ABCI query path `/parent_finality` at height `x + 1`. Fendermint answers this query only from its state history: when the history no longer holds that state (`state_hist_size`, a node started from a snapshot), the query fails and the node signs nothing for the checkpoint. The provider refuses with `RpcError::MonitorBehind` while its monitor has not processed `P_h`. It takes the epoch of the checkpoint at `P_h + 1` and that of the previous checkpoint at `P_{h'} + 1`: the checkpoint is a rotation checkpoint when the first is greater, its inputs are under the configuration of the previous checkpoint's epoch, and its change goes to the multisig of its own epoch's configuration.
+- `broadcast_checkpoint_signatures()` calls `getfeeestimate()` of the provider and passes the [fee estimate](../specs/encoding.md#fee-rate) to `addCheckpointSignature()`. `createBottomUpCheckpoint()` stores the checkpoint's fee rate `r_h` with `recordedAt`, the height of the subnet block that records it, and `getCheckpointFeeRate()` returns both. `set_previous_heights_and_fee_rates()` passes `r_h` as `fee_rate` to `gencheckpointpsbt()` once `recordedAt` is at or below the subnet final height. Until then, `broadcast_bitcoin_signature()` does not run for the checkpoint.
 - The relayer (`submit_next_epoch()`) reads the gateway up to `finalized_epoch()`. `submit_checkpoint()` calls `finalizecheckpointpsbt()`, and the provider sends the checkpoint and its batch-transfer transaction through `submit_to_mempool()`.
 - `agreed_state()` of the EOTS tally calls `geteotsrecords()` with the parent finality as `max_block_height`.
 - The EOTS tally deletes the EOTS votes, the subnet block hashes and the superseded power tables at or below the subnet final height. The finality query answers the subnet final height and the conflict height only. The provider deletes its EOTS signer records at or below the latest checkpointed height in `signeotsvote()`.
