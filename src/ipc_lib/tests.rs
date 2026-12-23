@@ -7236,7 +7236,7 @@ fn checkpoint_and_batch_transfer_pay_the_fee_rate_with_every_signature() {
         .flat_map(|&power| [1, power, 2 * power].map(|threshold| (vec![power, power], threshold)))
         .collect();
     configurations.push((powers.to_vec(), powers.iter().sum()));
-    for rate in [1, 3] {
+    for rate in [1, 3, 17] {
         for exhaust_unspent in [false, true] {
             for (powers, threshold) in &configurations {
                 for inputs in [1, 2] {
@@ -7251,7 +7251,9 @@ fn checkpoint_and_batch_transfer_pay_the_fee_rate_with_every_signature() {
                 }
             }
             // An input count above 252 takes three bytes.
-            assert_checkpoint_pays_the_fee_rate(&[1, 1], 1, 300, 1, rate, exhaust_unspent);
+            for inputs in [253, 300] {
+                assert_checkpoint_pays_the_fee_rate(&[1, 1], 1, inputs, 1, rate, exhaust_unspent);
+            }
             for transfers in 2..=8 {
                 assert_checkpoint_pays_the_fee_rate(&[1], 1, 1, transfers, rate, exhaust_unspent);
             }

@@ -458,6 +458,24 @@ fn test_witness_size_calculation() {
     }
 }
 
+/// The maximum witness size covers the witness in which every key of the configuration signs.
+#[test]
+fn maximum_witness_size_covers_every_configuration_key_signature() {
+    for power in [1, 16, 17, 127, 128, 255, 256, 32767, 40000] {
+        let keys: Vec<WeightedKey> = sorted_test_keys().into_iter().map(|k| (k, power)).collect();
+        let threshold = 2 * 4 * power / 3 + 1;
+        let script = create_multisig_script(&keys, threshold).unwrap();
+        let mut elements = vec![vec![0; 64]; keys.len()];
+        elements.push(script.into_bytes());
+        elements.push(vec![0; 65]);
+        let actual = Witness::from_slice(&elements).size();
+        assert!(
+            multisig_spend_max_witness_size(&keys, threshold).unwrap() >= actual,
+            "power {power}"
+        );
+    }
+}
+
 fn sorted_test_keys() -> Vec<XOnlyPublicKey> {
     let secp = Secp256k1::new();
     let mut keys: Vec<_> = (1..=4)
