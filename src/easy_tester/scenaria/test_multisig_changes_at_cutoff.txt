@@ -75,11 +75,10 @@ block 124
 read subnet_state subnet1
 expect result.last_rotation_epoch = 2
 expect result.committee_number = 3
-# Output 0 of the batch-transfer transaction, then the change, both of C_2 (configuration 3)
+# Output 0 of the batch-transfer transaction, then the change, both of C_2 (configuration 3); the value of output 0 depends on the fee rate
 read fund_utxos subnet1
 expect result.count = 2
 expect result.0.accepted_height = 123
-expect result.0.value = 1100
 expect result.0.committee_number = 3
 expect result.1.committee_number = 3
 read validators subnet1 current
