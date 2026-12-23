@@ -666,41 +666,43 @@ pub fn checkpoint_fee_estimate(rpc: &Client) -> Result<FeeRate, BitcoinUtilsErro
     )
 }
 
-/// A fee that needs the sender's confirmation.
+/// A transaction that needs the sender's confirmation.
 #[derive(Error, Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[error("high fee: {fee} at {fee_rate} sat/vB, {condition}")]
-pub struct HighFee {
+#[error("needs the confirmation: fee {fee} at {fee_rate} sat/vB, {}", .conditions.join(", "))]
+pub struct NeedsConfirmation {
     #[serde(with = "bitcoin::amount::serde::as_sat")]
     pub fee: Amount,
     pub fee_rate: u64,
-    pub condition: &'static str,
+    pub conditions: Vec<&'static str>,
 }
 
 /// Refuses, unless `confirmed`, a `fee` at `fee_rate` above `HIGH_FEE_RATE`, above `HIGH_FEE` or
-/// above 5% of the value `moved`.
+/// above 5% of the value `moved`, and a transaction that meets the other `condition`.
 pub fn check_fee(
     fee_rate: FeeRate,
     fee: Amount,
     moved: Option<Amount>,
+    condition: Option<&'static str>,
     confirmed: bool,
-) -> Result<(), HighFee> {
+) -> Result<(), NeedsConfirmation> {
     let rate = fee_rate.to_sat_per_vb_ceil();
-    let condition = if rate > HIGH_FEE_RATE {
-        "fee rate above 100 sat/vB"
+    let high_fee = if rate > HIGH_FEE_RATE {
+        Some("fee rate above 100 sat/vB")
     } else if fee > HIGH_FEE {
-        "fee above 0.1 BTC"
+        Some("fee above 0.1 BTC")
     } else if moved.is_some_and(|value| fee.to_sat() * 20 > value.to_sat()) {
-        "fee above 5% of the value moved"
+        Some("fee above 5% of the value moved")
     } else {
-        return Ok(());
+        None
     };
-    if confirmed {
+    let conditions: Vec<_> = high_fee.into_iter().chain(condition).collect();
+    if confirmed || conditions.is_empty() {
         return Ok(());
     }
-    Err(HighFee {
+    Err(NeedsConfirmation {
         fee,
         fee_rate: rate,
-        condition,
+        conditions,
     })
 }
 
@@ -998,7 +1000,7 @@ pub enum BitcoinUtilsError {
     FeeRateTooLarge(u64),
 
     #[error(transparent)]
-    HighFee(#[from] HighFee),
+    NeedsConfirmation(#[from] NeedsConfirmation),
 
     #[error("fee rate overflow: {0} * {1} > u64::MAX")]
     FeeRateOverflow(FeeRate, Weight),
@@ -1914,19 +1916,22 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                check_fee(rate(fee_rate), fee, moved, false),
-                Err(HighFee {
+                check_fee(rate(fee_rate), fee, moved, None, false),
+                Err(NeedsConfirmation {
                     fee,
                     fee_rate,
-                    condition
+                    conditions: vec![condition]
                 })
             );
-            assert_eq!(check_fee(rate(fee_rate), fee, moved, true), Ok(()));
+            assert_eq!(check_fee(rate(fee_rate), fee, moved, None, true), Ok(()));
         }
         assert_eq!(
-            check_fee(rate(100), sat(27_750), Some(sat(555_000)), false),
+            check_fee(rate(100), sat(27_750), Some(sat(555_000)), None, false),
             Ok(())
         );
-        assert_eq!(check_fee(rate(100), sat(10_000_000), None, false), Ok(()));
+        assert_eq!(
+            check_fee(rate(100), sat(10_000_000), None, None, false),
+            Ok(())
+        );
     }
 }

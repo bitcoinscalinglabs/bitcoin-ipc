@@ -52,9 +52,9 @@ pub enum RpcError {
     #[error("{0}")]
     SignaturesMissing(String),
 
-    /// The fee needs the sender's confirmation.
+    /// The transaction needs the sender's confirmation.
     #[error(transparent)]
-    HighFee(bitcoin_utils::HighFee),
+    NeedsConfirmation(bitcoin_utils::NeedsConfirmation),
 }
 
 impl From<db::DbError> for RpcError {
@@ -80,7 +80,7 @@ impl ErrorLike for RpcError {
             RpcError::InternalError(_) | RpcError::DbError(_) => -32603,
             RpcError::MonitorBehind { .. } => -32004,
             RpcError::SignaturesMissing(_) => -32005,
-            RpcError::HighFee(_) => -32006,
+            RpcError::NeedsConfirmation(_) => -32006,
         }
     }
 
@@ -88,10 +88,10 @@ impl ErrorLike for RpcError {
         self.to_string()
     }
 
-    /// The fee, the fee rate and the condition met of a high fee.
+    /// The fee, the fee rate and the conditions met of a transaction that needs the confirmation.
     fn data(&self) -> Option<Box<dyn erased_serde::Serialize + Send>> {
         match self {
-            RpcError::HighFee(high) => Some(Box::new(high.clone())),
+            RpcError::NeedsConfirmation(e) => Some(Box::new(e.clone())),
             _ => None,
         }
     }
@@ -211,8 +211,8 @@ fn fee_rate(data: &ServerData, requested: Option<u64>) -> Result<bitcoin::FeeRat
 /// The error of a transaction that failed to be built or sent.
 fn submit_error(e: IpcLibError) -> JsonRpcError {
     match e {
-        IpcLibError::BitcoinUtilsError(bitcoin_utils::BitcoinUtilsError::HighFee(high)) => {
-            RpcError::HighFee(high).into()
+        IpcLibError::BitcoinUtilsError(bitcoin_utils::BitcoinUtilsError::NeedsConfirmation(e)) => {
+            RpcError::NeedsConfirmation(e).into()
         }
         e => JsonRpcError::internal(e.to_string()),
     }
@@ -316,7 +316,7 @@ pub struct JoinSubnetRequest {
     /// The sender's fee rate in sat/vB
     #[serde(default)]
     pub fee_rate: Option<u64>,
-    /// The sender's confirmation of a high fee
+    /// The sender's confirmation of a high fee or of a join near the cutoff
     #[serde(default)]
     pub confirm: bool,
 }
@@ -2310,8 +2310,14 @@ fn unstake_ue_blocking(
     let fee_rate = fee_rate(data, requested)?;
     let tx = collateral::build_ue_exit_tx(&secp, &inputs, &keypair, &to, fee_rate)
         .map_err(|e| internal(&e))?;
-    bitcoin_utils::check_fee(fee_rate, amount - tx.output[0].value, Some(amount), confirm)
-        .map_err(RpcError::HighFee)?;
+    bitcoin_utils::check_fee(
+        fee_rate,
+        amount - tx.output[0].value,
+        Some(amount),
+        None,
+        confirm,
+    )
+    .map_err(RpcError::NeedsConfirmation)?;
     let txid = data
         .btc_rpc
         .send_raw_transaction(&tx)

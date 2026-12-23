@@ -478,7 +478,7 @@ impl IpcCreateSubnetMsg {
             tip,
             fee_rate,
         )?;
-        bitcoin_utils::check_fee(fee_rate, fee, None, confirmed)
+        bitcoin_utils::check_fee(fee_rate, fee, None, None, confirmed)
             .map_err(BitcoinUtilsError::from)?;
 
         let commit_txid = commit_tx.compute_txid();
@@ -780,7 +780,7 @@ impl IpcJoinSubnetMsg {
             tip,
             fee_rate,
         )?;
-        bitcoin_utils::check_fee(fee_rate, fee, Some(self.collateral), confirmed)
+        bitcoin_utils::check_fee(fee_rate, fee, Some(self.collateral), None, confirmed)
             .map_err(BitcoinUtilsError::from)?;
 
         let commit_txid = commit_tx.compute_txid();
@@ -1088,7 +1088,8 @@ impl IpcJoinUeMsg {
 
     /// Builds the commit and reveal transactions with the wallet, the collateral naming the
     /// first configuration of `context`, and checks them against the monitor's rules at the
-    /// next Bitcoin block height `next_height`, and refuses a high fee unless `confirmed`.
+    /// next Bitcoin block height `next_height`, and refuses a high fee or a join near the cutoff
+    /// unless `confirmed`.
     /// Nothing is sent.
     pub fn build_transactions(
         &self,
@@ -1127,8 +1128,21 @@ impl IpcJoinUeMsg {
             next_height - 1,
             fee_rate,
         )?;
-        bitcoin_utils::check_fee(fee_rate, fee, Some(self.join.collateral), confirmed)
-            .map_err(BitcoinUtilsError::from)?;
+        let near_cutoff = context.h_0.is_some_and(|h_0| {
+            next_height + crate::NEAR_CUTOFF_BLOCKS > h_0 + context.epoch * context.epoch_length
+        });
+        bitcoin_utils::check_fee(
+            fee_rate,
+            fee,
+            Some(self.join.collateral),
+            near_cutoff.then_some(
+                "join near the cutoff: the join transaction may be included after the cutoff, \
+                 then seats the validator in one configuration fewer, or is refused when epochs \
+                 is min_timeout, and its collateral stays locked until the timeout",
+            ),
+            confirmed,
+        )
+        .map_err(BitcoinUtilsError::from)?;
 
         crate::collateral::check_join_ue(&secp, &reveal_tx, 0, &commit_tx, next_height, context)?;
         debug!(
@@ -1438,7 +1452,7 @@ impl IpcFundSubnetMsg {
             Sequence::ENABLE_RBF_NO_LOCKTIME,
             fee_rate,
         )?;
-        bitcoin_utils::check_fee(fee_rate, fee, Some(self.amount), confirmed)
+        bitcoin_utils::check_fee(fee_rate, fee, Some(self.amount), None, confirmed)
             .map_err(BitcoinUtilsError::from)?;
         trace!("Fund msg funded TX: {fund_tx:?}");
         let fund_tx = crate::wallet::sign_tx(rpc, fund_tx)?;
@@ -3958,7 +3972,7 @@ impl IpcStakeCollateralMsg {
         // Construct, fund and sign the stake transaction
         let (tx, fee) =
             crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, fee_rate)?;
-        bitcoin_utils::check_fee(fee_rate, fee, Some(self.amount), confirmed)
+        bitcoin_utils::check_fee(fee_rate, fee, Some(self.amount), None, confirmed)
             .map_err(BitcoinUtilsError::from)?;
         trace!("Stake msg funded TX: {tx:?}");
         let tx = crate::wallet::sign_tx(rpc, tx)?;

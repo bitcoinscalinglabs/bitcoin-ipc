@@ -3758,6 +3758,71 @@ async fn after_activation_a_join_for_two_epochs_times_out_at_the_end_of_epoch_se
 }
 
 #[tokio::test]
+async fn after_activation_a_join_in_the_last_5_bitcoin_blocks_of_an_epoch_needs_the_confirmation() {
+    let wallet = WalletRpc::default();
+    let (_dir, data, genesis) = active_at_1087(EpochZeroFixture::new([9000; 4]).await, &wallet);
+    let id = genesis.subnet_id;
+    let join_at = |next_height: u64, fee_rate: Option<u64>, confirm: bool| {
+        wallet.0.lock().unwrap().tip = next_height - 1;
+        set_processed(&data, next_height - 1 - crate::confirmations());
+        let sent = submitted(&wallet);
+        let answer = join_subnet_ue(
+            &data,
+            checked(id, 5, 25, 5).msg.join,
+            1,
+            (7, 50),
+            fee_rate,
+            confirm,
+        )
+        .map(|txid| join_ue_of(&wallet, txid).timeout)
+        .map_err(|e| serde_json::to_value(&e).unwrap());
+        assert_eq!(
+            submitted(&wallet) - sent,
+            if answer.is_ok() { 2 } else { 0 }
+        );
+        answer
+    };
+
+    // Epoch 2 ends at its cutoff H_2 = 1000 + 2 · 90: T = H_0 + (2 + 1 + 3) · K with and without
+    // the confirmation
+    for (next_height, refused) in [(1175, false), (1176, true), (1180, true)] {
+        if refused {
+            let e = join_at(next_height, None, false).unwrap_err();
+            assert_eq!(e["code"], -32006, "{e}");
+            assert_eq!(e["data"]["conditions"].as_array().unwrap().len(), 1, "{e}");
+            assert!(
+                e.to_string().contains("may be included after the cutoff"),
+                "{e}"
+            );
+        } else {
+            assert_eq!(join_at(next_height, None, false), Ok(1540));
+        }
+        assert_eq!(join_at(next_height, None, true), Ok(1540), "{next_height}");
+    }
+    // A high fee near the cutoff: the error gives both conditions, one confirmation covers both
+    let e = join_at(1176, Some(150), false).unwrap_err();
+    let conditions = e["data"]["conditions"].as_array().unwrap();
+    assert_eq!(conditions.len(), 2, "{e}");
+    assert_eq!(conditions[0], "fee rate above 100 sat/vB");
+    assert_eq!(join_at(1176, Some(150), true), Ok(1540));
+}
+
+#[tokio::test]
+async fn before_activation_a_join_needs_no_confirmation_at_any_bitcoin_block() {
+    let (dir, db) = database().await;
+    let id = subnet(67);
+    create(&db, id);
+    let wallet = WalletRpc::default();
+    let data = provider_with_keys(db, dir.path(), &wallet);
+    // Every Bitcoin block of a span of K = 10
+    for tip in 100..110 {
+        wallet.0.lock().unwrap().tip = tip;
+        set_processed(&data, tip);
+        join(&data, id, (7, 50)).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn the_total_power_at_a_join_counts_the_collaterals_from_the_epoch_at_the_next_bitcoin_block()
 {
     // Four collaterals of power 10 that time out at 1400: after H_4 = 1360, not after H_5 = 1450.
@@ -4540,7 +4605,7 @@ async fn a_deposit_with_a_high_fee_is_refused_without_the_confirmation_and_sent_
         let fee = (fund_fee * 100_000_000.0).round() as u64;
         assert_eq!(
             answer["error"]["data"],
-            json!({ "fee": fee, "fee_rate": fee_rate, "condition": condition })
+            json!({ "fee": fee, "fee_rate": fee_rate, "conditions": [condition] })
         );
         assert_eq!(submitted(&wallet), 0, "{condition}");
 
@@ -4582,7 +4647,7 @@ async fn an_exit_pays_the_given_fee_rate_and_a_high_fee_needs_the_confirmation()
         } else {
             assert_eq!(answer["error"]["code"], -32006, "{answer}");
             assert_eq!(
-                answer["error"]["data"]["condition"],
+                answer["error"]["data"]["conditions"][0],
                 "fee above 5% of the value moved"
             );
         }

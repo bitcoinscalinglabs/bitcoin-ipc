@@ -104,6 +104,9 @@ pub const TEST_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_unchecked(10);
 pub const HIGH_FEE_RATE: u64 = 100;
 /// A fee above it needs the sender's confirmation.
 pub const HIGH_FEE: bitcoin::Amount = bitcoin::Amount::from_sat(10_000_000);
+/// After activation, a join at one of the last `NEAR_CUTOFF_BLOCKS` Bitcoin blocks of an epoch
+/// needs the validator's confirmation.
+pub const NEAR_CUTOFF_BLOCKS: u64 = 5;
 
 /// Name of the wallet used to store the subnet validator multisig addresses
 pub const WATCHONLY_WALLET_SUFFIX: &str = "_subnets_watchonly";

@@ -540,7 +540,7 @@ join_ue() {
   BACKUP[$n]=$(new_btc_address)
   import_key "$n"
   if ! out=$(cli "$n" subnet join-ue --from "$(evm "$n")" --subnet "$SUBNET" --collateral "$COLLATERAL" \
-    --ip "${IP_PREFIX}$((n - 1))" --backup-address "${BACKUP[$n]}" --epochs "$epochs" 2>&1); then
+    --ip "${IP_PREFIX}$((n - 1))" --backup-address "${BACKUP[$n]}" --epochs "$epochs" --yes 2>&1); then
     echo "$out"; fail "join-ue of validator$n"
   fi
   echo "$out"
