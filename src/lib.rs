@@ -74,6 +74,18 @@ pub fn database_size_gib() -> usize {
     SETTINGS.database_size_gib
 }
 
+/// The fallback fee rate in sat/vB: the whole number in the file named by `FALLBACK_FEE_RATE_FILE`,
+/// read at each use, none without the file.
+pub fn fallback_fee_rate() -> Option<u64> {
+    let path = std::env::var("FALLBACK_FEE_RATE_FILE").ok()?;
+    let value = std::fs::read_to_string(&path).ok()?;
+    let rate = value.trim().parse().ok();
+    if rate.is_none() {
+        log::error!("{path} holds no whole number of sat/vB: {value}");
+    }
+    rate
+}
+
 /// Subnet id prefix of the Bitcoin L1 network.
 pub fn l1_name() -> &'static str {
     match network() {
@@ -86,9 +98,12 @@ pub fn l1_name() -> &'static str {
     }
 }
 
-pub const DEFAULT_BTC_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_unchecked(10);
-pub const MINIMUM_BTC_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_unchecked(2);
-pub const MAXIMUM_BTC_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_unchecked(100);
+/// Fee rate of the tests.
+pub const TEST_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_unchecked(10);
+/// A fee rate above it, in sat/vB, needs the sender's confirmation.
+pub const HIGH_FEE_RATE: u64 = 100;
+/// A fee above it needs the sender's confirmation.
+pub const HIGH_FEE: bitcoin::Amount = bitcoin::Amount::from_sat(10_000_000);
 
 /// Name of the wallet used to store the subnet validator multisig addresses
 pub const WATCHONLY_WALLET_SUFFIX: &str = "_subnets_watchonly";

@@ -4,7 +4,7 @@ use crate::eth_utils::{
     delegated_fvm_to_eth_address, evm_address_to_delegated_fvm, set_fvm_network,
 };
 use crate::test_utils::{self, create_test_db};
-use crate::{collateral, DEFAULT_BTC_FEE_RATE};
+use crate::{collateral, TEST_FEE_RATE};
 use alloy_primitives::{I256, U256};
 use bitcoin::hex::DisplayHex;
 use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
@@ -160,7 +160,7 @@ fn a_batch_reveal_of_an_unprocessed_transaction_is_rejected() {
     let reveal = msg
         .make_reveal_batch_transfer_tx(
             unknown,
-            crate::DEFAULT_BTC_FEE_RATE,
+            crate::TEST_FEE_RATE,
             &source.committee.address_checked(),
         )
         .unwrap()
@@ -268,14 +268,9 @@ fn checkpoint_msg(
 fn checkpoint_tx(msg: &IpcCheckpointSubnetMsg, source: &db::SubnetState) -> Transaction {
     let mut utxo = test_utils::create_rand_utxo_entry(Some(Amount::from_sat(200_000)));
     utxo.script_pub_key = source.committee.address_checked().script_pubkey();
-    msg.to_checkpoint_psbt(
-        &source.committee,
-        &source.committee,
-        DEFAULT_BTC_FEE_RATE,
-        &[utxo],
-    )
-    .unwrap()
-    .unsigned_tx
+    msg.to_checkpoint_psbt(&source.committee, &source.committee, TEST_FEE_RATE, &[utxo])
+        .unwrap()
+        .unsigned_tx
 }
 
 /// Records `tx` as the checkpoint of `msg`
@@ -303,7 +298,7 @@ fn record_checkpoint(
 fn reveal_of(msg: &IpcCheckpointSubnetMsg, tx: &Transaction) -> Transaction {
     msg.make_reveal_batch_transfer_tx(
         tx.compute_txid(),
-        DEFAULT_BTC_FEE_RATE,
+        TEST_FEE_RATE,
         &test_utils::create_rand_addr(),
     )
     .unwrap()
@@ -2537,7 +2532,7 @@ fn test_checkpoint_with_unstakes() {
 
     // Generate the transaction
     let checkpoint_psbt = checkpoint_msg
-        .to_checkpoint_psbt(committee, committee, DEFAULT_BTC_FEE_RATE, &utxos)
+        .to_checkpoint_psbt(committee, committee, TEST_FEE_RATE, &utxos)
         .expect("Should create checkpoint PSBT");
 
     let checkpoint_tx = checkpoint_psbt.extract_tx().expect("must extract tx");
@@ -2743,7 +2738,7 @@ fn checkpoint_and_batch_reveal_are_deterministic() {
         is_kill_checkpoint: false,
         is_rotation_checkpoint: false,
     };
-    let fee_rate = DEFAULT_BTC_FEE_RATE;
+    let fee_rate = TEST_FEE_RATE;
     let build = |msg: &IpcCheckpointSubnetMsg| {
         let psbt = msg
             .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
@@ -2795,7 +2790,7 @@ fn test_checkpoint_to_txs_basic() {
     let committee = &subnet.committee;
     let utxos = create_test_utxos(committee.address_checked().script_pubkey());
 
-    let fee_rate = DEFAULT_BTC_FEE_RATE;
+    let fee_rate = TEST_FEE_RATE;
 
     // Generate transactions
     let checkpoint_psbt = checkpoint_msg
@@ -2920,7 +2915,7 @@ fn test_checkpoint_without_transfers() {
         is_rotation_checkpoint: false,
     };
 
-    let fee_rate = DEFAULT_BTC_FEE_RATE;
+    let fee_rate = TEST_FEE_RATE;
 
     // Generate transactions
     let checkpoint_psbt = checkpoint_msg
@@ -3005,7 +3000,7 @@ fn test_checkpoint_empty() {
         is_rotation_checkpoint: false,
     };
 
-    let fee_rate = DEFAULT_BTC_FEE_RATE;
+    let fee_rate = TEST_FEE_RATE;
 
     // Generate transactions
     let checkpoint_psbt = checkpoint_msg
@@ -3071,7 +3066,7 @@ fn a_batch_reveal_whose_input_is_not_as_specified_is_rejected() {
     let reveal = create_test_checkpoint_msg()
         .make_reveal_batch_transfer_tx(
             test_utils::create_rand_txid(),
-            DEFAULT_BTC_FEE_RATE,
+            TEST_FEE_RATE,
             &test_utils::create_rand_addr(),
         )
         .unwrap()
@@ -3511,7 +3506,7 @@ fn test_checkpoint_batch_transfers_to_same_subnet() {
         is_rotation_checkpoint: false,
     };
 
-    let fee_rate = DEFAULT_BTC_FEE_RATE;
+    let fee_rate = TEST_FEE_RATE;
 
     // Generate transactions
     let checkpoint_psbt = checkpoint_msg
@@ -3663,7 +3658,7 @@ fn test_stake_collateral_from_tx() {
 #[test]
 fn test_unstake_collateral_from_tx() {
     use crate::db::SubnetValidators;
-    use crate::DEFAULT_BTC_FEE_RATE;
+    use crate::TEST_FEE_RATE;
 
     let db = crate::test_utils::create_test_db();
 
@@ -3720,7 +3715,7 @@ fn test_unstake_collateral_from_tx() {
     // Generate a transaction from the message
     let mut tx = unstake_msg
         .to_tx(
-            DEFAULT_BTC_FEE_RATE,
+            TEST_FEE_RATE,
             &subnet_state.committee.multisig_address.assume_checked(),
             signature,
         )
@@ -3768,7 +3763,7 @@ fn test_unstake_collateral_from_tx() {
 
 #[test]
 fn test_unstake_collateral_unknown_signature() {
-    use crate::DEFAULT_BTC_FEE_RATE;
+    use crate::TEST_FEE_RATE;
 
     let db = crate::test_utils::create_test_db();
 
@@ -3813,7 +3808,7 @@ fn test_unstake_collateral_unknown_signature() {
     // Generate a transaction from the message
     let mut tx = unstake_msg
         .to_tx(
-            DEFAULT_BTC_FEE_RATE,
+            TEST_FEE_RATE,
             &subnet_state.committee.multisig_address.assume_checked(),
             signature,
         )
@@ -3931,7 +3926,7 @@ fn test_kill_checkpoint_change_distribution() {
     let psbt_result = checkpoint_msg.to_checkpoint_psbt(
         &subnet.committee,
         &subnet.committee, // Same committee (no rotation)
-        DEFAULT_BTC_FEE_RATE,
+        TEST_FEE_RATE,
         &unspent,
     );
 
@@ -4004,7 +3999,7 @@ fn test_kill_checkpoint_change_distribution() {
 #[test]
 fn test_unstake_collateral_replay_attack() {
     use crate::db::SubnetValidators;
-    use crate::DEFAULT_BTC_FEE_RATE;
+    use crate::TEST_FEE_RATE;
 
     let db = crate::test_utils::create_test_db();
 
@@ -4061,7 +4056,7 @@ fn test_unstake_collateral_replay_attack() {
     // Generate a transaction from the message
     let mut tx = unstake_msg
         .to_tx(
-            DEFAULT_BTC_FEE_RATE,
+            TEST_FEE_RATE,
             &subnet_state.committee.multisig_address.assume_checked(),
             signature,
         )
@@ -4405,7 +4400,7 @@ fn test_etr_only_checkpoint_output_structure() {
         is_rotation_checkpoint: false,
     };
 
-    let fee_rate = DEFAULT_BTC_FEE_RATE;
+    let fee_rate = TEST_FEE_RATE;
     let checkpoint_psbt = checkpoint_msg
         .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
         .unwrap();
@@ -4476,7 +4471,7 @@ fn test_etx_only_checkpoint_output_structure() {
         is_rotation_checkpoint: false,
     };
 
-    let fee_rate = DEFAULT_BTC_FEE_RATE;
+    let fee_rate = TEST_FEE_RATE;
     let checkpoint_psbt = checkpoint_msg
         .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
         .unwrap();
@@ -4536,7 +4531,7 @@ fn test_mixed_native_and_erc_checkpoint_output_structure() {
         is_rotation_checkpoint: false,
     };
 
-    let fee_rate = DEFAULT_BTC_FEE_RATE;
+    let fee_rate = TEST_FEE_RATE;
     let checkpoint_psbt = checkpoint_msg
         .to_checkpoint_psbt(committee, committee, fee_rate, &utxos)
         .unwrap();
@@ -5837,7 +5832,7 @@ fn batch_transfer_output_0_is_a_fund_utxo_only_if_it_pays_the_checkpoint_configu
         let reveal = msg
             .make_reveal_batch_transfer_tx(
                 tx.compute_txid(),
-                DEFAULT_BTC_FEE_RATE,
+                TEST_FEE_RATE,
                 &pays.address_checked(),
             )
             .unwrap()
@@ -6458,14 +6453,14 @@ fn the_reveal_spends_the_commitment_and_is_the_same_with_several_destinations() 
     let committee = &source.committee;
     let utxos = create_test_utxos(committee.address_checked().script_pubkey());
     let build = || {
-        msg.to_checkpoint_psbt(committee, committee, DEFAULT_BTC_FEE_RATE, &utxos)
+        msg.to_checkpoint_psbt(committee, committee, TEST_FEE_RATE, &utxos)
             .unwrap()
             .unsigned_tx
     };
     let build_reveal = |tx: &Transaction| {
         msg.make_reveal_batch_transfer_tx(
             tx.compute_txid(),
-            DEFAULT_BTC_FEE_RATE,
+            TEST_FEE_RATE,
             &committee.address_checked(),
         )
         .unwrap()
@@ -6740,7 +6735,7 @@ fn an_unstake_message_needs_op_return_with_one_minimal_push_and_value_0_in_outpu
     let signature = msg.make_signature(&Txid::all_zeros(), keypair.secret_key());
     let tx = with_one_input(
         msg.to_tx(
-            DEFAULT_BTC_FEE_RATE,
+            TEST_FEE_RATE,
             &subnet.committee.address_checked(),
             signature,
         )
@@ -6765,7 +6760,7 @@ fn a_kill_message_needs_op_return_with_one_minimal_push_and_value_0_in_output_0(
     let signature = msg.make_signature(&Txid::all_zeros(), keypair.secret_key());
     let tx = with_one_input(
         msg.to_tx(
-            DEFAULT_BTC_FEE_RATE,
+            TEST_FEE_RATE,
             &subnet.committee.address_checked(),
             signature,
         )
@@ -6806,4 +6801,26 @@ fn a_batch_transfer_needs_op_return_and_one_minimal_push_in_output_0_of_its_chec
             .validate_for_checkpoint(&db, &txn, &malformed, CHECKPOINT_BLOCK)
             .is_err());
     }
+}
+
+#[test]
+fn the_multisig_unstake_output_is_at_least_the_dust_limit_at_2_sat_per_vb() {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let keypair = bitcoin::key::Keypair::from_seckey_slice(&secp, &[3; 32]).unwrap();
+    let (xpk, _) = keypair.x_only_public_key();
+    let multisig = bitcoin::Address::p2tr(&secp, xpk, None, crate::network());
+    let msg = IpcUnstakeCollateralMsg {
+        subnet_id: SubnetId::from_txid(&Txid::from_byte_array([5; 32])),
+        amount: bitcoin::Amount::from_sat(5_500_000),
+        pubkey: Some(xpk),
+    };
+    let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(&[1; 64]).unwrap();
+    let tx = msg
+        .to_tx(
+            bitcoin::FeeRate::from_sat_per_vb(2).unwrap(),
+            &multisig,
+            signature,
+        )
+        .unwrap();
+    assert!(tx.output[1].value >= bitcoin::Amount::from_sat(330));
 }

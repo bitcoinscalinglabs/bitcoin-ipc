@@ -14,7 +14,7 @@ use crate::test_utils::create_rand_ipc_cross_subnet_transfer;
 use crate::test_utils::{
     create_rand_ipc_unstake, create_rand_ipc_withdrawal, create_rand_utxo_entry, generate_subnet,
 };
-use crate::DEFAULT_BTC_FEE_RATE;
+use crate::TEST_FEE_RATE;
 
 const N_VALIDATORS: [usize; 9] = [1, 4, 7, 10, 25, 37, 52, 76, 100];
 const N_DESTINATION_SUBNETS: [usize; 4] = [1, 2, 5, 10];
@@ -187,7 +187,7 @@ fn calc_checkpoint_size(
         .to_checkpoint_psbt(
             &subnet.committee,
             &subnet.committee,
-            DEFAULT_BTC_FEE_RATE,
+            TEST_FEE_RATE,
             &unspent,
         )
         .unwrap();
@@ -246,7 +246,7 @@ fn calc_checkpoint_size(
         let batch_tx = checkpoint_msg
             .make_reveal_batch_transfer_tx(
                 checkpoint_tx.compute_txid(),
-                DEFAULT_BTC_FEE_RATE,
+                TEST_FEE_RATE,
                 &subnet.committee.address_checked(),
             )
             .unwrap();

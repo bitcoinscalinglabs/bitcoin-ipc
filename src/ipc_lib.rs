@@ -3,6 +3,7 @@ use bitcoin::address::NetworkUnchecked;
 use bitcoin::hashes::Hash;
 use bitcoin::key::constants::{SCHNORR_PUBLIC_KEY_SIZE, SCHNORR_SIGNATURE_SIZE};
 use bitcoin::Amount;
+use bitcoin::FeeRate;
 use bitcoin::Sequence;
 use bitcoin::Transaction;
 use bitcoin::Txid;
@@ -18,8 +19,8 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use thiserror::Error;
 
-use crate::bitcoin_utils::get_fee_rate;
 use crate::bitcoin_utils::{self, submit_to_mempool, tagged_sha256, verify_schnorr_bytes};
+use crate::bitcoin_utils::{get_fee_rate, BitcoinUtilsError};
 use crate::db;
 use crate::eots::{signature_from_bytes, signature_to_bytes, EotsNonceCommitment, Signature64};
 use crate::epochs::{epoch_committee_number, WHITELIST_COMMITTEE_NUMBER};
@@ -453,6 +454,8 @@ impl IpcCreateSubnetMsg {
         &self,
         rpc: &bitcoincore_rpc::Client,
         tip: u64,
+        fee_rate: FeeRate,
+        confirmed: bool,
     ) -> Result<SubnetId, IpcLibError> {
         let subnet_data = self.to_bytes().map_err(|e| {
             error!("Could not serialize create subnet msg: {}", e);
@@ -465,7 +468,7 @@ impl IpcCreateSubnetMsg {
         let return_address = wallet::get_new_address(rpc)?;
 
         let secp = bitcoin::secp256k1::Secp256k1::new();
-        let (commit_tx, reveal_tx) = bitcoin_utils::create_commit_reveal_txs(
+        let (commit_tx, reveal_tx, fee) = bitcoin_utils::create_commit_reveal_txs(
             rpc,
             &secp,
             &return_address,
@@ -473,7 +476,10 @@ impl IpcCreateSubnetMsg {
             None,
             None,
             tip,
+            fee_rate,
         )?;
+        bitcoin_utils::check_fee(fee_rate, fee, None, confirmed)
+            .map_err(BitcoinUtilsError::from)?;
 
         let commit_txid = commit_tx.compute_txid();
         let reveal_txid = reveal_tx.compute_txid();
@@ -750,6 +756,8 @@ impl IpcJoinSubnetMsg {
         rpc: &bitcoincore_rpc::Client,
         multisig_address: &bitcoin::Address,
         tip: u64,
+        fee_rate: FeeRate,
+        confirmed: bool,
     ) -> Result<Txid, IpcLibError> {
         let subnet_data = self.to_bytes().map_err(|e| {
             error!("Could not serialize join subnet msg: {}", e);
@@ -762,7 +770,7 @@ impl IpcJoinSubnetMsg {
         );
 
         let secp = bitcoin::secp256k1::Secp256k1::new();
-        let (commit_tx, reveal_tx) = bitcoin_utils::create_commit_reveal_txs(
+        let (commit_tx, reveal_tx, fee) = bitcoin_utils::create_commit_reveal_txs(
             rpc,
             &secp,
             multisig_address,
@@ -770,7 +778,10 @@ impl IpcJoinSubnetMsg {
             Some(self.collateral),
             None,
             tip,
+            fee_rate,
         )?;
+        bitcoin_utils::check_fee(fee_rate, fee, Some(self.collateral), confirmed)
+            .map_err(BitcoinUtilsError::from)?;
 
         let commit_txid = commit_tx.compute_txid();
         let reveal_txid = reveal_tx.compute_txid();
@@ -1077,12 +1088,15 @@ impl IpcJoinUeMsg {
 
     /// Builds the commit and reveal transactions with the wallet, the collateral naming the
     /// first configuration of `context`, and checks them against the monitor's rules at the
-    /// next Bitcoin block height `next_height`. Nothing is sent.
+    /// next Bitcoin block height `next_height`, and refuses a high fee unless `confirmed`.
+    /// Nothing is sent.
     pub fn build_transactions(
         &self,
         rpc: &bitcoincore_rpc::Client,
         context: &crate::collateral::JoinContext,
         next_height: u64,
+        fee_rate: FeeRate,
+        confirmed: bool,
     ) -> Result<(Transaction, Transaction), IpcLibError> {
         let secp = bitcoin::secp256k1::Secp256k1::new();
         let data = self.to_bytes().map_err(|e| {
@@ -1103,7 +1117,7 @@ impl IpcJoinUeMsg {
 
         info!("Building the join-ue transactions. Data={:?}", self);
 
-        let (commit_tx, reveal_tx) = bitcoin_utils::create_commit_reveal_txs(
+        let (commit_tx, reveal_tx, fee) = bitcoin_utils::create_commit_reveal_txs(
             rpc,
             &secp,
             &return_address,
@@ -1111,7 +1125,10 @@ impl IpcJoinUeMsg {
             None,
             Some(collateral),
             next_height - 1,
+            fee_rate,
         )?;
+        bitcoin_utils::check_fee(fee_rate, fee, Some(self.join.collateral), confirmed)
+            .map_err(BitcoinUtilsError::from)?;
 
         crate::collateral::check_join_ue(&secp, &reveal_tx, 0, &commit_tx, next_height, context)?;
         debug!(
@@ -1403,6 +1420,8 @@ impl IpcFundSubnetMsg {
         rpc: &bitcoincore_rpc::Client,
         multisig_address: &bitcoin::Address,
         tip: u64,
+        fee_rate: FeeRate,
+        confirmed: bool,
     ) -> Result<Txid, IpcLibError> {
         info!(
             "Submitting fund subnet msg to bitcoin. Multisig address = {}. Amount={}",
@@ -1412,8 +1431,15 @@ impl IpcFundSubnetMsg {
         let fund_tx = self.to_tx(multisig_address)?;
 
         // Construct, fund and sign the transaction
-        let fund_tx =
-            crate::wallet::fund_tx(rpc, fund_tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, None)?;
+        let (fund_tx, fee) = crate::wallet::fund_tx(
+            rpc,
+            fund_tx,
+            tip,
+            Sequence::ENABLE_RBF_NO_LOCKTIME,
+            fee_rate,
+        )?;
+        bitcoin_utils::check_fee(fee_rate, fee, Some(self.amount), confirmed)
+            .map_err(BitcoinUtilsError::from)?;
         trace!("Fund msg funded TX: {fund_tx:?}");
         let fund_tx = crate::wallet::sign_tx(rpc, fund_tx)?;
         trace!("Fund msg signed TX: {fund_tx:?}");
@@ -3919,6 +3945,8 @@ impl IpcStakeCollateralMsg {
         rpc: &bitcoincore_rpc::Client,
         multisig_address: &bitcoin::Address,
         tip: u64,
+        fee_rate: FeeRate,
+        confirmed: bool,
     ) -> Result<Txid, IpcLibError> {
         info!(
             "Submitting stake collateral msg to bitcoin. Multisig address = {}. Amount={}",
@@ -3928,7 +3956,10 @@ impl IpcStakeCollateralMsg {
         let tx = self.to_tx(multisig_address)?;
 
         // Construct, fund and sign the stake transaction
-        let tx = crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, None)?;
+        let (tx, fee) =
+            crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, fee_rate)?;
+        bitcoin_utils::check_fee(fee_rate, fee, Some(self.amount), confirmed)
+            .map_err(BitcoinUtilsError::from)?;
         trace!("Stake msg funded TX: {tx:?}");
         let tx = crate::wallet::sign_tx(rpc, tx)?;
         trace!("Stake msg signed TX: {tx:?}");
@@ -4209,12 +4240,13 @@ impl IpcUnstakeCollateralMsg {
         //
         // Create second output: amount sent to the subnet multisig address
         //
+        let script_pubkey = multisig_address.script_pubkey();
         let multisig_tx_out = bitcoin::TxOut {
-            // TODO check this dust calculation?
-            value: multisig_address
-                .script_pubkey()
-                .minimal_non_dust_custom(fee_rate),
-            script_pubkey: multisig_address.script_pubkey(),
+            // At least the node's default dust limit, whatever the fee rate
+            value: script_pubkey
+                .minimal_non_dust_custom(fee_rate)
+                .max(script_pubkey.minimal_non_dust()),
+            script_pubkey,
         };
 
         // Construct transaction
@@ -4390,11 +4422,12 @@ impl IpcUnstakeCollateralMsg {
         let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(&[0; 64])
             .expect("All-zero valid signature");
 
-        let fee_rate = get_fee_rate(rpc, None, None);
+        let fee_rate = get_fee_rate(rpc, None)?;
         let tx = self.to_tx(fee_rate, multisig_address, signature)?;
 
         // Construct, fund and sign the stake transaction
-        let mut tx = crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, None)?;
+        let (mut tx, _) =
+            crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, fee_rate)?;
         trace!("Unstake msg funded TX (empty signature): {tx:?}");
 
         let first_prev_txid = tx
@@ -4787,11 +4820,12 @@ impl IpcKillSubnetMsg {
         let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(&[0; 64])
             .expect("All-zero valid signature");
 
-        let fee_rate = get_fee_rate(rpc, None, None);
+        let fee_rate = get_fee_rate(rpc, None)?;
         let tx = self.to_tx(fee_rate, multisig_address, signature)?;
 
         // Construct, fund and sign the stake transaction
-        let mut tx = crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, None)?;
+        let (mut tx, _) =
+            crate::wallet::fund_tx(rpc, tx, tip, Sequence::ENABLE_RBF_NO_LOCKTIME, fee_rate)?;
         trace!("Kill subnet msg funded TX (empty signature): {tx:?}");
 
         let first_prev_txid = tx

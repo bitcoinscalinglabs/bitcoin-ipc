@@ -24,13 +24,10 @@ use bitcoin::{
     Address, Amount, Block, BlockHash, FeeRate, ScriptBuf, Txid, Weight, XOnlyPublicKey,
 };
 
-use bitcoincore_rpc::json::{EstimateMode, EstimateSmartFeeResult};
+use bitcoincore_rpc::json::EstimateMode;
 use bitcoincore_rpc::{Auth, Client, RawTx, RpcApi};
 
-use crate::{
-    network, DEFAULT_BTC_FEE_RATE, MAXIMUM_BTC_FEE_RATE, MINIMUM_BTC_FEE_RATE,
-    WATCHONLY_WALLET_SUFFIX,
-};
+use crate::{network, HIGH_FEE, HIGH_FEE_RATE, WATCHONLY_WALLET_SUFFIX};
 
 /// How long to wait between retries when bitcoind reports the wallet is mid-load.
 const WALLET_LOAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
@@ -428,7 +425,9 @@ pub fn message_op_return_data(
 /// The reveal transaction spends to the specified final address.
 /// `extra_commit_output`, if given, becomes output 1 of the commit transaction, before
 /// the wallet's change.
-/// Both transactions have nLockTime `tip` and nSequence `0xfffffffe` on every input.
+/// Both transactions have nLockTime `tip` and nSequence `0xfffffffe` on every input, and fee rate
+/// `fee_rate`. Returns them with the fee of both.
+#[allow(clippy::too_many_arguments)]
 pub fn create_commit_reveal_txs(
     rpc: &Client,
     secp: &Secp256k1<bitcoin::secp256k1::All>,
@@ -437,14 +436,13 @@ pub fn create_commit_reveal_txs(
     amount_to_send: Option<Amount>,
     extra_commit_output: Option<TxOut>,
     tip: u64,
-) -> Result<(Transaction, Transaction), BitcoinUtilsError> {
+    fee_rate: FeeRate,
+) -> Result<(Transaction, Transaction, Amount), BitcoinUtilsError> {
     trace!(
         "Creating commit-reveal tx for address={}, data={:02x?}",
         &final_address,
         &data
     );
-
-    let fee_rate = get_fee_rate(rpc, None, None);
 
     // construct the script that will contain the data
     let commit_script = make_push_data_script(data);
@@ -558,8 +556,13 @@ pub fn create_commit_reveal_txs(
     // Fund commit tx
     //
 
-    let commit_tx =
-        crate::wallet::fund_tx(rpc, commit_tx, tip, Sequence::ENABLE_LOCKTIME_NO_RBF, None)?;
+    let (commit_tx, commit_tx_fee) = crate::wallet::fund_tx(
+        rpc,
+        commit_tx,
+        tip,
+        Sequence::ENABLE_LOCKTIME_NO_RBF,
+        fee_rate,
+    )?;
     reveal_tx.lock_time = commit_tx.lock_time;
 
     trace!("Commit TX funded: {}", commit_tx.raw_hex());
@@ -586,38 +589,119 @@ pub fn create_commit_reveal_txs(
         reveal_tx.compute_txid()
     );
 
-    Ok((commit_tx, reveal_tx))
+    Ok((commit_tx, reveal_tx, commit_tx_fee + reveal_tx_fee))
 }
 
-pub fn get_fee_rate(rpc: &Client, mode: Option<EstimateMode>, target: Option<u16>) -> FeeRate {
-    let mode = mode.or(Some(EstimateMode::Economical));
-    let target = target.unwrap_or(6);
+/// A fee rate in BTC/kvB, rounded up to whole sat/vB.
+fn sat_per_vb(per_kvb: Amount) -> u64 {
+    per_kvb.to_sat().div_ceil(1000)
+}
 
-    // Estimate fee rate in BTC/kvB.
-    let fee_rate = match rpc.estimate_smart_fee(target, mode) {
-        // We use the fee rate if returned by the RPC
-        Ok(EstimateSmartFeeResult {
-            fee_rate: Some(fee_rate),
-            ..
-        }) => {
-            trace!("Got fee rate from rpc (BTC/kVB): {}", fee_rate);
-            match FeeRate::from_sat_per_vb(fee_rate.to_sat() / 1000) {
-                Some(fee_rate) => fee_rate,
-                None => DEFAULT_BTC_FEE_RATE,
-            }
+/// The Bitcoin L1 node's fee estimate for inclusion within `target` Bitcoin blocks, in sat/vB.
+pub fn node_fee_estimate(
+    rpc: &Client,
+    target: u16,
+    mode: EstimateMode,
+) -> Result<Option<u64>, BitcoinUtilsError> {
+    let estimate = rpc.estimate_smart_fee(target, Some(mode))?;
+    Ok(estimate.fee_rate.map(sat_per_vb))
+}
+
+/// The greater of the node's minimum relay fee rate and mempool minimum fee rate, in sat/vB.
+fn node_minimum_fee_rate(rpc: &Client) -> Result<u64, BitcoinUtilsError> {
+    #[derive(serde::Deserialize)]
+    struct MempoolInfo {
+        #[serde(with = "bitcoin::amount::serde::as_btc")]
+        mempoolminfee: Amount,
+        #[serde(with = "bitcoin::amount::serde::as_btc")]
+        minrelaytxfee: Amount,
+    }
+    let info: MempoolInfo = rpc.call("getmempoolinfo", &[])?;
+    Ok(sat_per_vb(info.mempoolminfee.max(info.minrelaytxfee)))
+}
+
+/// `requested` if given, otherwise the node's fee estimate for `target` Bitcoin blocks, otherwise
+/// `fallback`, raised to the node's minimum. A requested rate below the minimum is an error.
+fn fee_rate_from(
+    rpc: &Client,
+    requested: Option<u64>,
+    target: u16,
+    mode: EstimateMode,
+    fallback: Option<u64>,
+) -> Result<FeeRate, BitcoinUtilsError> {
+    let minimum = node_minimum_fee_rate(rpc)?;
+    let rate = match requested {
+        Some(rate) if rate < minimum => {
+            return Err(BitcoinUtilsError::FeeRateBelowMinimum { rate, minimum })
         }
-        // In any other case, error or none, we use the default fee rate
-        _ => DEFAULT_BTC_FEE_RATE,
+        Some(rate) => rate,
+        None => node_fee_estimate(rpc, target, mode)?
+            .or(fallback)
+            .ok_or(BitcoinUtilsError::NoFeeRate)?
+            .max(minimum),
     };
+    trace!("Fee rate {rate} sat/vB (requested {requested:?}, minimum {minimum})");
+    FeeRate::from_sat_per_vb(rate).ok_or(BitcoinUtilsError::FeeRateTooLarge(rate))
+}
 
-    trace!(
-        "Fee rate is {} with mode={:?} and target={}",
-        fee_rate,
-        mode,
-        target
-    );
+/// Fee rate of a wallet-paid transaction or an exit transaction, `requested` by its sender.
+pub fn get_fee_rate(rpc: &Client, requested: Option<u64>) -> Result<FeeRate, BitcoinUtilsError> {
+    fee_rate_from(
+        rpc,
+        requested,
+        6,
+        EstimateMode::Economical,
+        crate::fallback_fee_rate(),
+    )
+}
 
-    FeeRate::clamp(fee_rate, MINIMUM_BTC_FEE_RATE, MAXIMUM_BTC_FEE_RATE)
+/// The validator's fee estimate that it sends with its checkpoint signature.
+pub fn checkpoint_fee_estimate(rpc: &Client) -> Result<FeeRate, BitcoinUtilsError> {
+    fee_rate_from(
+        rpc,
+        None,
+        2,
+        EstimateMode::Conservative,
+        crate::fallback_fee_rate(),
+    )
+}
+
+/// A fee that needs the sender's confirmation.
+#[derive(Error, Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[error("high fee: {fee} at {fee_rate} sat/vB, {condition}")]
+pub struct HighFee {
+    #[serde(with = "bitcoin::amount::serde::as_sat")]
+    pub fee: Amount,
+    pub fee_rate: u64,
+    pub condition: &'static str,
+}
+
+/// Refuses, unless `confirmed`, a `fee` at `fee_rate` above `HIGH_FEE_RATE`, above `HIGH_FEE` or
+/// above 5% of the value `moved`.
+pub fn check_fee(
+    fee_rate: FeeRate,
+    fee: Amount,
+    moved: Option<Amount>,
+    confirmed: bool,
+) -> Result<(), HighFee> {
+    let rate = fee_rate.to_sat_per_vb_ceil();
+    let condition = if rate > HIGH_FEE_RATE {
+        "fee rate above 100 sat/vB"
+    } else if fee > HIGH_FEE {
+        "fee above 0.1 BTC"
+    } else if moved.is_some_and(|value| fee.to_sat() * 20 > value.to_sat()) {
+        "fee above 5% of the value moved"
+    } else {
+        return Ok(());
+    };
+    if confirmed {
+        return Ok(());
+    }
+    Err(HighFee {
+        fee,
+        fee_rate: rate,
+        condition,
+    })
 }
 
 pub fn create_or_load_wallet(
@@ -903,6 +987,18 @@ pub enum BitcoinUtilsError {
 
     #[error("insufficient public keys provided")]
     InsufficientPublicKeys,
+
+    #[error("no fee estimate and no fallback fee rate")]
+    NoFeeRate,
+
+    #[error("fee rate {rate} sat/vB is below the node's minimum {minimum} sat/vB")]
+    FeeRateBelowMinimum { rate: u64, minimum: u64 },
+
+    #[error("fee rate {0} sat/vB is too large")]
+    FeeRateTooLarge(u64),
+
+    #[error(transparent)]
+    HighFee(#[from] HighFee),
 
     #[error("fee rate overflow: {0} * {1} > u64::MAX")]
     FeeRateOverflow(FeeRate, Weight),
@@ -1702,14 +1798,135 @@ mod tests {
         let wallet = WalletRpc::default();
         let rpc = wallet.client();
         let address = crate::wallet::get_new_address(&rpc).unwrap();
-        let (commit, _) =
-            create_commit_reveal_txs(&rpc, &Secp256k1::new(), &address, &[1], None, None, 500)
-                .unwrap();
+        let (commit, _, _) = create_commit_reveal_txs(
+            &rpc,
+            &Secp256k1::new(),
+            &address,
+            &[1],
+            None,
+            None,
+            500,
+            crate::TEST_FEE_RATE,
+        )
+        .unwrap();
         assert_eq!(commit.lock_time, LockTime::from_height(500).unwrap());
         assert!(!commit.input.is_empty());
         assert!(commit
             .input
             .iter()
             .all(|input| input.sequence == Sequence::ENABLE_LOCKTIME_NO_RBF));
+    }
+
+    /// A node with fee estimate `estimate` and mempool minimum fee rate `minimum`, in sat/vB.
+    fn fee_node(estimate: Option<f64>, minimum: f64) -> WalletRpc {
+        let wallet = WalletRpc::default();
+        {
+            let mut state = wallet.0.lock().unwrap();
+            state.estimate = estimate.map(|rate| rate / 100_000.0);
+            state.no_estimate = estimate.is_none();
+            state.mempool_min_fee = Some(minimum / 100_000.0);
+        }
+        wallet
+    }
+
+    #[test]
+    fn the_fee_rate_is_the_given_one_otherwise_the_estimate_otherwise_the_fallback() {
+        let rate = |estimate, minimum, requested, fallback| {
+            fee_rate_from(
+                &fee_node(estimate, minimum).client(),
+                requested,
+                6,
+                EstimateMode::Economical,
+                fallback,
+            )
+            .map(|rate| rate.to_sat_per_vb_ceil())
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(rate(Some(10.0), 1.0, Some(5), None), Ok(5));
+        assert!(rate(Some(10.0), 3.0, Some(1), None)
+            .unwrap_err()
+            .contains("below the node's minimum"));
+        assert_eq!(rate(Some(4.5), 1.0, None, None), Ok(5));
+        assert_eq!(rate(Some(1.0), 3.0, None, None), Ok(3));
+        assert_eq!(rate(None, 1.0, None, Some(2)), Ok(2));
+        assert_eq!(rate(None, 3.0, None, Some(2)), Ok(3));
+        assert_eq!(
+            rate(None, 1.0, None, None),
+            Err("no fee estimate and no fallback fee rate".to_string())
+        );
+        assert!(rate(None, 1.0, Some(u64::MAX), None)
+            .unwrap_err()
+            .contains("too large"));
+    }
+
+    #[test]
+    fn the_fallback_rate_is_read_from_its_file_at_each_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fallback_fee_rate");
+        std::env::set_var("FALLBACK_FEE_RATE_FILE", &file);
+        let rpc = fee_node(None, 1.0).client();
+        assert!(matches!(
+            get_fee_rate(&rpc, None),
+            Err(BitcoinUtilsError::NoFeeRate)
+        ));
+        assert!(matches!(
+            checkpoint_fee_estimate(&rpc),
+            Err(BitcoinUtilsError::NoFeeRate)
+        ));
+        std::fs::write(&file, "4\n").unwrap();
+        assert_eq!(get_fee_rate(&rpc, None).unwrap().to_sat_per_vb_ceil(), 4);
+        std::fs::write(&file, "6").unwrap();
+        assert_eq!(get_fee_rate(&rpc, None).unwrap().to_sat_per_vb_ceil(), 6);
+        assert_eq!(
+            checkpoint_fee_estimate(&rpc).unwrap().to_sat_per_vb_ceil(),
+            6
+        );
+        // A node estimate comes first
+        let rpc = fee_node(Some(4.5), 1.0).client();
+        assert_eq!(
+            checkpoint_fee_estimate(&rpc).unwrap().to_sat_per_vb_ceil(),
+            5
+        );
+    }
+
+    #[test]
+    fn each_condition_of_a_high_fee_needs_the_confirmation() {
+        let rate = |r| FeeRate::from_sat_per_vb(r).unwrap();
+        let sat = Amount::from_sat;
+        for (fee_rate, fee, moved, condition) in [
+            (
+                101,
+                sat(1_000),
+                Some(sat(1_000_000)),
+                "fee rate above 100 sat/vB",
+            ),
+            (
+                10,
+                sat(10_000_001),
+                Some(sat(1_000_000_000)),
+                "fee above 0.1 BTC",
+            ),
+            (
+                10,
+                sat(27_751),
+                Some(sat(555_000)),
+                "fee above 5% of the value moved",
+            ),
+        ] {
+            assert_eq!(
+                check_fee(rate(fee_rate), fee, moved, false),
+                Err(HighFee {
+                    fee,
+                    fee_rate,
+                    condition
+                })
+            );
+            assert_eq!(check_fee(rate(fee_rate), fee, moved, true), Ok(()));
+        }
+        assert_eq!(
+            check_fee(rate(100), sat(27_750), Some(sat(555_000)), false),
+            Ok(())
+        );
+        assert_eq!(check_fee(rate(100), sat(10_000_000), None, false), Ok(()));
     }
 }

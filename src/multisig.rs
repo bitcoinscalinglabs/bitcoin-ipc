@@ -303,7 +303,7 @@ pub fn select_coins(
 
         let total_fee = fee_rate
             .fee_wu(total_weight)
-            .expect("fee rate shouldn't overflow");
+            .ok_or(MultisigError::FeeRateOverflow)?;
 
         if total_amount >= target + total_fee {
             covered_index = Some(index);
@@ -330,7 +330,7 @@ pub fn select_coins(
         let next_amount = total_amount + utxo.amount;
         let next_fee = fee_rate
             .fee_wu(next_weight)
-            .expect("fee rate shouldn't overflow");
+            .ok_or(MultisigError::FeeRateOverflow)?;
         // Only sweep if change would still cover the dust threshold afterwards.
         if next_amount < target + next_fee + non_dust_change_tx_out.value {
             break;
@@ -343,7 +343,7 @@ pub fn select_coins(
     // Phase 3: compute the final fee and change over the full selected set.
     let total_fee = fee_rate
         .fee_wu(total_weight)
-        .expect("fee rate shouldn't overflow");
+        .ok_or(MultisigError::FeeRateOverflow)?;
     let change = total_amount
         .checked_sub(target)
         .and_then(|remainder| remainder.checked_sub(total_fee))
@@ -468,7 +468,7 @@ pub fn construct_spend_unsigned_transaction(
                         spend_witness_size as u64 * unspent.len() as u64,
                     ),
             )
-            .expect("fee calculation shouldn't overflow");
+            .ok_or(MultisigError::FeeRateOverflow)?;
 
         // Calculate remaining amount after outputs and fees
         let remaining = match total_input_amount.checked_sub(total_output_amount) {
@@ -941,6 +941,9 @@ pub fn finalize_spend_psbt_from_sigs(
 
 #[derive(Error, Debug)]
 pub enum MultisigError {
+    #[error("fee rate overflow")]
+    FeeRateOverflow,
+
     #[error("insufficient public keys provided")]
     InsufficientPublicKeys,
 

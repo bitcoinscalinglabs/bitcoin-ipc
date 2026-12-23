@@ -2099,7 +2099,9 @@ fn chain_join_ue_and_exit() {
         &eots_key_of(&keypair.x_only_public_key().0),
         test_commitment(),
     );
-    let (commit, reveal) = msg.build_transactions(rpc, &context(), tip + 1).unwrap();
+    let (commit, reveal) = msg
+        .build_transactions(rpc, &context(), tip + 1, crate::TEST_FEE_RATE, false)
+        .unwrap();
     let reveal_txid = reveal.compute_txid();
     crate::bitcoin_utils::submit_to_mempool(rpc, vec![commit, reveal]).unwrap();
     rpc.generate_to_address(1, &mine_to).unwrap();
@@ -2228,20 +2230,23 @@ fn built_transactions_have_nlocktime_tip() {
         (
             "create subnet",
             Box::new(|rpc, tip| {
-                create.submit_to_bitcoin(rpc, tip).unwrap();
+                create
+                    .submit_to_bitcoin(rpc, tip, crate::TEST_FEE_RATE, false)
+                    .unwrap();
             }),
         ),
         (
             "join",
             Box::new(|rpc, tip| {
-                join.submit_to_bitcoin(rpc, &multisig, tip).unwrap();
+                join.submit_to_bitcoin(rpc, &multisig, tip, crate::TEST_FEE_RATE, false)
+                    .unwrap();
             }),
         ),
         (
             "join-ue",
             Box::new(|rpc, tip| {
                 let (commit, reveal) = join_ue(tip)
-                    .build_transactions(rpc, &context(), tip + 1)
+                    .build_transactions(rpc, &context(), tip + 1, crate::TEST_FEE_RATE, false)
                     .unwrap();
                 crate::bitcoin_utils::submit_to_mempool(rpc, vec![commit, reveal]).unwrap();
             }),
@@ -2249,13 +2254,17 @@ fn built_transactions_have_nlocktime_tip() {
         (
             "deposit",
             Box::new(|rpc, tip| {
-                deposit.submit_to_bitcoin(rpc, &multisig, tip).unwrap();
+                deposit
+                    .submit_to_bitcoin(rpc, &multisig, tip, crate::TEST_FEE_RATE, false)
+                    .unwrap();
             }),
         ),
         (
             "stake",
             Box::new(|rpc, tip| {
-                stake.submit_to_bitcoin(rpc, &multisig, tip).unwrap();
+                stake
+                    .submit_to_bitcoin(rpc, &multisig, tip, crate::TEST_FEE_RATE, false)
+                    .unwrap();
             }),
         ),
         (

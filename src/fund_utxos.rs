@@ -133,7 +133,7 @@ mod tests {
                 &signer,
                 &signer.address,
                 false,
-                crate::DEFAULT_BTC_FEE_RATE,
+                crate::TEST_FEE_RATE,
                 &[input],
             )
             .unwrap()

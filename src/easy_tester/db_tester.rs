@@ -672,7 +672,7 @@ impl DbTester {
             .entry(subnet_name.to_string())
             .and_modify(|h| *h += 1)
             .or_insert(1);
-        let fee_rate = crate::DEFAULT_BTC_FEE_RATE;
+        let fee_rate = crate::TEST_FEE_RATE;
         let change_address = if is_rotation_checkpoint {
             subnet_state.latest_committee().address_checked()
         } else {

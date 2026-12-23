@@ -7,21 +7,23 @@ use bitcoin::{
         transaction::{Sequence, Transaction},
     },
     consensus::Encodable,
+    Amount, FeeRate,
 };
 
 use bitcoincore_rpc::{
-    json::{EstimateMode, FundRawTransactionOptions, ListUnspentResultEntry},
+    json::{FundRawTransactionOptions, ListUnspentResultEntry},
     Client, RawTx, RpcApi,
 };
 
-/// Funds `tx` from the wallet, with nLockTime `tip` and nSequence `sequence` on every input.
+/// Funds `tx` from the wallet at `fee_rate`, with nLockTime `tip` and nSequence `sequence` on
+/// every input. Returns it with its fee.
 pub fn fund_tx(
     rpc: &Client,
     tx: Transaction,
     tip: u64,
     sequence: Sequence,
-    mode: Option<EstimateMode>,
-) -> Result<Transaction, WalletError> {
+    fee_rate: FeeRate,
+) -> Result<(Transaction, Amount), WalletError> {
     trace!("Funding transaction: {:?}", &tx);
 
     // Regular rust-bitcoin serialization is not working because bitcoincore_rpc
@@ -58,12 +60,13 @@ pub fn fund_tx(
 
     trace!("Funding transaction RPC param: {}", hex::encode(&tx_hex));
 
-    let estimate_mode = mode.or(Some(EstimateMode::Economical));
-
     let opts = FundRawTransactionOptions {
         // place change tx last
         change_position: Some(tx.output.len() as u32),
-        estimate_mode,
+        // BTC/kvB
+        fee_rate: Some(Amount::from_sat(
+            fee_rate.to_sat_per_vb_ceil().saturating_mul(1000),
+        )),
         ..Default::default()
     };
 
@@ -79,7 +82,7 @@ pub fn fund_tx(
 
     trace!("Funded transaction: {}", funded_tx.raw_hex());
 
-    Ok(funded_tx)
+    Ok((funded_tx, funded.fee))
 }
 
 pub fn sign_tx(rpc: &Client, unsigned_tx: Transaction) -> Result<Transaction, WalletError> {

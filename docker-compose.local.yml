@@ -51,6 +51,9 @@ services:
       - MONITOR_POLL_INTERVAL=${MONITOR_POLL_INTERVAL:-1}
       # A Bitcoin block is final once at least this many Bitcoin blocks are on top of it (every monitor and provider)
       - CONFIRMATIONS=${CONFIRMATIONS:-0}
+      # File of the providers' fallback fee rate in sat/vB, written at start with FALLBACK_FEE_RATE (default 3)
+      - FALLBACK_FEE_RATE_FILE=/root/fallback_fee_rate
+      - FALLBACK_FEE_RATE=${FALLBACK_FEE_RATE:-3}
       # Emission-chain runtime config for the monitor/provider (default off). ACTIVATION_HEIGHT
       # and SNAPSHOT_LENGTH must match what the subnet-A genesis is spun up with.
       - EMISSION_CHAIN_FEATURES=${EMISSION_CHAIN_FEATURES:-false}

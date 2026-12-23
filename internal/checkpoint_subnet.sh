@@ -73,6 +73,7 @@ CHECKPOINT_RESPONSE=$(curl -s -X POST "$API_URL" \
         \"next_committee_configuration_number\": $CONFIGURATION_NUMBER,
         \"parent_finality_height\": $PARENT_FINALITY_HEIGHT,
         \"previous_parent_finality_height\": $PREVIOUS_PARENT_FINALITY_HEIGHT,
+        \"fee_rate\": 10,
         \"withdrawals\": [
             {
                 \"amount\": 25000,

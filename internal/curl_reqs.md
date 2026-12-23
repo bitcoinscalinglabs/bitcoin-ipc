@@ -314,20 +314,6 @@ curl -X POST http://localhost:3040/api \
     "id": 1
 }' | jq
 
-curl -X POST http://localhost:3030/api \
--H "Content-Type: application/json" \
--H "Authorization: Bearer asda123123jhaskjdhgbjsjhdj" \
--d '{
-    "jsonrpc": "2.0",
-    "method": "genmultisigspendpsbt",
-    "params": {
-			"subnet_id": "/b4/t420fxm3vljgrnt4az4nbhwo74ih3b4lce2ecfzfrytqtzfnulhjfuagct52yci",
-			"recipient": "bcrt1q3pw5xfrph88qgd4uwmwgw5xh60np6mdcdd2h5k",
-			"amount": 20000000
-    },
-    "id": 1
-}' | jq
-
 # checkpoint with withdrawals and transfers
 curl -X POST http://localhost:3030/api \
 -H "Content-Type: application/json" \
@@ -340,6 +326,7 @@ curl -X POST http://localhost:3030/api \
         "checkpoint_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
         "parent_finality_height": 1090,
         "previous_parent_finality_height": 1089,
+        "fee_rate": 10,
         "withdrawals": [
             {
                 "amount": 25000,
@@ -375,6 +362,7 @@ curl -X POST http://localhost:3030/api \
         "checkpoint_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
         "parent_finality_height": 1090,
         "previous_parent_finality_height": 1089,
+        "fee_rate": 10,
         "withdrawals": [
             {
                 "amount": 25000,
@@ -398,7 +386,8 @@ curl -X POST http://localhost:3030/api \
         "subnet_id": "/b4/t420fc4dyqkfru6jk5ybusvp7ybs4mn5arkajawoiv5bkb4wfssegugslaeixmm",
         "checkpoint_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
         "parent_finality_height": 1090,
-        "previous_parent_finality_height": 1089
+        "previous_parent_finality_height": 1089,
+        "fee_rate": 10
     },
     "id": 1
 }' | jq

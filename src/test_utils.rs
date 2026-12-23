@@ -508,17 +508,11 @@ impl EpochZeroFixture {
             .clone()
             .assume_checked();
         let tx = msg
-            .build_checkpoint_psbt(
-                &signer,
-                &change,
-                false,
-                crate::DEFAULT_BTC_FEE_RATE,
-                &[unspent],
-            )
+            .build_checkpoint_psbt(&signer, &change, false, crate::TEST_FEE_RATE, &[unspent])
             .unwrap()
             .unsigned_tx;
         let reveal = msg
-            .make_reveal_batch_transfer_tx(tx.compute_txid(), crate::DEFAULT_BTC_FEE_RATE, &change)
+            .make_reveal_batch_transfer_tx(tx.compute_txid(), crate::TEST_FEE_RATE, &change)
             .unwrap()
             .unwrap();
         let mut txn = self.db.write_txn().unwrap();
@@ -681,6 +675,16 @@ pub struct WalletState {
     pub gate: Option<Arc<Gate>>,
     /// The methods called, in order
     pub calls: Vec<String>,
+    /// The node's fee estimate in BTC/kvB, 0.0001 when unset
+    pub estimate: Option<f64>,
+    /// The node gives no fee estimate
+    pub no_estimate: bool,
+    /// The node's mempool minimum fee rate in BTC/kvB, 0.00001 when unset
+    pub mempool_min_fee: Option<f64>,
+    /// The fee of every funded transaction in BTC, 0.00001 when unset
+    pub fund_fee: Option<f64>,
+    /// The options of every `fundrawtransaction`, in order
+    pub fund_options: Vec<serde_json::Value>,
 }
 
 impl WalletState {
@@ -809,7 +813,21 @@ impl jsonrpc::client::Transport for WalletRpc {
                 )
                 .to_string())
             }
-            "estimatesmartfee" => serde_json::json!({"feerate": 0.0001, "blocks": 6}),
+            "estimatesmartfee" => {
+                let state = self.0.lock().unwrap();
+                if state.no_estimate {
+                    serde_json::json!({"errors": ["Insufficient data or no feerate found"], "blocks": 0})
+                } else {
+                    serde_json::json!({"feerate": state.estimate.unwrap_or(0.0001), "blocks": 6})
+                }
+            }
+            "getmempoolinfo" => {
+                let state = self.0.lock().unwrap();
+                serde_json::json!({
+                    "mempoolminfee": state.mempool_min_fee.unwrap_or(0.00001),
+                    "minrelaytxfee": 0.00001
+                })
+            }
             "listunspent" => {
                 let addresses: Vec<String> = serde_json::from_value(args[2].clone()).unwrap();
                 let state = self.0.lock().unwrap();
@@ -844,7 +862,8 @@ impl jsonrpc::client::Transport for WalletRpc {
                     output: Decodable::consensus_decode(&mut cursor).unwrap(),
                     lock_time: Decodable::consensus_decode(&mut cursor).unwrap(),
                 };
-                let state = self.0.lock().unwrap();
+                let mut state = self.0.lock().unwrap();
+                state.fund_options.push(args[1].clone());
                 let previous_output = (0..)
                     .map(wallet_output)
                     .find(|outpoint| {
@@ -858,7 +877,7 @@ impl jsonrpc::client::Transport for WalletRpc {
                 });
                 serde_json::json!({
                     "hex": bitcoin::consensus::encode::serialize_hex(&tx),
-                    "fee": 0.00001,
+                    "fee": state.fund_fee.unwrap_or(0.00001),
                     "changepos": -1
                 })
             }

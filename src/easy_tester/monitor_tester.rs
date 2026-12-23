@@ -55,9 +55,17 @@ fn empty_reveal(
 ) -> Result<Transaction, EasyTesterError> {
     let err = |e: &dyn std::fmt::Display| EasyTesterError::runtime(format!("filler reveal: {e}"));
     let address = crate::wallet::get_new_address(rpc).map_err(|e| err(&e))?;
-    let (commit, reveal) =
-        create_commit_reveal_txs(rpc, secp, &address, &[], None, None, node_tip(rpc)?)
-            .map_err(|e| err(&e))?;
+    let (commit, reveal, _) = create_commit_reveal_txs(
+        rpc,
+        secp,
+        &address,
+        &[],
+        None,
+        None,
+        node_tip(rpc)?,
+        crate::TEST_FEE_RATE,
+    )
+    .map_err(|e| err(&e))?;
     submit_to_mempool(rpc, vec![commit]).map_err(|e| err(&e))?;
     Ok(reveal)
 }
@@ -560,6 +568,14 @@ impl MonitorTester {
             let tmpdir = tempfile::tempdir()
                 .map_err(|e| EasyTesterError::runtime(format!("tempdir failed: {e}")))?;
             let datadir = tmpdir.path().to_path_buf();
+
+            // Regtest gives no fee estimate: the tester and its providers take the fallback rate,
+            // as bitcoind's `fallbackfee`
+            let fallback = datadir.join("fallback_fee_rate");
+            std::fs::write(&fallback, "3").map_err(|e| {
+                EasyTesterError::runtime(format!("failed to write fallback_fee_rate: {e}"))
+            })?;
+            std::env::set_var("FALLBACK_FEE_RATE_FILE", &fallback);
 
             // 4. Write bitcoin.conf
             write_bitcoin_conf(&datadir)?;
@@ -1102,6 +1118,7 @@ impl MonitorTester {
         params["parent_finality_height"] = parent_finality.into();
         params["previous_parent_finality_height"] =
             self.parent_finalities.get(subnet_name).copied().into();
+        params["fee_rate"] = crate::TEST_FEE_RATE.to_sat_per_vb_ceil().into();
         let gen_resp: GenCheckpointPsbtResult =
             self.rpc_call_as(&signer_name, "dev_gencheckpointpsbt", params)?;
         self.parent_finalities
@@ -1373,7 +1390,7 @@ impl Tester for MonitorTester {
             let rpc = self.wallet_client()?;
             let secp = Secp256k1::new();
             let address = crate::wallet::get_new_address(&rpc).map_err(|e| err(&e))?;
-            let (commit, reveal) = create_commit_reveal_txs(
+            let (commit, reveal, _) = create_commit_reveal_txs(
                 &rpc,
                 &secp,
                 &address,
@@ -1381,6 +1398,7 @@ impl Tester for MonitorTester {
                 Some(bitcoin::Amount::from_sat(2_000)),
                 None,
                 node_tip(&rpc)?,
+                crate::TEST_FEE_RATE,
             )
             .map_err(|e| err(&e))?;
             submit_to_mempool(&rpc, vec![commit]).map_err(|e| err(&e))?;
@@ -1426,7 +1444,13 @@ impl Tester for MonitorTester {
                 pubkey: v.pubkey,
             };
             let txid = msg
-                .submit_to_bitcoin(&rpc, &multisig, node_tip(&rpc)?)
+                .submit_to_bitcoin(
+                    &rpc,
+                    &multisig,
+                    node_tip(&rpc)?,
+                    crate::TEST_FEE_RATE,
+                    false,
+                )
                 .map_err(|e| EasyTesterError::runtime(format!("raw join: {e}")))?;
             info!(
                 "Submitted a hand-built join of {} sats for '{}' to subnet '{}': {}",
@@ -1593,7 +1617,7 @@ impl Tester for MonitorTester {
                 value: collateral,
                 script_pubkey: script.script_pubkey(&secp).map_err(|e| err(&e))?,
             };
-            let (commit_tx, reveal_tx) = crate::bitcoin_utils::create_commit_reveal_txs(
+            let (commit_tx, reveal_tx, _) = crate::bitcoin_utils::create_commit_reveal_txs(
                 &rpc,
                 &secp,
                 &return_address,
@@ -1601,6 +1625,7 @@ impl Tester for MonitorTester {
                 None,
                 Some(collateral_output),
                 node_tip(&rpc)?,
+                crate::TEST_FEE_RATE,
             )
             .map_err(|e| err(&e))?;
             let outpoint =
@@ -1664,8 +1689,9 @@ impl Tester for MonitorTester {
             };
             let rpc = self.wallet_client()?;
             let address = crate::wallet::get_new_address(&rpc).map_err(|e| err(&e))?;
+            // Confirmed in advance, as with `--yes`
             let txid = msg
-                .submit_to_bitcoin(&rpc, &address, node_tip(&rpc)?)
+                .submit_to_bitcoin(&rpc, &address, node_tip(&rpc)?, crate::TEST_FEE_RATE, true)
                 .map_err(|e| err(&e))?;
             info!(
                 "Submitted a deposit of {} sats to '{}' on subnet '{}' whose output 1 pays {}: {}",
@@ -1673,7 +1699,11 @@ impl Tester for MonitorTester {
             );
             return Ok(());
         }
-        let _: serde_json::Value = self.rpc_call_as(address_name, "fundsubnet", msg)?;
+        // Confirmed in advance, as with `--yes`: a small deposit pays more than 5% of its value in fees
+        let mut params = serde_json::to_value(&msg)
+            .map_err(|e| EasyTesterError::runtime(format!("deposit request: {e}")))?;
+        params["confirm"] = true.into();
+        let _: serde_json::Value = self.rpc_call_as(address_name, "fundsubnet", params)?;
 
         info!(
             "Deposited {} sats to '{}' on subnet '{}'",
@@ -1704,7 +1734,13 @@ impl Tester for MonitorTester {
                 pubkey: v.pubkey,
             };
             let txid = msg
-                .submit_to_bitcoin(&rpc, &multisig, node_tip(&rpc)?)
+                .submit_to_bitcoin(
+                    &rpc,
+                    &multisig,
+                    node_tip(&rpc)?,
+                    crate::TEST_FEE_RATE,
+                    false,
+                )
                 .map_err(|e| EasyTesterError::runtime(format!("raw stake: {e}")))?;
             info!(
                 "Submitted a hand-built stake of {} sats for '{}' on subnet '{}': {}",

@@ -78,7 +78,10 @@ ACTIVATION_HEIGHT=$ACTIVATION_HEIGHT
 SNAPSHOT_LENGTH=$SNAPSHOT_LENGTH
 MONITOR_SYNC_BATCH_SIZE=$MONITOR_SYNC_BATCH_SIZE
 RUST_LOG=$RUST_LOG
+FALLBACK_FEE_RATE_FILE=/etc/bsl/fallback_fee_rate
 EOF
+# Fallback fee rate of the provider in sat/vB, for a Bitcoin L1 node without a fee estimate
+echo "${FALLBACK_FEE_RATE:-3}" > /etc/bsl/fallback_fee_rate
 # ipc-cli operates on the subnet "as viewed by the parent", so the config entry is
 # the parent id (e.g. /b4), not the full child subnet id; commands pass --subnet.
 PARENT_ID="${SUBNET_ID%/*}"

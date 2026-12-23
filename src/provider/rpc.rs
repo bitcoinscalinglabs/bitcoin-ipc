@@ -51,6 +51,10 @@ pub enum RpcError {
     /// The signatures of an input have not reached the threshold of its configuration yet.
     #[error("{0}")]
     SignaturesMissing(String),
+
+    /// The fee needs the sender's confirmation.
+    #[error(transparent)]
+    HighFee(bitcoin_utils::HighFee),
 }
 
 impl From<db::DbError> for RpcError {
@@ -76,11 +80,20 @@ impl ErrorLike for RpcError {
             RpcError::InternalError(_) | RpcError::DbError(_) => -32603,
             RpcError::MonitorBehind { .. } => -32004,
             RpcError::SignaturesMissing(_) => -32005,
+            RpcError::HighFee(_) => -32006,
         }
     }
 
     fn message(&self) -> String {
         self.to_string()
+    }
+
+    /// The fee, the fee rate and the condition met of a high fee.
+    fn data(&self) -> Option<Box<dyn erased_serde::Serialize + Send>> {
+        match self {
+            RpcError::HighFee(high) => Some(Box::new(high.clone())),
+            _ => None,
+        }
     }
 }
 
@@ -166,6 +179,45 @@ async fn run_blocking<R: Send + 'static>(
 /// The number of heights the EOTS nonce commitment of a `join-ue` covers by default.
 pub const DEFAULT_EOTS_NONCE_COUNT: u32 = 100_000;
 
+/// A request for a wallet-paid transaction or an exit transaction.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FeeRequest<T> {
+    #[serde(flatten)]
+    pub msg: T,
+    /// The sender's fee rate in sat/vB
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_rate: Option<u64>,
+    /// The sender's confirmation of a high fee
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+impl<T> From<T> for FeeRequest<T> {
+    fn from(msg: T) -> Self {
+        Self {
+            msg,
+            fee_rate: None,
+            confirm: false,
+        }
+    }
+}
+
+/// The fee rate of a wallet-paid transaction or an exit transaction, `requested` by its sender.
+fn fee_rate(data: &ServerData, requested: Option<u64>) -> Result<bitcoin::FeeRate, JsonRpcError> {
+    bitcoin_utils::get_fee_rate(&data.btc_rpc, requested)
+        .map_err(|e| RpcError::InvalidParams(e.to_string()).into())
+}
+
+/// The error of a transaction that failed to be built or sent.
+fn submit_error(e: IpcLibError) -> JsonRpcError {
+    match e {
+        IpcLibError::BitcoinUtilsError(bitcoin_utils::BitcoinUtilsError::HighFee(high)) => {
+            RpcError::HighFee(high).into()
+        }
+        e => JsonRpcError::internal(e.to_string()),
+    }
+}
+
 //
 // Bitcoin RPC
 //
@@ -216,7 +268,11 @@ pub struct CreateSubnetResponse {
 
 pub async fn create_subnet(
     data: Data<Arc<ServerData>>,
-    Params(msg): Params<IpcCreateSubnetMsg>,
+    Params(FeeRequest {
+        msg,
+        fee_rate: requested,
+        confirm,
+    }): Params<FeeRequest<IpcCreateSubnetMsg>>,
 ) -> Result<CreateSubnetResponse, JsonRpcError> {
     info!("createsubnet: {:?}", msg);
 
@@ -227,8 +283,9 @@ pub async fn create_subnet(
     let tip = run_blocking(&data, processed_tip).await?;
 
     let subnet_id = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc, tip)
-            .map_err(|e| JsonRpcError::internal(e.to_string()))
+        let fee_rate = fee_rate(data, requested)?;
+        msg.submit_to_bitcoin(&data.btc_rpc, tip, fee_rate, confirm)
+            .map_err(submit_error)
     })
     .await?;
 
@@ -256,6 +313,12 @@ pub struct JoinSubnetRequest {
     /// The number of heights it covers (default `DEFAULT_EOTS_NONCE_COUNT`)
     #[serde(default)]
     pub eots_nonce_count: Option<u32>,
+    /// The sender's fee rate in sat/vB
+    #[serde(default)]
+    pub fee_rate: Option<u64>,
+    /// The sender's confirmation of a high fee
+    #[serde(default)]
+    pub confirm: bool,
 }
 
 impl From<JoinSubnetRequest> for IpcJoinSubnetMsg {
@@ -282,6 +345,7 @@ pub async fn join_subnet(
     Params(req): Params<JoinSubnetRequest>,
 ) -> Result<JoinSubnetResponse, JsonRpcError> {
     let epochs = req.epochs;
+    let (requested, confirm) = (req.fee_rate, req.confirm);
     let nonce_range = (
         req.eots_nonce_start.unwrap_or(1),
         req.eots_nonce_count.unwrap_or(DEFAULT_EOTS_NONCE_COUNT),
@@ -296,7 +360,8 @@ pub async fn join_subnet(
 
     if let Some(epochs) = epochs {
         let server: Arc<ServerData> = Arc::clone(&data);
-        let join_txid = spawn_join_subnet_ue(server, msg, epochs, nonce_range).await?;
+        let join_txid =
+            spawn_join_subnet_ue(server, msg, epochs, nonce_range, requested, confirm).await?;
         return Ok(JoinSubnetResponse { join_txid });
     }
     let tip = run_blocking(&data, processed_tip).await?;
@@ -324,8 +389,9 @@ pub async fn join_subnet(
     let multisig_address = genesis_info.multisig_address();
 
     let join_txid = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, tip)
-            .map_err(|e| JsonRpcError::internal(e.to_string()))
+        let fee_rate = fee_rate(data, requested)?;
+        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, tip, fee_rate, confirm)
+            .map_err(submit_error)
     })
     .await?;
 
@@ -339,9 +405,11 @@ async fn spawn_join_subnet_ue(
     join: IpcJoinSubnetMsg,
     epochs: u32,
     nonce_range: (u64, u32),
+    requested: Option<u64>,
+    confirm: bool,
 ) -> Result<bitcoin::Txid, JsonRpcError> {
     run_blocking(&data, move |data| {
-        join_subnet_ue(data, join, epochs, nonce_range)
+        join_subnet_ue(data, join, epochs, nonce_range, requested, confirm)
     })
     .await
 }
@@ -368,6 +436,8 @@ fn join_subnet_ue(
     join: IpcJoinSubnetMsg,
     epochs: u32,
     nonce_range: (u64, u32),
+    requested: Option<u64>,
+    confirm: bool,
 ) -> Result<bitcoin::Txid, JsonRpcError> {
     let next_height = next_block_height(data)?;
     let genesis_info = &subnet_genesis_info(data, join.subnet_id)?;
@@ -397,7 +467,8 @@ fn join_subnet_ue(
         msg.pk_eots,
         u128::from(start) + u128::from(count)
     );
-    send_join(data, &msg, &context, next_height)
+    let fee_rate = fee_rate(data, requested)?;
+    send_join(data, &msg, &context, next_height, fee_rate, confirm)
 }
 
 /// Logs and returns the refusal of a join-ue: `m` says what is wrong and what the validator can do.
@@ -573,11 +644,13 @@ fn send_join(
     msg: &IpcJoinUeMsg,
     context: &collateral::JoinContext,
     next_height: u64,
+    fee_rate: bitcoin::FeeRate,
+    confirm: bool,
 ) -> Result<bitcoin::Txid, JsonRpcError> {
     let subnet_id = msg.join.subnet_id;
     let (commit, reveal) = msg
-        .build_transactions(&data.btc_rpc, context, next_height)
-        .map_err(|e| JsonRpcError::internal(e.to_string()))?;
+        .build_transactions(&data.btc_rpc, context, next_height, fee_rate, confirm)
+        .map_err(submit_error)?;
     let txid = reveal.compute_txid();
     bitcoin_utils::submit_to_mempool(&data.btc_rpc, vec![commit, reveal])
         .map_err(|e| JsonRpcError::internal(e.to_string()))?;
@@ -936,7 +1009,11 @@ pub struct FundSubnetResponse {
 
 pub async fn fund_subnet(
     data: Data<Arc<ServerData>>,
-    Params(msg): Params<IpcFundSubnetMsg>,
+    Params(FeeRequest {
+        msg,
+        fee_rate: requested,
+        confirm,
+    }): Params<FeeRequest<IpcFundSubnetMsg>>,
 ) -> Result<FundSubnetResponse, JsonRpcError> {
     info!("fundsubnet: {}", msg.subnet_id);
 
@@ -976,8 +1053,9 @@ pub async fn fund_subnet(
     };
 
     let fund_txid = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, tip)
-            .map_err(|e| JsonRpcError::internal(e.to_string()))
+        let fee_rate = fee_rate(data, requested)?;
+        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, tip, fee_rate, confirm)
+            .map_err(submit_error)
     })
     .await?;
 
@@ -1184,123 +1262,6 @@ pub fn checkpoints_missing_batch_transfer(
     Ok(heights)
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub struct GenMultisigSpendPsbtParams {
-    subnet_id: SubnetId,
-    recipient: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
-    #[serde(with = "bitcoin::amount::serde::as_sat")]
-    amount: bitcoin::Amount,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct GenMultisigSpendPsbtResponse {
-    unsigned_psbt: bitcoin::Psbt,
-    unsigned_psbt_base64: String,
-    unsigned_psbt_hash: bitcoin::hashes::sha256::Hash,
-    psbt_inputs_signatures: Vec<bitcoin::secp256k1::schnorr::Signature>,
-}
-
-pub async fn gen_multisig_spend_psbt(
-    data: Data<Arc<ServerData>>,
-    Params(params): Params<GenMultisigSpendPsbtParams>,
-) -> Result<GenMultisigSpendPsbtResponse, JsonRpcError> {
-    run_blocking(&data, move |data| {
-        gen_multisig_spend_psbt_blocking(data, params)
-    })
-    .await
-}
-
-fn gen_multisig_spend_psbt_blocking(
-    data: &ServerData,
-    params: GenMultisigSpendPsbtParams,
-) -> Result<GenMultisigSpendPsbtResponse, JsonRpcError> {
-    info!("gen_multisig_spend_psbt: {:?}", params);
-
-    let (_, validator_sk) = validator_key(data, params.subnet_id)?;
-
-    // Check subnet exists
-    let subnet = data
-        .db
-        .get_subnet_state(params.subnet_id)
-        .map_err(|e| {
-            error!("Error getting subnet info from Db: {}", e);
-            RpcError::DbError(e)
-        })?
-        .ok_or(RpcError::InvalidParams(format!(
-            "Subnet {} not found.",
-            params.subnet_id
-        )))?;
-
-    let recipient = params.recipient.require_network(network()).map_err(|_| {
-        RpcError::InvalidParams(format!("Invalid address network, required {}", network()))
-    })?;
-
-    let committee_address = subnet
-        .committee
-        .multisig_address
-        .clone()
-        .require_network(network())
-        .expect("Multisig should be valid for saved subnet genesis info");
-    let committee_keys = subnet.committee.validator_weighted_keys();
-    let commitee_threshold = subnet.committee.threshold;
-
-    let unspent = subnet
-        .committee
-        .get_unspent(&data.btc_watchonly_rpc)
-        .map_err(|e| RpcError::InternalError(e.to_string()))?;
-
-    let fee_rate = bitcoin_utils::get_fee_rate(&data.btc_watchonly_rpc, None, None);
-
-    let secp = bitcoin::secp256k1::Secp256k1::new();
-
-    let unsigned_psbt = multisig::construct_spend_psbt(
-        &secp,
-        &params.subnet_id,
-        &committee_keys,
-        commitee_threshold,
-        &committee_address,
-        &unspent,
-        false,
-        &[bitcoin::TxOut {
-            value: params.amount,
-            script_pubkey: recipient.script_pubkey(),
-        }],
-        &fee_rate,
-        0,
-    )
-    .map_err(|e| {
-        error!(
-            "Error generating multisig spend psbt for subnet_id={}: {}",
-            &params.subnet_id, e
-        );
-        RpcError::InternalError(e.to_string())
-    })?;
-
-    let validator_keypair = validator_sk.keypair(&secp);
-
-    let (_, psbt_inputs_signatures) =
-        multisig::sign_spend_psbt(&secp, unsigned_psbt.clone(), validator_keypair).map_err(
-            |e| {
-                error!(
-                    "Error signing multisig spend psbt for subnet_id={}: {}",
-                    &params.subnet_id, e
-                );
-                RpcError::InternalError(e.to_string())
-            },
-        )?;
-
-    let unsigned_psbt_bytes = unsigned_psbt.serialize();
-    let unsigned_psbt_hash = bitcoin::hashes::sha256::Hash::hash(&unsigned_psbt_bytes);
-    let unsigned_psbt_base64 = BASE64_STANDARD.encode(unsigned_psbt_bytes);
-
-    Ok(GenMultisigSpendPsbtResponse {
-        unsigned_psbt_base64,
-        unsigned_psbt_hash,
-        psbt_inputs_signatures,
-        unsigned_psbt,
-    })
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct GenCheckpointPsbtResponse {
     // Checkpoint
@@ -1310,6 +1271,49 @@ pub struct GenCheckpointPsbtResponse {
     psbt_inputs_signatures: Vec<bitcoin::secp256k1::schnorr::Signature>,
     // Batch transfer reveal
     batch_transfer_tx_hex: Option<String>,
+}
+
+/// The checkpoint's fee rate `r_h`, `fee_rate` of the request in sat/vB.
+fn checkpoint_fee_rate(params: &serde_json::Value) -> Result<bitcoin::FeeRate, JsonRpcError> {
+    params
+        .get("fee_rate")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|rate| *rate > 0)
+        .and_then(bitcoin::FeeRate::from_sat_per_vb)
+        .ok_or_else(|| RpcError::InvalidParams("fee_rate missing, 0 or too large".into()).into())
+}
+
+/// Refuses `fee_rate` above five times the node's fee estimate for inclusion within 2 Bitcoin
+/// blocks. Without such an estimate it makes no check.
+fn check_checkpoint_fee_rate(
+    data: &ServerData,
+    fee_rate: bitcoin::FeeRate,
+) -> Result<(), JsonRpcError> {
+    let estimate = bitcoin_utils::node_fee_estimate(
+        &data.btc_watchonly_rpc,
+        2,
+        bitcoincore_rpc::json::EstimateMode::Conservative,
+    )
+    .map_err(|e| RpcError::InternalError(e.to_string()))?;
+    let rate = fee_rate.to_sat_per_vb_ceil();
+    match estimate {
+        Some(estimate) if rate > estimate.saturating_mul(5) => Err(RpcError::InvalidParams(format!(
+            "fee_rate {rate} sat/vB is more than five times the node's fee estimate {estimate} sat/vB"
+        ))
+        .into()),
+        _ => Ok(()),
+    }
+}
+
+/// `getfeeestimate`: the fee estimate that the validator sends with its checkpoint signature, in
+/// sat/vB.
+pub async fn get_fee_estimate(data: Data<Arc<ServerData>>) -> Result<u64, JsonRpcError> {
+    run_blocking(&data, |data| {
+        bitcoin_utils::checkpoint_fee_estimate(&data.btc_rpc)
+            .map(|rate| rate.to_sat_per_vb_ceil())
+            .map_err(|e| RpcError::InternalError(e.to_string()).into())
+    })
+    .await
 }
 
 pub async fn gen_checkpoint_psbt(
@@ -1346,6 +1350,7 @@ fn gen_checkpoint_psbt_blocking(
         None => vec![],
     };
     let finalities = ParentFinalities::of_request(&params)?;
+    let fee_rate = checkpoint_fee_rate(&params)?;
     drop_invalid_withdrawals(&mut params);
     let mut msg: IpcCheckpointSubnetMsg =
         serde_json::from_value(params).map_err(|e| RpcError::InvalidParams(e.to_string()))?;
@@ -1426,7 +1431,7 @@ fn gen_checkpoint_psbt_blocking(
             RpcError::InvalidParams(e.to_string())
         })?;
 
-    let fee_rate = bitcoin_utils::get_fee_rate(&data.btc_watchonly_rpc, None, None);
+    check_checkpoint_fee_rate(data, fee_rate)?;
 
     let unspent = &plan.unspent;
     let mut exhaust_unspent = plan.sweep;
@@ -1586,6 +1591,7 @@ fn dev_gen_checkpoint_psbt_blocking(
     mut params: serde_json::Value,
 ) -> Result<GenCheckpointPsbtResponse, JsonRpcError> {
     let finalities = ParentFinalities::of_request(&params)?;
+    let fee_rate = checkpoint_fee_rate(&params)?;
     drop_invalid_withdrawals(&mut params);
     let mut msg: IpcCheckpointSubnetMsg =
         serde_json::from_value(params).map_err(|e| RpcError::InvalidParams(e.to_string()))?;
@@ -1656,8 +1662,6 @@ fn dev_gen_checkpoint_psbt_blocking(
             error!("Error updating subnets for transfer: {}", e);
             RpcError::InvalidParams(e.to_string())
         })?;
-
-    let fee_rate = bitcoin_utils::get_fee_rate(&data.btc_watchonly_rpc, None, None);
 
     // balance check intentionally omitted
 
@@ -1969,7 +1973,11 @@ pub struct StakeCollateralResponse {
 
 pub async fn stake_collateral(
     data: Data<Arc<ServerData>>,
-    Params(msg): Params<IpcStakeCollateralMsg>,
+    Params(FeeRequest {
+        msg,
+        fee_rate: requested,
+        confirm,
+    }): Params<FeeRequest<IpcStakeCollateralMsg>>,
 ) -> Result<StakeCollateralResponse, JsonRpcError> {
     info!(
         "stakecollateral: {} {} {}",
@@ -2035,8 +2043,9 @@ pub async fn stake_collateral(
     let multisig_address = subnet_state.multisig_address();
 
     let txid = run_blocking(&data, move |data| {
-        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, tip)
-            .map_err(|e| JsonRpcError::internal(e.to_string()))
+        let fee_rate = fee_rate(data, requested)?;
+        msg.submit_to_bitcoin(&data.btc_rpc, &multisig_address, tip, fee_rate, confirm)
+            .map_err(submit_error)
     })
     .await?;
 
@@ -2212,14 +2221,18 @@ pub struct UnstakeUeResponse {
 /// matured record in one transaction.
 pub async fn unstake_ue(
     data: Data<Arc<ServerData>>,
-    Params(params): Params<GetSubnetParams>,
+    Params(request): Params<FeeRequest<GetSubnetParams>>,
 ) -> Result<UnstakeUeResponse, JsonRpcError> {
-    run_blocking(&data, move |data| unstake_ue_blocking(data, params)).await
+    run_blocking(&data, move |data| unstake_ue_blocking(data, request)).await
 }
 
 fn unstake_ue_blocking(
     data: &ServerData,
-    params: GetSubnetParams,
+    FeeRequest {
+        msg: params,
+        fee_rate: requested,
+        confirm,
+    }: FeeRequest<GetSubnetParams>,
 ) -> Result<UnstakeUeResponse, JsonRpcError> {
     info!("unstakeue: {}", params.subnet_id);
 
@@ -2294,9 +2307,11 @@ fn unstake_ue_blocking(
     let amount = inputs.iter().map(|i| i.value).sum::<bitcoin::Amount>();
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let keypair = validator_sk.keypair(&secp);
-    let fee_rate = bitcoin_utils::get_fee_rate(&data.btc_rpc, None, None);
+    let fee_rate = fee_rate(data, requested)?;
     let tx = collateral::build_ue_exit_tx(&secp, &inputs, &keypair, &to, fee_rate)
         .map_err(|e| internal(&e))?;
+    bitcoin_utils::check_fee(fee_rate, amount - tx.output[0].value, Some(amount), confirm)
+        .map_err(RpcError::HighFee)?;
     let txid = data
         .btc_rpc
         .send_raw_transaction(&tx)
@@ -3091,6 +3106,7 @@ pub fn make_rpc_server(server_data: Arc<ServerData>) -> RpcServer {
         .with_method("getblockhash", get_block_hash)
         .with_method("getblockcount", get_block_count)
         .with_method("getconfirmedcount", get_confirmed_block_height)
+        .with_method("getfeeestimate", get_fee_estimate)
         // subnet
         .with_method("createsubnet", create_subnet)
         .with_method("joinsubnet", join_subnet)
@@ -3103,8 +3119,6 @@ pub fn make_rpc_server(server_data: Arc<ServerData>) -> RpcServer {
         .with_method("getrootnetmessages", get_rootnet_messages)
         // token balance
         .with_method("gettokenbalance", get_token_balance)
-        // multisig
-        .with_method("genmultisigspendpsbt", gen_multisig_spend_psbt)
         // checkpoints
         .with_method("gencheckpointpsbt", gen_checkpoint_psbt)
         .with_method("finalizecheckpointpsbt", finalize_checkpoint_psbt)

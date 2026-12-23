@@ -1076,7 +1076,7 @@ mod tests {
         IpcWithdrawal, SubnetId,
     };
     use bitcoin_ipc::rewards::RewardConfig;
-    use bitcoin_ipc::DEFAULT_BTC_FEE_RATE;
+    use bitcoin_ipc::TEST_FEE_RATE;
     use bitcoincore_rpc::{jsonrpc, Client};
     use heed::types::{Bytes, Str};
     use std::sync::{Arc, Mutex};
@@ -1762,15 +1762,9 @@ mod tests {
                 .iter()
                 .map(|(tx, vout)| listed_output(tx, *vout, &signer))
                 .collect();
-            msg.build_checkpoint_psbt(
-                &signer,
-                &signer.address,
-                false,
-                DEFAULT_BTC_FEE_RATE,
-                &inputs,
-            )
-            .unwrap()
-            .unsigned_tx
+            msg.build_checkpoint_psbt(&signer, &signer.address, false, TEST_FEE_RATE, &inputs)
+                .unwrap()
+                .unsigned_tx
         };
         // A valid OP_RETURN and change for the subnet, funded from an output of another address
         let forged = checkpoint(10, &[(&wallet, 0)]);
@@ -1904,7 +1898,7 @@ mod tests {
                 &signer,
                 &committee.address_checked(),
                 true,
-                DEFAULT_BTC_FEE_RATE,
+                TEST_FEE_RATE,
                 &[utxo],
             )
             .unwrap()
@@ -1913,7 +1907,7 @@ mod tests {
         let reveal = checkpoint
             .make_reveal_batch_transfer_tx(
                 checkpoint_tx.compute_txid(),
-                DEFAULT_BTC_FEE_RATE,
+                TEST_FEE_RATE,
                 &committee.address_checked(),
             )
             .unwrap()
