@@ -5982,6 +5982,41 @@ fn batch_transfer_output_0_is_110_times_the_fee_rate_and_at_least_330_sat() {
     }
 }
 
+/// The commitment output is output 0 of the batch-transfer transaction, `max(110·r, 330)`, plus
+/// `fee_r(w)` of its weight `w`, at the rate `r` of the checkpoint.
+#[test]
+fn checkpoint_commitment_output_is_batch_transfer_output_0_plus_its_fee_at_the_checkpoint_rate() {
+    set_test_fvm_network();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(2);
+    let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
+    let multisig = source.committee.address_checked();
+    let mut utxo = test_utils::create_rand_utxo_entry(Some(Amount::from_sat(1_000_000)));
+    utxo.script_pub_key = multisig.script_pubkey();
+    for rate in [1, 2, 3, 17] {
+        let fee_rate = FeeRate::from_sat_per_vb(rate).unwrap();
+        let tx = msg
+            .to_checkpoint_psbt(
+                &source.committee,
+                &source.committee,
+                fee_rate,
+                &[utxo.clone()],
+            )
+            .unwrap()
+            .unsigned_tx;
+        let reveal = msg
+            .make_reveal_batch_transfer_tx(tx.compute_txid(), fee_rate, &multisig)
+            .unwrap()
+            .unwrap();
+        let commitment = &tx.output[reveal.input[0].previous_output.vout as usize];
+        let output_0 = 330_u64.max(110 * rate);
+        let fee = (rate * reveal.weight().to_wu()).div_ceil(4);
+        assert_eq!(reveal.output[0].value.to_sat(), output_0, "{rate} sat/vB");
+        assert_eq!(reveal.output[0].script_pubkey, multisig.script_pubkey());
+        assert_eq!(commitment.value.to_sat(), output_0 + fee, "{rate} sat/vB");
+    }
+}
+
 #[test]
 fn checkpoint_commitment_output_is_refused_only_below_the_dust_limit() {
     set_test_fvm_network();
