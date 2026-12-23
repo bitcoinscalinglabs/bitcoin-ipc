@@ -27,7 +27,7 @@ use bitcoin_ipc::rewards::RewardTracker;
 trait Database: DatabaseCore + DatabaseRewardExtensions + Clone {}
 impl<T: DatabaseCore + DatabaseRewardExtensions + Clone> Database for T {}
 
-const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The time between two reads of the Bitcoin tip, from `MONITOR_POLL_INTERVAL` in seconds (a
 /// fraction allowed); the default for a missing, unparsable or non-positive value.
@@ -1031,6 +1031,7 @@ mod tests {
     fn the_poll_interval_accepts_a_fraction_of_a_second() {
         assert_eq!(poll_interval_of(Some("0.2")), Duration::from_millis(200));
         assert_eq!(poll_interval_of(Some("3")), Duration::from_secs(3));
+        assert_eq!(poll_interval_of(None), Duration::from_secs(30));
         for value in [
             None,
             Some(""),

@@ -2513,11 +2513,12 @@ fn assert_monitor_behind<T>(result: Result<T, JsonRpcError>) {
 }
 
 #[tokio::test]
-async fn fundsubnet_is_refused_while_the_monitor_has_not_processed_tip_minus_confirmations() {
+async fn fundsubnet_is_refused_while_the_monitor_has_not_processed_tip_minus_confirmations_minus_one(
+) {
     let f = EpochZeroFixture::new([1000; 4]).await;
     let id = f.id;
     let wallet = WalletRpc::default();
-    wallet.0.lock().unwrap().tip = 200 + crate::confirmations();
+    wallet.0.lock().unwrap().tip = 200 + crate::confirmations() + 1;
     let (_dir, data) = provider(f, &wallet);
     let deposit = || {
         fund_subnet(
@@ -2539,11 +2540,12 @@ async fn fundsubnet_is_refused_while_the_monitor_has_not_processed_tip_minus_con
 }
 
 #[tokio::test]
-async fn unstakeue_is_refused_while_the_monitor_has_not_processed_tip_minus_confirmations() {
+async fn unstakeue_is_refused_while_the_monitor_has_not_processed_tip_minus_confirmations_minus_one(
+) {
     let f = EpochZeroFixture::new([1000; 4]).await;
     let id = f.id;
     let wallet = WalletRpc::default();
-    wallet.0.lock().unwrap().tip = 1000 + crate::confirmations();
+    wallet.0.lock().unwrap().tip = 1000 + crate::confirmations() + 1;
     let (_dir, data) = provider(f, &wallet);
     let exit = || unstake_ue_blocking(&data, GetSubnetParams { subnet_id: id });
 
@@ -2556,13 +2558,14 @@ async fn unstakeue_is_refused_while_the_monitor_has_not_processed_tip_minus_conf
 }
 
 #[tokio::test]
-async fn join_ue_is_refused_while_the_monitor_has_not_processed_tip_minus_confirmations() {
+async fn join_ue_is_refused_while_the_monitor_has_not_processed_tip_minus_confirmations_minus_one()
+{
     let (dir, db) = database().await;
     let id = subnet(67);
     create(&db, id);
     let wallet = WalletRpc::default();
     let data = provider_with_keys(db, dir.path(), &wallet);
-    wallet.0.lock().unwrap().tip = 100 + crate::confirmations();
+    wallet.0.lock().unwrap().tip = 100 + crate::confirmations() + 1;
     hold_validator_key(&data, id, 1);
     hold_eots_key(&data, id);
     let join = || join_subnet_ue(&data, checked(id, 1, 22, 1).msg.join, 2, (7, 50));
@@ -2608,7 +2611,7 @@ async fn the_deposit_transaction_signals_replacement_and_has_nlocktime_tip() {
         .all(|input| input.sequence == bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME));
 }
 
-/// While the monitor has not processed `tip − CONFIRMATIONS`, every request that sends a Bitcoin
+/// While the monitor has not processed `tip − CONFIRMATIONS − 1`, every request that sends a Bitcoin
 /// transaction other than the checkpoint is refused with `MonitorBehind`, also for a subnet the
 /// monitor does not know yet.
 #[tokio::test]
@@ -2616,7 +2619,7 @@ async fn every_transaction_but_the_checkpoint_is_refused_first_while_the_monitor
     let (dir, db) = database().await;
     let wallet = WalletRpc::default();
     let server = Arc::new(provider_with_keys(db, dir.path(), &wallet));
-    wallet.0.lock().unwrap().tip = 101 + crate::confirmations();
+    wallet.0.lock().unwrap().tip = 101 + crate::confirmations() + 1;
     let id = subnet(70);
     hold_validator_key(&server, id, 1);
     let data = || Data::new(server.clone());
@@ -4018,11 +4021,11 @@ fn assert_monitor_behind_at(error: JsonRpcError, requested: u64, processed: u64)
     assert_eq!(actual["message"], expected.message());
 }
 
-/// The next Bitcoin block is `tip + 1` once the monitor has processed `tip − CONFIRMATIONS`. One
-/// Bitcoin block below, the provider refuses after reading the tip only.
+/// The next Bitcoin block is `tip + 1` once the monitor has processed `tip − CONFIRMATIONS − 1`.
+/// One Bitcoin block below, the provider refuses after reading the tip only.
 #[tokio::test]
-async fn next_block_height_waits_for_the_monitor_at_tip_minus_confirmations() {
-    let tip = 1_000 + crate::confirmations();
+async fn next_block_height_waits_for_the_monitor_at_tip_minus_confirmations_minus_one() {
+    let tip = 1_000 + crate::confirmations() + 1;
     for (processed, next) in [(999, None), (1_000, Some(tip + 1)), (tip, Some(tip + 1))] {
         let f = SubnetFixture::new(tip, processed, None, true).await;
         let calls_before = f.wallet.0.lock().unwrap().calls.len();

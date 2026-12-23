@@ -110,6 +110,13 @@ A reveal transaction carries no signature, so the monitor reads a message from a
 
 The monitor tester reads `validators`, `ue_collaterals`, `withdrawals` and `subnet_genesis` straight from the monitor's database (read-only), the other reads through the provider. `block N` means "what follows goes into block N": all earlier blocks are mined, and a `read` at `N` sees the state after block `N - 1`.
 
+### Bitcoin blocks and confirmations
+
+- The testers do not set `CONFIRMATIONS`, so it keeps its default 0: the last processed Bitcoin block is the tip. With a larger value the monitor tester waits in vain for the monitor to reach `N`.
+- Monitor tester: `block N` mines the Bitcoin blocks up to height `N` in one `generatetoaddress` call, then waits until the provider's `getconfirmedcount` reaches `N`. At or below the current height it mines nothing. Heights start at 102 because 101 Bitcoin blocks are mined at startup.
+- Monitor tester: a transaction that the provider builds after `block N` has nLockTime `N`, so the next `block` line mines it, never Bitcoin block `N`.
+- Db tester: `block N` mines nothing. It records `N` as the last processed Bitcoin block.
+
 ### Scenario configs
 
 | Scenarios | Tester configs |

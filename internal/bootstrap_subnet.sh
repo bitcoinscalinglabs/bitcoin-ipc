@@ -32,7 +32,7 @@ MIN_VAL=10000000
 MAX_VAL=40000000
 
 # Runs curl with the given arguments against the provider. A refusal while the provider's monitor
-# has not processed the Bitcoin block at tip - CONFIRMATIONS (-32004) is sent again once a second,
+# has not processed the Bitcoin block at tip - CONFIRMATIONS - 1 (-32004) is sent again once a second,
 # until 30 seconds after the first request, as ipc-cli does.
 provider_post() {
   local deadline=$((SECONDS + 30)) resp status

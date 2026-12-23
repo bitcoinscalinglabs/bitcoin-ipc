@@ -130,10 +130,10 @@ fn node_tip(data: &ServerData) -> Result<u64, JsonRpcError> {
 }
 
 /// The node's tip, refused with `RpcError::MonitorBehind` while the monitor has not processed the
-/// Bitcoin block at `tip − CONFIRMATIONS`.
+/// Bitcoin block at `tip − CONFIRMATIONS − 1`.
 fn processed_tip(data: &ServerData) -> Result<u64, JsonRpcError> {
     let tip = node_tip(data)?;
-    let requested = tip.saturating_sub(crate::confirmations());
+    let requested = tip.saturating_sub(crate::confirmations() + 1);
     let processed = last_processed_height(&data.db)?;
     if processed < requested {
         warn!("Bitcoin tip {tip}: the monitor is at {processed}, below {requested}");

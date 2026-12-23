@@ -4,7 +4,7 @@ Scenarios on the full subnet (real ipc-cli, fendermint, provider, monitor, proce
 
 ## Requirements
 
-The scenario starts none of its infrastructure. It needs Docker and the `bitcoin-ipc` devnet container running (bitcoind, the miner, the monitors and the providers, one per validator and user), started fresh with `make local-up` after `make local-delete-data && make local-build`, with the Bitcoin regtest chain past 101 blocks (mined by the devnet miner) and the subnets up. The tests are written for 1 s blocks: `BLOCK_INTERVAL=1` (default 20 s).
+The scenario starts none of its infrastructure. It needs Docker and the `bitcoin-ipc` devnet container running (bitcoind, the miner, the monitors and the providers, one per validator and user), started fresh with `make local-up` after `make local-delete-data && make local-build`, with the Bitcoin regtest chain past 101 blocks (mined by the devnet miner) and the subnets up. The tests are written for 1 s Bitcoin blocks: `BLOCK_INTERVAL=1` (default 20 s), with `MONITOR_POLL_INTERVAL=0.5` (at most half the Bitcoin block interval).
 
 The script runs inside the container, which needs Docker socket access, so that it can build `fendermint:latest` (skip with `UE_BUILD_IMAGE=0` if the image exists). `HOST_ADDR` must resolve from the containers to the host (default `host.docker.internal`). The steps `create`, `bootstrap` and similar are one-shot: repeating them needs a fresh devnet. The caller (the test-runner) provides this state.
 
@@ -13,7 +13,7 @@ The script runs inside the container, which needs Docker socket access, so that 
 `docker-compose.local.yml` mounts `src/easy_tester/ipc_tester/ue_scenario.sh` as `/usr/local/bin/ue_scenario.sh`. Fresh devnet, from `bitcoin-ipc`:
 
 ```
-make local-delete-data && make local-build && BLOCK_INTERVAL=1 make local-up
+make local-delete-data && make local-build && BLOCK_INTERVAL=1 MONITOR_POLL_INTERVAL=0.5 make local-up
 docker exec -e HOST_ADDR=<host address> bitcoin-ipc ue_scenario.sh [--group GROUP | --step STEP] [--state-dir DIR]
 ```
 
@@ -27,7 +27,7 @@ Missing prerequisites run automatically; completed ones reuse the saved state un
 
 ## Checkpoint matrix
 
-`make checkpoint-matrix`, from `bitcoin-ipc`, runs `checkpoint_matrix.sh` on the host. It runs the checkpoint steps for each period P in `CHECKPOINT_PERIODS` (default `30 100`) and K = m·P + 15 for each m in `EPOCH_LENGTH_MULTIPLIERS` (default `1`), plus K = P when `INCLUDE_EQUAL_EPOCH_LENGTH=1` (default). Each cell empties its `ue_scenario.out`, wipes the devnet, starts it with `BLOCK_INTERVAL=1`, waits past Bitcoin block 101 and until the providers of validators 1 to 6 and users 1 and 2 answer `getconfirmedcount` with a height above 101 (a cell that is not ready after 300 s fails), then runs `--group setup`, `--group deposits`, `--step join_v5`, `--step traffic`, `--step removal` and `--step checkpoint_invariants` with `UE_CHECK_PERIOD`=P, `UE_EPOCH_LENGTH`=K, `UE_STEP_TIMEOUT`=12·K + 900 and `UE_BUILD_IMAGE=0` (1 when `fendermint:latest` is missing). It copies `~/.ipc/logs`, the scenario state and the `docker logs` of every container to `OUT/P<period>-K<K>/`, goes on after a failure and writes one line per cell (period, K, multiple, the totals `PASS`, `FAIL`, `OUT_OF_SCOPE`, `DEFERRED`, exit code, duration) to `OUT/matrix.tsv`. It exits non-zero when a cell has a non-zero exit code.
+`make checkpoint-matrix`, from `bitcoin-ipc`, runs `checkpoint_matrix.sh` on the host. It runs the checkpoint steps for each period P in `CHECKPOINT_PERIODS` (default `30 100`) and K = m·P + 15 for each m in `EPOCH_LENGTH_MULTIPLIERS` (default `1`), plus K = P when `INCLUDE_EQUAL_EPOCH_LENGTH=1` (default). Each cell empties its `ue_scenario.out`, wipes the devnet, starts it with `BLOCK_INTERVAL=1 MONITOR_POLL_INTERVAL=0.5`, waits past Bitcoin block 101 and until the providers of validators 1 to 6 and users 1 and 2 answer `getconfirmedcount` with a height above 101 (a cell that is not ready after 300 s fails), then runs `--group setup`, `--group deposits`, `--step join_v5`, `--step traffic`, `--step removal` and `--step checkpoint_invariants` with `UE_CHECK_PERIOD`=P, `UE_EPOCH_LENGTH`=K, `UE_STEP_TIMEOUT`=12·K + 900 and `UE_BUILD_IMAGE=0` (1 when `fendermint:latest` is missing). It copies `~/.ipc/logs`, the scenario state and the `docker logs` of every container to `OUT/P<period>-K<K>/`, goes on after a failure and writes one line per cell (period, K, multiple, the totals `PASS`, `FAIL`, `OUT_OF_SCOPE`, `DEFERRED`, exit code, duration) to `OUT/matrix.tsv`. It exits non-zero when a cell has a non-zero exit code.
 
 Full matrix:
 
