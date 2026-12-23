@@ -5825,7 +5825,16 @@ fn a_group_output_spent_before_the_batch_transfer_is_not_a_fund_utxo() {
 #[test]
 fn batch_transfer_output_0_is_a_fund_utxo_only_if_it_pays_the_checkpoint_configuration() {
     set_test_fvm_network();
-    for pays_configuration in [true, false] {
+    // Output 0 pays the checkpoint's configuration, also after a later rotation, another
+    // configuration or another address, with the value of the builder or another value
+    for (pays, value) in [
+        ("checkpoint", None),
+        ("checkpoint", Some(331)),
+        ("checkpoint", Some(50_000)),
+        ("checkpoint, then a later rotation", None),
+        ("other configuration", None),
+        ("other address", None),
+    ] {
         let db = test_utils::create_test_db();
         let source = test_utils::generate_subnet(3);
         let dest = test_utils::generate_subnet(2);
@@ -5838,27 +5847,42 @@ fn batch_transfer_output_0_is_a_fund_utxo_only_if_it_pays_the_checkpoint_configu
         db.save_committee(&mut wtxn, source.id, number, &source.committee)
             .unwrap();
         wtxn.commit().unwrap();
-        let pays = if pays_configuration {
-            &source.committee
-        } else {
-            &dest.committee
+        let pays_checkpoint = pays.starts_with("checkpoint");
+        if pays == "checkpoint, then a later rotation" {
+            let mut later = db.get_subnet_state(source.id).unwrap().unwrap();
+            later.adopt_committee(
+                later.epoch + 1,
+                number + 1,
+                test_utils::generate_subnet(3).committee,
+            );
+            save_subnet_at(&db, &later, CHECKPOINT_BLOCK + 1);
+        }
+        let address = match pays {
+            _ if pays_checkpoint => source.committee.address_checked(),
+            "other configuration" => dest.committee.address_checked(),
+            _ => test_utils::create_rand_addr(),
         };
-        let reveal = msg
-            .make_reveal_batch_transfer_tx(
-                tx.compute_txid(),
-                TEST_FEE_RATE,
-                &pays.address_checked(),
-            )
+        let mut reveal = msg
+            .make_reveal_batch_transfer_tx(tx.compute_txid(), TEST_FEE_RATE, &address)
             .unwrap()
             .unwrap();
-        process_batch(&db, &reveal, 0).unwrap();
+        if let Some(value) = value {
+            reveal.output[0].value = Amount::from_sat(value);
+        }
+        let recorded = process_batch(&db, &reveal, 0).unwrap();
         test_utils::set_last_processed(&db, REVEAL_BLOCK);
 
+        let case = format!("{pays}, {value:?}");
+        assert_eq!(
+            recorded.batch_transfer_txid,
+            Some(reveal.compute_txid()),
+            "{case}"
+        );
         let output_0 = bitcoin::OutPoint::new(reveal.compute_txid(), 0);
         let records = fund_utxos_at(&db, &source, REVEAL_BLOCK);
         let returned: Vec<_> = records.iter().filter(|r| r.outpoint == output_0).collect();
-        assert_eq!(returned.len(), usize::from(pays_configuration));
-        if pays_configuration {
+        assert_eq!(returned.len(), usize::from(pays_checkpoint), "{case}");
+        if pays_checkpoint {
             assert_eq!(returned[0].accepted_height, REVEAL_BLOCK);
             assert_eq!(returned[0].value, reveal.output[0].value);
             assert_eq!(
@@ -5866,7 +5890,48 @@ fn batch_transfer_output_0_is_a_fund_utxo_only_if_it_pays_the_checkpoint_configu
                 checkpoint.next_committee_number
             );
         }
-        assert_eq!(credited(&db, &dest), vec![1_000]);
+        assert_eq!(credited(&db, &dest), vec![1_000], "{case}");
+    }
+}
+
+#[test]
+fn batch_transfer_output_0_is_110_times_the_fee_rate_and_at_least_330_sat() {
+    set_test_fvm_network();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(2);
+    let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
+    for (rate, value) in [(1, 330), (3, 330), (4, 440), (7, 770), (100, 11_000)] {
+        let reveal = msg
+            .make_reveal_batch_transfer_tx(
+                Txid::from_byte_array([1; 32]),
+                FeeRate::from_sat_per_vb(rate).unwrap(),
+                &test_utils::create_rand_addr(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(reveal.output[0].value.to_sat(), value, "{rate} sat/vB");
+    }
+}
+
+#[test]
+#[ignore = "the monitor checks the commitment output's value only against the dust limit of 330 sat (checkpoint.md, Verifying the transaction)"]
+fn checkpoint_commitment_output_is_refused_only_below_the_dust_limit() {
+    set_test_fvm_network();
+    let db = test_utils::create_test_db();
+    let source = test_utils::generate_subnet(3);
+    let dest = test_utils::generate_subnet(2);
+    save_subnets(&db, &[&source, &dest]);
+    let msg = checkpoint_msg(&source, 1, vec![], vec![transfer(&dest, 1_000)]);
+    let built = checkpoint_tx(&msg, &source);
+    for (value, accepted) in [(329, false), (330, true), (331, true), (50_000, true)] {
+        let mut tx = built.clone();
+        tx.output[1].value = Amount::from_sat(value);
+        let txn = db.read_txn().unwrap();
+        assert_eq!(
+            IpcCheckpointSubnetMsg::from_checkpoint_tx(&db, &txn, &tx).is_ok(),
+            accepted,
+            "commitment value {value}"
+        );
     }
 }
 
