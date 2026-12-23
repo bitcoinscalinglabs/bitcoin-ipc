@@ -791,6 +791,24 @@ where
                 debug!("Found IPC message: {:#?}", msg);
 
                 msg.validate()?;
+                // The outputs that the inputs spend; a coinbase input spends none
+                let spent = tx
+                    .input
+                    .iter()
+                    .filter(|input| !input.previous_output.is_null())
+                    .map(|input| {
+                        let prev =
+                            bitcoin_utils::commit_transaction(input, &block.txdata, |txid| {
+                                self.rpc.get_raw_transaction(txid, None)
+                            })?;
+                        Ok(prev
+                            .output
+                            .get(input.previous_output.vout as usize)
+                            .cloned())
+                    })
+                    .filter_map(Result::transpose)
+                    .collect::<Result<Vec<_>, MonitorError>>()?;
+                msg.check_inputs(&self.db, txn, tx, &spent)?;
                 let checkpoint = msg.save_to_db(&self.db, txn, block_height, block_hash, txid)?;
 
                 // Saved for the batch-transfer transaction, which spends the commitment output
@@ -1137,6 +1155,20 @@ mod tests {
                         Ok(serde_json::json!(serialize_hex(&chain.blocks[height])))
                     }
                 }
+                "getrawtransaction" => {
+                    let txid = params[0].as_str().unwrap();
+                    chain
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.txdata)
+                        .find(|tx| tx.compute_txid().to_string() == txid)
+                        .map(|tx| serde_json::json!(serialize_hex(tx)))
+                        .ok_or(jsonrpc::error::RpcError {
+                            code: -5,
+                            message: "No such mempool or blockchain transaction".into(),
+                            data: None,
+                        })
+                }
                 method => panic!("unexpected Bitcoin RPC method: {method}"),
             };
             let (result, error) = match result {
@@ -1318,6 +1350,40 @@ mod tests {
         let mut tx = reveal_tx(data, vec![op_return, payment(10_000)]);
         tx.input[0].witness.clear();
         tx
+    }
+
+    /// Transaction without IPC data that pays 200_000 sat to `script_pubkey` in outputs 0 and 1
+    fn funding_tx(seed: &[u8], script_pubkey: ScriptBuf) -> Transaction {
+        let output = TxOut {
+            value: Amount::from_sat(200_000),
+            script_pubkey,
+        };
+        let mut tx = reveal_tx(seed, vec![output.clone(), output]);
+        tx.input[0].witness.clear();
+        tx
+    }
+
+    /// A wallet entry for output `vout` of `tx`, listed at the multisig of `signer`
+    fn listed_output(
+        tx: &Transaction,
+        vout: u32,
+        signer: &ipc_lib::CheckpointSigner,
+    ) -> bitcoincore_rpc::json::ListUnspentResultEntry {
+        bitcoincore_rpc::json::ListUnspentResultEntry {
+            txid: tx.compute_txid(),
+            vout,
+            address: None,
+            label: None,
+            redeem_script: None,
+            witness_script: None,
+            script_pub_key: signer.address.script_pubkey(),
+            amount: tx.output[vout as usize].value,
+            confirmations: 10,
+            spendable: true,
+            solvable: true,
+            descriptor: None,
+            safe: true,
+        }
     }
 
     fn payment(sat: u64) -> TxOut {
@@ -1627,6 +1693,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_checkpoint_inputs_spend_the_multisig_of_the_signing_configuration() {
+        // The Bitcoin network of the join's backup address
+        eth_utils::set_fvm_network();
+        let mut create_msg =
+            create_subnet_msg(Amount::from_sat(10_000), vec![pubkey(1), pubkey(2)]);
+        create_msg.min_validators = 1;
+        let create = reveal_tx(&create_msg.to_bytes().unwrap(), vec![payment(10_000)]);
+        let subnet_id = SubnetId::from_txid(&create.compute_txid());
+        let bootstrap = bitcoin_block(vec![
+            create,
+            reveal_tx(&join_msg_bytes(subnet_id, 1), vec![payment(100_000)]),
+        ]);
+        let multisig = create_msg
+            .multisig_address_from_whitelist(&subnet_id)
+            .unwrap()
+            .script_pubkey();
+        // Outputs of Bitcoin block 2, which the monitor reads from its Bitcoin L1 node
+        let wallet = funding_tx(b"wallet", ScriptBuf::new());
+        let deposit = funding_tx(b"deposit", multisig.clone());
+        let unknown = funding_tx(b"unknown", multisig.clone());
+        let funds = bitcoin_block(vec![wallet.clone(), deposit.clone()]);
+        let chain = Arc::new(BitcoinChain {
+            blocks: vec![
+                genesis_block(Network::Regtest),
+                bootstrap.clone(),
+                funds.clone(),
+            ],
+            unavailable_height: Mutex::new(None),
+            fetched_heights: Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let db = db_at(&dir).await;
+        let mut monitor = monitor_on_chain(&db, &chain, 1);
+        let zero = BlockHash::all_zeros();
+        monitor
+            .process_blocks(1, vec![(zero, bootstrap), (zero, funds)])
+            .unwrap();
+        let signer = ipc_lib::CheckpointSigner::of_configuration(
+            &subnet_id,
+            &db.get_subnet_genesis_info(subnet_id)
+                .unwrap()
+                .unwrap()
+                .whitelist_configuration(),
+        )
+        .unwrap();
+
+        // A regular checkpoint of the subnet at `height` whose change pays `MS(C_wlist)`
+        let checkpoint = |height: u64, inputs: &[(&Transaction, u32)]| {
+            let msg = IpcCheckpointSubnetMsg {
+                subnet_id,
+                checkpoint_hash: sha256::Hash::hash(&height.to_be_bytes()),
+                checkpoint_height: height,
+                next_committee_configuration_number: 0,
+                withdrawals: vec![],
+                transfers: vec![],
+                token_registrations: vec![],
+                token_supply_adjustments: vec![],
+                token_transfers: vec![],
+                unstakes: vec![],
+                change_address: Some(signer.address.as_unchecked().clone()),
+                change_output: None,
+                is_kill_checkpoint: false,
+                is_rotation_checkpoint: false,
+                slash_signatures: vec![],
+            };
+            let inputs: Vec<_> = inputs
+                .iter()
+                .map(|(tx, vout)| listed_output(tx, *vout, &signer))
+                .collect();
+            msg.build_checkpoint_psbt(
+                &signer,
+                &signer.address,
+                false,
+                DEFAULT_BTC_FEE_RATE,
+                &inputs,
+            )
+            .unwrap()
+            .unsigned_tx
+        };
+        // A valid OP_RETURN and change for the subnet, funded from an output of another address
+        let forged = checkpoint(10, &[(&wallet, 0)]);
+        let mixed = checkpoint(11, &[(&deposit, 0), (&wallet, 1)]);
+        let honest = checkpoint(12, &[(&deposit, 1)]);
+        // Spends the change of `honest` from the same Bitcoin block, which the node does not hold
+        let change = honest
+            .output
+            .iter()
+            .position(|output| output.script_pubkey == multisig)
+            .unwrap() as u32;
+        let next = checkpoint(13, &[(&honest, change)]);
+        let block = bitcoin_block(vec![forged, mixed, honest.clone(), next.clone()]);
+        monitor.process_blocks(3, vec![(zero, block)]).unwrap();
+        let state = db.get_subnet_state(subnet_id).unwrap().unwrap();
+        assert_eq!(state.last_checkpoint_number, Some(1));
+        let recorded = |number| db.get_checkpoint(subnet_id, number).unwrap().unwrap().txid;
+        assert_eq!(recorded(0), honest.compute_txid());
+        assert_eq!(recorded(1), next.compute_txid());
+
+        // A spent output that the node does not know stops the monitor
+        let block = bitcoin_block(vec![checkpoint(14, &[(&unknown, 0)])]);
+        assert!(monitor.process_blocks(4, vec![(zero, block)]).is_err());
+    }
+
+    #[tokio::test]
     async fn test_batch_records_as_one_bitcoin_block_at_a_time() {
         // Reward snapshot 0 spans Bitcoin blocks 2 to 4
         let reward_tracker = || {
@@ -1727,21 +1897,8 @@ mod tests {
             is_rotation_checkpoint: true,
             slash_signatures: vec![],
         };
-        let utxo = bitcoincore_rpc::json::ListUnspentResultEntry {
-            txid: Txid::all_zeros(),
-            vout: 0,
-            address: None,
-            label: None,
-            redeem_script: None,
-            witness_script: None,
-            script_pub_key: signer.address.script_pubkey(),
-            amount: Amount::from_sat(200_000),
-            confirmations: 10,
-            spendable: true,
-            solvable: true,
-            descriptor: None,
-            safe: true,
-        };
+        let funding = funding_tx(b"funding", signer.address.script_pubkey());
+        let utxo = listed_output(&funding, 0, &signer);
         let checkpoint_tx = checkpoint
             .build_checkpoint_psbt(
                 &signer,
@@ -1761,7 +1918,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        blocks.push(bitcoin_block(vec![checkpoint_tx]));
+        blocks.push(bitcoin_block(vec![funding, checkpoint_tx]));
         blocks.push(bitcoin_block(vec![reveal]));
         for (height, block) in (1..).zip(&blocks).skip(2) {
             single

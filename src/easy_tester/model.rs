@@ -199,6 +199,11 @@ pub enum ScenarioCommand {
         subnets: Vec<String>,
         shape: RevealShape,
     },
+    /// A transaction with a checkpoint OP_RETURN of the subnet and a change that pays the multisig
+    /// of the checkpoint's configuration, funded from the tester's wallet
+    ForgedCheckpoint {
+        subnet_name: String,
+    },
     /// Register an ERC20 token on a subnet (queues ETR for next checkpoint).
     /// `issuer` is only set for FendermintTester scenarios.
     RegisterToken {

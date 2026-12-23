@@ -77,6 +77,7 @@ minimum deposit 330 sat).
 | `block <n>` | What follows goes into block `n`; all earlier blocks are mined. |
 | `create <subnet> [@<shape>]` | Create a subnet (uses setup whitelist). With a shape the reveal is rebuilt (see "Reveal shapes"); the name still resolves to the subnet id the reveal names, so `read subnet_genesis` can check whether the monitor accepted it. |
 | `checkpoint <subnet> [<subnet>...] [@<shape>]` | Submit a checkpoint message to Bitcoin (containing all queued join/stake/unstake and token-related requests for that subnet). Several subnets: one checkpoint each, their batch transfers in one reveal transaction; a shape rebuilds that reveal. |
+| `forged-checkpoint <subnet>` | Submit a transaction with a checkpoint OP_RETURN of the subnet and a change that pays the multisig of the checkpoint's configuration, funded from the tester's wallet: the monitor must not record it as a checkpoint. Monitor tester only. |
 | `join <subnet> <validator> <collateral_sats> [@raw \| epochs <n>]` | Queue a join command. `@raw` as for `stake`. `epochs <n>` (monitor tester): the provider's join-ue for `n` epochs (`joinsubnet` with `epochs`), signed with the validator key the provider holds for the subnet; a refusal is logged, not fatal. |
 | `import-key <subnet> <provider> <validator>` | The provider of the validator `<provider>` imports the key file of `<validator>` for the subnet (`importvalidatorkey`) and keeps the EOTS key it holds for the subnet; `join` and `unstake-ue` of `<validator>` in the subnet and `read eots_key` then go to that provider. Monitor tester only. |
 | `restart <validator>` | Kills the validator's provider and starts it again with the same configuration and key directory. Monitor tester only. |
@@ -96,7 +97,7 @@ minimum deposit 330 sat).
 | `read token_balance <subnet> <token>` | Read and cache the token balance on the subnet. |
 | `read reward_results <snapshot>` | Read reward results for the given snapshot. |
 | `read subnet_genesis <subnet>` | Fields: `exists`, and when it exists `bootstrapped`, `min_validators`, `genesis_validators`. |
-| `read subnet_state <subnet>` | The bootstrapped subnet's state. Fields: `activated`, `epoch` (0 until activation), `h_0` (`none` until activation), `last_rotation_epoch`, `committee_number`, `pending_multisig_changes`. |
+| `read subnet_state <subnet>` | The bootstrapped subnet's state. Fields: `activated`, `epoch` (0 until activation), `h_0` (`none` until activation), `last_rotation_epoch`, `committee_number`, `last_checkpoint_number` (`none` before the first checkpoint), `pending_multisig_changes`. |
 | `read validators <subnet> [current]` | The latest committee (the waiting one if any), or the current one. Fields: `count`, `names` (sorted, comma-separated), `waiting`, `<validator>.collateral`, `<validator>.ue`. |
 | `read ue_collaterals <subnet>` | The unilateral-exit collateral records. Fields: `count`, `spent_count`, the records whose collateral outpoint a Bitcoin transaction has spent; `slashable_count`, the outputs the monitor recorded as slashable; per validator `<validator>.count`, and for the validator's record with the greatest timeout `<validator>.value`, `<validator>.timeout`, `<validator>.spent`, `<validator>.slashable`; the monitor tester adds `<validator>.backup_utxos`, the unspent outputs paying the validator's backup address. |
 | `read eots_key <subnet> <validator>` | Monitor tester only. The EOTS key of the subnet in the provider that holds the validator's key. Fields: `files`, whether the provider's key directory holds the subnet's EOTS key file and nonce seed file; `vote`, whether the provider signs an EOTS vote for the subnet (at the subnet height equal to the current Bitcoin block height) with the EOTS key of the validator's accepted join. |
@@ -122,7 +123,7 @@ The monitor tester reads `validators`, `ue_collaterals`, `withdrawals` and `subn
 | Scenarios | Tester configs |
 |-----------|----------------|
 | `test_erc_*.txt`, `test_reveal_shapes_batch.txt`, `test_reveal_shapes_create.txt`, `test_rewards.txt` | `testers/db.txt` or `testers/monitor.txt` |
-| `test_ue_exit.txt`, `test_epoch_zero_deposit_release.txt`, `test_deposit_output_1.txt`, `test_ue_collateral_spent_before_reveal.txt`, `test_validator_key_per_subnet.txt` | `testers/monitor-ue.txt` only (`unstake-ue` and `@collateral-spent` spend real outputs, and the provider commands need providers) |
+| `test_ue_exit.txt`, `test_epoch_zero_deposit_release.txt`, `test_deposit_output_1.txt`, `test_ue_collateral_spent_before_reveal.txt`, `test_validator_key_per_subnet.txt`, `test_checkpoint_inputs.txt` | `testers/monitor-ue.txt` only (`unstake-ue`, `@collateral-spent` and `forged-checkpoint` spend real outputs, and the provider commands need providers) |
 | `test_batch_transfer_records.txt`, `test_fund_utxo_records.txt` | `testers/db.txt` only (uses `transfer`) |
 | `test_multisig_join_stake_unstake.txt` | `testers/db-ue.txt` only (collaterals above the regtest supply) |
 | every other `test_*.txt` except `test_fendermint_transfers.txt` | `testers/db-ue.txt` or `testers/monitor-ue.txt` |

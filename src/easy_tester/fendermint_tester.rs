@@ -177,6 +177,7 @@ impl FendermintTester {
                 | ScenarioCommand::UnstakeUe { .. }
                 | ScenarioCommand::ImportKey { .. }
                 | ScenarioCommand::Restart { .. }
+                | ScenarioCommand::ForgedCheckpoint { .. }
                 | ScenarioCommand::Transfer { .. }
                 | ScenarioCommand::Presign { .. } => {
                     return Err(annotate(EasyTesterError::runtime(

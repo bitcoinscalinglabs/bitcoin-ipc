@@ -119,6 +119,18 @@ pub trait Tester {
         ))
     }
 
+    /// A transaction with a checkpoint OP_RETURN of the subnet and a change that pays the multisig
+    /// of the checkpoint's configuration, funded from the tester's wallet
+    fn exec_forged_checkpoint(
+        &mut self,
+        _height: u64,
+        _subnet_name: &str,
+    ) -> Result<(), EasyTesterError> {
+        Err(EasyTesterError::runtime(
+            "forged-checkpoint is not supported by this tester",
+        ))
+    }
+
     /// One checkpoint per subnet; their batch transfers go in one reveal, rebuilt in `shape`
     fn exec_checkpoint(
         &mut self,

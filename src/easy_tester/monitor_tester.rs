@@ -1796,6 +1796,80 @@ impl Tester for MonitorTester {
         Ok(())
     }
 
+    fn exec_forged_checkpoint(
+        &mut self,
+        _height: u64,
+        subnet_name: &str,
+    ) -> Result<(), EasyTesterError> {
+        let err =
+            |e: &dyn std::fmt::Display| EasyTesterError::runtime(format!("forged checkpoint: {e}"));
+        let subnet_id = self.resolve_subnet_id(subnet_name)?;
+        let state: crate::db::SubnetState =
+            self.rpc_call("getsubnet", SubnetIdParam { subnet_id })?;
+        // `C_wlist` signs until the rotation checkpoint of epoch 1
+        let multisig = if state.last_rotation_epoch == 0 {
+            self.open_db()?
+                .get_subnet_genesis_info(subnet_id)
+                .map_err(|e| err(&e))?
+                .ok_or_else(|| err(&"no genesis info"))?
+                .multisig_address()
+        } else {
+            self.multisig_address(subnet_id)?
+        };
+        let checkpoint_height = *self
+            .checkpoint_heights
+            .entry(subnet_name.to_string())
+            .and_modify(|h| *h += 1)
+            .or_insert(1);
+        let msg = IpcCheckpointSubnetMsg {
+            subnet_id,
+            checkpoint_hash: random_sha256(),
+            checkpoint_height,
+            next_committee_configuration_number: 0,
+            withdrawals: vec![],
+            transfers: vec![],
+            token_registrations: vec![],
+            token_supply_adjustments: vec![],
+            token_transfers: vec![],
+            slash_signatures: vec![],
+            unstakes: vec![],
+            change_address: None,
+            change_output: None,
+            is_kill_checkpoint: false,
+            is_rotation_checkpoint: false,
+        };
+        let rpc = self.wallet_client()?;
+        let funds = rpc
+            .list_unspent(Some(1), None, None, None, None)
+            .map_err(|e| err(&e))?
+            .into_iter()
+            .max_by_key(|output| output.amount)
+            .ok_or_else(|| err(&"no wallet output"))?;
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(funds.txid, funds.vout),
+                ..Default::default()
+            }],
+            output: vec![
+                msg.make_metadata_tx_out(),
+                bitcoin::TxOut {
+                    value: funds.amount - bitcoin::Amount::from_sat(1_000),
+                    script_pubkey: multisig.script_pubkey(),
+                },
+            ],
+        };
+        let signed = rpc
+            .sign_raw_transaction_with_wallet(&tx, None, None)
+            .map_err(|e| err(&e))?;
+        let txid = rpc
+            .send_raw_transaction(signed.hex.as_slice())
+            .map_err(|e| err(&e))?;
+        info!("Submitted a forged checkpoint of subnet '{subnet_name}': {txid}");
+        Ok(())
+    }
+
     /// One subnet as built: the provider submits the checkpoint and its reveal. Otherwise the
     /// reveals of all the subnets go in one reveal, rebuilt in `shape`, submitted by the tester.
     fn exec_checkpoint(

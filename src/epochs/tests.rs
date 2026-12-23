@@ -1833,3 +1833,68 @@ async fn state_at_height_is_unchanged_by_later_bitcoin_blocks() {
     assert_eq!(presigs_at(112).unwrap().block_height, 112);
     assert_eq!(presigs_at(113).unwrap().block_height, 112);
 }
+
+#[tokio::test]
+async fn every_checkpoint_input_spends_an_output_under_the_multisig_of_the_signing_configuration() {
+    use crate::ipc_lib::{IpcLibError, IpcValidateError};
+    let f = EpochZeroFixture::new([1000; 4]).await;
+    let msg = f.message(&[1, 2, 3, 4]);
+    let (tx, reveal) = f.transactions(&msg);
+    f.accept(&msg, &tx, 110);
+    f.reveal(&reveal, 111).unwrap();
+    f.cutoff(111);
+    let c_wlist = f.signer().address.script_pubkey();
+    let c_1 = f
+        .state()
+        .latest_committee()
+        .address_checked()
+        .script_pubkey();
+    let other = bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20]));
+    let output = |script_pubkey: &bitcoin::ScriptBuf| bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(1_000),
+        script_pubkey: script_pubkey.clone(),
+    };
+    let check = |msg: &IpcCheckpointSubnetMsg, inputs: usize, spent: &[bitcoin::TxOut]| {
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default(); inputs],
+            output: vec![],
+        };
+        let txn = f.db.read_txn().unwrap();
+        match msg.check_inputs(&f.db, &txn, &tx, spent) {
+            Ok(()) => true,
+            Err(IpcLibError::IpcValidateError(IpcValidateError::InvalidField("inputs", _))) => {
+                false
+            }
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    };
+
+    // Epoch 1 before its rotation checkpoint: `C_wlist` signs
+    let epoch_one = rotation(&f, 4);
+    assert!(check(&epoch_one, 1, &[output(&c_wlist)]));
+    assert!(check(&epoch_one, 2, &[output(&c_wlist), output(&c_wlist)]));
+    assert!(!check(&epoch_one, 1, &[output(&c_1)]));
+    assert!(!check(&epoch_one, 1, &[output(&other)]));
+    assert!(!check(&epoch_one, 2, &[output(&c_wlist), output(&other)]));
+    // No spent output for an input, and no input
+    assert!(!check(&epoch_one, 1, &[]));
+    assert!(!check(&epoch_one, 0, &[]));
+
+    // After the rotation checkpoint of epoch 1: `C_1` signs
+    let mut txn = f.db.write_txn().unwrap();
+    epoch_one
+        .save_to_db(
+            &f.db,
+            &mut txn,
+            112,
+            BlockHash::from_byte_array([112; 32]),
+            Txid::from_byte_array([0x97; 32]),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    let regular = f.message(&[]);
+    assert!(check(&regular, 1, &[output(&c_1)]));
+    assert!(!check(&regular, 1, &[output(&c_wlist)]));
+}

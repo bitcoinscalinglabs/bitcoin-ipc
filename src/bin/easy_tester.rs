@@ -266,6 +266,11 @@ fn run_scenario<T: Tester>(
                     .exec_checkpoint(working_height, &subnets, shape)
                     .map_err(annotate)?;
             }
+            ScenarioCommand::ForgedCheckpoint { subnet_name } => {
+                tester
+                    .exec_forged_checkpoint(working_height, &subnet_name)
+                    .map_err(annotate)?;
+            }
             ScenarioCommand::RegisterToken {
                 subnet_name,
                 issuer: _,

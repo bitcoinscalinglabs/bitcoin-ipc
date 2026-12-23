@@ -1932,6 +1932,43 @@ impl IpcCheckpointSubnetMsg {
         Ok((withdrawal_count, transfer_count, unstake_count, killed))
     }
 
+    /// Checks that `tx` has at least one input and that each input spends an output under the
+    /// multisig of the configuration that signs the checkpoint. `spent` holds the spent outputs
+    /// in input order.
+    pub fn check_inputs<D: db::DatabaseCore>(
+        &self,
+        db: &D,
+        txn: &RoTxn,
+        tx: &Transaction,
+        spent: &[bitcoin::TxOut],
+    ) -> Result<(), IpcLibError> {
+        let subnet_state = db
+            .get_subnet_state_txn(txn, self.subnet_id)?
+            .ok_or_else(|| {
+                IpcValidateError::InvalidMsg(format!("Subnet ID {} does not exist", self.subnet_id))
+            })?;
+        let number = signed_committee_number(&subnet_state);
+        let multisig = configuration_multisig(db, txn, self.subnet_id, number)?
+            .ok_or_else(|| {
+                IpcValidateError::InvalidMsg(format!(
+                    "Subnet {} has no configuration {number}",
+                    self.subnet_id
+                ))
+            })?
+            .script_pubkey();
+        if tx.input.is_empty()
+            || spent.len() != tx.input.len()
+            || spent.iter().any(|output| output.script_pubkey != multisig)
+        {
+            return Err(IpcValidateError::InvalidField(
+                "inputs",
+                "An input does not spend an output under the multisig of the checkpoint's signing configuration".to_string(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Whether the checkpoint transaction `tx` has a commitment output.
     pub fn has_commitment_output(tx: &bitcoin::Transaction) -> Result<bool, IpcLibError> {
         let metadata_tx_out = tx.output.first().ok_or_else(|| {
@@ -2748,12 +2785,7 @@ impl IpcCheckpointSubnetMsg {
             )
             .into());
         }
-        // `C_wlist` signs the fund inputs until the rotation checkpoint of epoch 1
-        let signed_committee_number = if subnet_state.last_rotation_epoch == 0 {
-            crate::epochs::WHITELIST_COMMITTEE_NUMBER
-        } else {
-            subnet_state.committee_number
-        };
+        let signed_committee_number = signed_committee_number(&subnet_state);
 
         // Create a new checkpoint record
         let checkpoint = db::SubnetCheckpoint {
@@ -3656,6 +3688,16 @@ fn credits_output<D: db::DatabaseCore>(
     };
     let previous = db.get_committee_txn(txn, subnet_id, number)?;
     Ok(previous.as_ref().is_some_and(pays).then_some(number))
+}
+
+/// Number of the configuration that signs the next checkpoint of the subnet: `C_wlist` until the
+/// rotation checkpoint of epoch 1
+fn signed_committee_number(subnet_state: &db::SubnetState) -> u64 {
+    if subnet_state.last_rotation_epoch == 0 {
+        WHITELIST_COMMITTEE_NUMBER
+    } else {
+        subnet_state.committee_number
+    }
 }
 
 /// The multisig of configuration `number` of the subnet (`C_wlist` for number 0)

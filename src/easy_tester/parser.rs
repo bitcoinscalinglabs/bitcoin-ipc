@@ -659,6 +659,23 @@ pub fn parse_test_file(path: impl Into<PathBuf>) -> Result<ParsedTest, EasyTeste
                         },
                     });
                 }
+                "forged-checkpoint" => {
+                    if tokens.len() != 2 {
+                        return Err(EasyTesterError::parse(
+                            path.clone(),
+                            line_no,
+                            "forged-checkpoint syntax: forged-checkpoint <subnetName>",
+                            original_line,
+                        ));
+                    }
+                    scenario_entries.push(ScenarioEntry {
+                        line_no,
+                        text: original_line.to_string(),
+                        cmd: ScenarioCommand::ForgedCheckpoint {
+                            subnet_name: tokens[1].to_string(),
+                        },
+                    });
+                }
                 "presign" => {
                     let mut rest = tokens.get(3..).unwrap_or(&[]).to_vec();
                     let bad = rest.last() == Some(&"bad");
@@ -1328,6 +1345,8 @@ fn validate_scenario(
                     ));
                 }
             }
+            // The subnet is resolved when the command runs
+            ScenarioCommand::ForgedCheckpoint { .. } => {}
             ScenarioCommand::Checkpoint { subnets, .. } => {
                 if !block_set {
                     return Err(EasyTesterError::parse(

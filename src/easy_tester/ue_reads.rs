@@ -134,6 +134,12 @@ pub fn read_subnet_state<D: DatabaseCore>(
         state.committee_number.to_string(),
     );
     fields.insert(
+        "last_checkpoint_number".to_string(),
+        state
+            .last_checkpoint_number
+            .map_or("none".to_string(), |n| n.to_string()),
+    );
+    fields.insert(
         "pending_multisig_changes".to_string(),
         state.pending_multisig_changes.len().to_string(),
     );

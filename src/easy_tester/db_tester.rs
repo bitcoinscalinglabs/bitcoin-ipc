@@ -725,9 +725,15 @@ impl DbTester {
                 &inputs,
             )
             .map_err(|e| EasyTesterError::runtime(format!("checkpoint transaction: {e}")))?;
+        let spent: Vec<_> = psbt
+            .inputs
+            .iter()
+            .filter_map(|input| input.witness_utxo.clone())
+            .collect();
         let checkpoint_tx = psbt.unsigned_tx;
         let txid = checkpoint_tx.compute_txid();
         let checkpoint = in_write_txn(&self.db, |txn| {
+            msg.check_inputs(&self.db, txn, &checkpoint_tx, &spent)?;
             msg.change_output =
                 IpcCheckpointSubnetMsg::from_checkpoint_tx(&self.db, txn, &checkpoint_tx)?
                     .change_output;
