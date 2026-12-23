@@ -6,7 +6,8 @@ The `ipc-cli` commands for subnets whose parent is Bitcoin L1. Commands that act
 
 - **Configuration.** `ipc-cli` reads `~/.ipc/config.toml`, or the file given with `--config-path`. The entry of the parent subnet names its provider (URL and bearer token).
 - **Default key.** An optional `--from` or `--to` defaults to the default key of the EVM keystore.
-- **Bitcoin L1 transactions.** The provider funds and signs them with its wallet, and with its validator key of the subnet for a validator ([keys of the provider](modules.md#keys-of-the-provider)), except the exit transaction: the provider signs it with the validator key only, and its inputs pay the fee. A command that submits a transaction paid by the wallet or an exit transaction takes an optional `--fee-rate <sat/vB>`, which sets the transaction's [fee rate](encoding.md#fee-rate) (`--fee-rate` **unimplemented**).
+- **Bitcoin L1 transactions.** The provider funds and signs them with its wallet, and with its validator key of the subnet for a validator ([keys of the provider](modules.md#keys-of-the-provider)), except the exit transaction: the provider signs it with the validator key only, and its inputs pay the fee. A command that submits a transaction paid by the wallet or an exit transaction takes an optional `--fee-rate <sat/vB>`, which sets the transaction's [fee rate](encoding.md#fee-rate), and an optional `--yes`, which gives the confirmation below in advance (`--fee-rate` and `--yes` **unimplemented**).
+- **Confirmation.** When the provider refuses a transaction for a [high fee](encoding.md#fee-rate) or a [join near the cutoff](transactions/join.md#creating-the-transaction), `ipc-cli` shows the error and asks `Send anyway? [y/N]`. On yes, it sends the request again with the confirmation and the fee rate of the error. Otherwise the command ends with the error. With `--yes`, the first request carries the confirmation. Without a terminal and without `--yes`, the command ends with the error. `ipc-cli` never refuses a transaction for its fee on its own (**unimplemented**).
 - **Heights.** "submitted at height `<n>`" gives the last Bitcoin block that the monitor has processed at submission, not the Bitcoin block that includes the transaction.
 - **Output.** Lines go to stdout. A line marked "logs" is a log line, with timestamp and level, shown at log level `info`.
 - **Errors.** Any error ends the command with exit code 1 and `main process failed: <error>`. A subnet missing from the configuration gives `subnet not found: <id>; known subnets: [<ids>]`. A provider error gives `JSON-RPC error: code=<code>, message=<message>, details=<details>`. While the provider refuses a command that submits a Bitcoin L1 transaction, other than the checkpoint relayer, because its monitor has not processed the Bitcoin block at `tip − CONFIRMATIONS − 1` ([creating a transaction](lifecycle.md#creating-a-transaction)), `ipc-cli` sends the request again once a second, until 30 seconds after the first request.
@@ -36,7 +37,7 @@ ipc-cli wallet import --wallet-type eots --subnet <id> --path <key file> --nonce
 ### Create a subnet
 
 ```
-ipc-cli subnet create --parent <prefix> --min-validators <n> --bottomup-check-period <n> [--active-validators-limit <n>] btc --min-validator-stake <sats> --power-unit-exponent <p> [--min-cross-msg-fee <sats>] --validator-whitelist <keys> --epoch-length <n> --min-timeout <n> --max-timeout <n> --min-deposit <sats> --fee-reserve <sats> --kill-vote-period <n> --kill-delay-period <n> [--fee-rate <sat/vB>]
+ipc-cli subnet create --parent <prefix> --min-validators <n> --bottomup-check-period <n> [--active-validators-limit <n>] btc --min-validator-stake <sats> --power-unit-exponent <p> [--min-cross-msg-fee <sats>] --validator-whitelist <keys> --epoch-length <n> --min-timeout <n> --max-timeout <n> --min-deposit <sats> --fee-reserve <sats> --kill-vote-period <n> --kill-delay-period <n> [--fee-rate <sat/vB>] [--yes]
 ```
 
 - Parameters: `--parent` is the prefix of the Bitcoin L1 network ([network parameters](lifecycle.md#network-parameters)). `--validator-whitelist` is a comma-separated list of x-only keys in hex. `--epoch-length` sets `K`, and `--fee-reserve` sets `Q` (`--fee-reserve` **unimplemented**). Every other flag sets the [subnet parameter](lifecycle.md#subnet-parameters) of the same name. Defaults: `--active-validators-limit` 100, `--min-cross-msg-fee` 1.
@@ -46,7 +47,7 @@ ipc-cli subnet create --parent <prefix> --min-validators <n> --bottomup-check-pe
 ### Join
 
 ```
-ipc-cli subnet join-ue [--from <address>] --subnet <id> --collateral <sats> --ip <ip:port> --backup-address <address> --epochs <n> [--eots-nonce-start <height>] [--eots-nonce-count <n>] [--fee-rate <sat/vB>]
+ipc-cli subnet join-ue [--from <address>] --subnet <id> --collateral <sats> --ip <ip:port> --backup-address <address> --epochs <n> [--eots-nonce-start <height>] [--eots-nonce-count <n>] [--fee-rate <sat/vB>] [--yes]
 ```
 
 - Parameters: `--from` is the validator's EVM key, whose x-only key is `pk` and must be the provider's validator key of the subnet. `--ip` is the validator's network address. `--backup-address` is the Bitcoin L1 address to which the exit transaction pays the collateral. `--epochs` is the number of epochs for which the collateral UTXO seats the validator, from `min_timeout` to `max_timeout`. `--eots-nonce-start` and `--eots-nonce-count` are the `start` and `count` of the [EOTS nonce commitment](encoding.md#eots-nonce-commitment), 1 and 100,000 by default.
@@ -56,8 +57,8 @@ ipc-cli subnet join-ue [--from <address>] --subnet <id> --collateral <sats> --ip
 ### Multisig join, stake and unstake
 
 ```
-ipc-cli subnet join [--from <address>] --subnet <id> btc --collateral <sats> --ip <ip:port> --backup-address <address> [--fee-rate <sat/vB>]
-ipc-cli subnet stake --subnet <id> btc [--validator-address <address>] --collateral <sats> [--fee-rate <sat/vB>]
+ipc-cli subnet join [--from <address>] --subnet <id> btc --collateral <sats> --ip <ip:port> --backup-address <address> [--fee-rate <sat/vB>] [--yes]
+ipc-cli subnet stake --subnet <id> btc [--validator-address <address>] --collateral <sats> [--fee-rate <sat/vB>] [--yes]
 ipc-cli subnet unstake --subnet <id> btc --collateral <sats>
 ```
 
@@ -67,7 +68,7 @@ ipc-cli subnet unstake --subnet <id> btc --collateral <sats>
 ### Stake
 
 ```
-ipc-cli subnet stake-ue [--from <address>] --subnet <id> --collateral <sats> --epochs <n> [--renew <txid:vout>] [--fee-rate <sat/vB>]
+ipc-cli subnet stake-ue [--from <address>] --subnet <id> --collateral <sats> --epochs <n> [--renew <txid:vout>] [--fee-rate <sat/vB>] [--yes]
 ```
 
 - Parameters: `--epochs` as for the join. `--renew` is a matured collateral UTXO of the validator that the stake transaction spends.
@@ -77,7 +78,7 @@ ipc-cli subnet stake-ue [--from <address>] --subnet <id> --collateral <sats> --e
 ### Exit with the matured collateral UTXOs
 
 ```
-ipc-cli subnet unstake-ue --subnet <id> [--fee-rate <sat/vB>]
+ipc-cli subnet unstake-ue --subnet <id> [--fee-rate <sat/vB>] [--yes]
 ```
 
 - Action: submits an [exit transaction](transactions/exit.md).
@@ -113,7 +114,7 @@ ipc-cli subnet kill --subnet <id> btc
 ### Deposit into the subnet
 
 ```
-ipc-cli cross-msg fund --subnet <id> btc [--to <address>] [--fee-rate <sat/vB>] <sats>
+ipc-cli cross-msg fund --subnet <id> btc [--to <address>] [--fee-rate <sat/vB>] [--yes] <sats>
 ```
 
 - Parameters: `--to` is the EVM address to credit.
@@ -123,7 +124,7 @@ ipc-cli cross-msg fund --subnet <id> btc [--to <address>] [--fee-rate <sat/vB>] 
 ### Top up the fee reserve
 
 ```
-ipc-cli cross-msg fee-top-up --subnet <id> btc --validator <key> [--fee-rate <sat/vB>] <sats>
+ipc-cli cross-msg fee-top-up --subnet <id> btc --validator <key> [--fee-rate <sat/vB>] [--yes] <sats>
 ```
 
 - Parameters: `--validator` is the x-only key, in hex, of the validator that the fee top-up pays for. Anyone may pay for a validator.
