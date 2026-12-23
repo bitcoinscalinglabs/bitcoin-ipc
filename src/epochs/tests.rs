@@ -1838,17 +1838,7 @@ async fn state_at_height_is_unchanged_by_later_bitcoin_blocks() {
 async fn every_checkpoint_input_spends_an_output_under_the_multisig_of_the_signing_configuration() {
     use crate::ipc_lib::{IpcLibError, IpcValidateError};
     let f = EpochZeroFixture::new([1000; 4]).await;
-    let msg = f.message(&[1, 2, 3, 4]);
-    let (tx, reveal) = f.transactions(&msg);
-    f.accept(&msg, &tx, 110);
-    f.reveal(&reveal, 111).unwrap();
-    f.cutoff(111);
     let c_wlist = f.signer().address.script_pubkey();
-    let c_1 = f
-        .state()
-        .latest_committee()
-        .address_checked()
-        .script_pubkey();
     let other = bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20]));
     let output = |script_pubkey: &bitcoin::ScriptBuf| bitcoin::TxOut {
         value: bitcoin::Amount::from_sat(1_000),
@@ -1870,6 +1860,22 @@ async fn every_checkpoint_input_spends_an_output_under_the_multisig_of_the_signi
             Err(e) => panic!("unexpected error: {e}"),
         }
     };
+
+    // No checkpoint recorded: `C_wlist` signs
+    let msg = f.message(&[1, 2, 3, 4]);
+    assert!(check(&msg, 1, &[output(&c_wlist)]));
+    assert!(!check(&msg, 1, &[output(&other)]));
+    assert!(!check(&msg, 2, &[output(&other), output(&c_wlist)]));
+
+    let (tx, reveal) = f.transactions(&msg);
+    f.accept(&msg, &tx, 110);
+    f.reveal(&reveal, 111).unwrap();
+    f.cutoff(111);
+    let c_1 = f
+        .state()
+        .latest_committee()
+        .address_checked()
+        .script_pubkey();
 
     // Epoch 1 before its rotation checkpoint: `C_wlist` signs
     let epoch_one = rotation(&f, 4);
@@ -1896,5 +1902,8 @@ async fn every_checkpoint_input_spends_an_output_under_the_multisig_of_the_signi
     txn.commit().unwrap();
     let regular = f.message(&[]);
     assert!(check(&regular, 1, &[output(&c_1)]));
+    assert!(check(&regular, 2, &[output(&c_1), output(&c_1)]));
     assert!(!check(&regular, 1, &[output(&c_wlist)]));
+    assert!(!check(&regular, 2, &[output(&c_1), output(&c_wlist)]));
+    assert!(!check(&regular, 2, &[output(&c_wlist), output(&c_1)]));
 }
